@@ -1,0 +1,13 @@
+[package]
+name = "koto"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cranelift-codegen = "0.138.2"
+cranelift-frontend = "0.138.2"
+cranelift-jit = "0.138.2"
+cranelift-module = "0.138.2"
+cranelift-native = "0.138.2"
+cranelift-object = "0.138.2"
+find-msvc-tools = "0.1.16"

@@ -1,0 +1,121 @@
+// Syntax tree. Kept deliberately small: every node maps to an obvious piece of machine code.
+use crate::lexer::Pos;
+
+#[derive(Debug, Clone)]
+pub enum TypeAst {
+    Named(String, Pos),
+    Ptr(Box<TypeAst>),
+    // `fn(i64, i32) -> i64`: address of a function with the platform C calling convention
+    Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
+}
+
+#[derive(Debug)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, TypeAst)>,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub struct Param {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: TypeAst,
+}
+
+#[derive(Debug)]
+pub struct FnDef {
+    pub inline: bool,
+    // `extern fn name(..) { body }`: defined in koto, but with the platform C calling
+    // convention, so C code (e.g. Windows) can call it through a function pointer
+    pub c_abi: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeAst>,
+    pub body: Block,
+    pub pos: Pos,
+}
+
+// `extern ["lib"] fn name(params) -> ret;` — a C function (lib: DLL / import library name)
+#[derive(Debug)]
+pub struct ExternDef {
+    pub lib: Option<String>,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeAst>,
+    pub pos: Pos,
+}
+
+// `const NAME: T = literal;`
+#[derive(Debug)]
+pub struct ConstDef {
+    pub name: String,
+    pub ty: TypeAst,
+    pub value: Expr,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Default)]
+pub struct Program {
+    pub consts: Vec<ConstDef>,
+    pub structs: Vec<StructDef>,
+    pub fns: Vec<FnDef>,
+    pub externs: Vec<ExternDef>,
+}
+
+#[derive(Debug)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Rem,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug)]
+pub enum Stmt {
+    Let { name: String, mutable: bool, ty: Option<TypeAst>, init: Expr, pos: Pos },
+    Assign { target: Expr, op: Option<BinOp>, value: Expr, pos: Pos },
+    Expr(Expr),
+    While { cond: Expr, body: Block },
+    Loop { body: Block },
+    For { var: String, start: Expr, end: Expr, body: Block, pos: Pos },
+    Break(Pos),
+    Continue(Pos),
+    Return(Option<Expr>, Pos),
+}
+
+#[derive(Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub enum ExprKind {
+    Int(i64, Option<String>, bool), // value, suffix, written in hex
+    Float(f64, Option<String>),
+    Bool(bool),
+    Str(Vec<u8>),
+    Var(String),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Unary(UnOp, Box<Expr>),
+    Call { name: String, type_arg: Option<TypeAst>, args: Vec<Expr> },
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    StructLit { name: String, fields: Vec<(String, Expr)> },
+    Cast(Box<Expr>, TypeAst),
+    If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    Block(Block),
+}

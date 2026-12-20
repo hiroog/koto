@@ -1,0 +1,8 @@
+# Rust build output
+target/
+# executables, objects and debug info produced by koto, rustc and the benchmarks
+bench/rust/out/
+*.exe
+*.obj
+*.pdb
+build/

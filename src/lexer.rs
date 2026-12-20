@@ -1,0 +1,273 @@
+// Lexer: source text -> tokens. Hand-written, single pass, no allocation per char.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub line: u32,
+    pub col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Int(i64, Option<String>, bool), // value, optional suffix (i32, i64, f32...), written in hex
+    Float(f64, Option<String>), // value, optional suffix (f32, f64)
+    Str(Vec<u8>),               // "..." with escapes resolved
+    // keywords
+    Fn, Inline, Extern, Const, Let, Mut, Struct, If, Else, While, Loop, For, In, Break, Continue, Return, As, True, False,
+    // punctuation
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    Comma, Semi, Colon, ColonColon, Arrow, Dot, DotDot,
+    Plus, Minus, Star, Slash, Percent,
+    Eq, EqEq, Ne, Lt, Le, Gt, Ge,
+    AndAnd, OrOr, Bang, Amp, Pipe, Caret, Shl, Shr,
+    PlusEq, MinusEq, StarEq, SlashEq,
+    Eof,
+}
+
+#[derive(Debug)]
+pub struct CompileError {
+    pub pos: Pos,
+    pub msg: String,
+}
+
+pub fn err<T>(pos: Pos, msg: impl Into<String>) -> Result<T, CompileError> {
+    Err(CompileError { pos, msg: msg.into() })
+}
+
+pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let (mut line, mut col) = (1u32, 1u32);
+    let mut out = Vec::with_capacity(src.len() / 3);
+
+    while i < b.len() {
+        let c = b[i];
+        let pos = Pos { line, col };
+        // whitespace & comments
+        if c == b'\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        if c.is_ascii_alphabetic() || c == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let s = &src[start..i];
+            let t = match s {
+                "fn" => Tok::Fn,
+                "inline" => Tok::Inline,
+                "extern" => Tok::Extern,
+                "const" => Tok::Const,
+                "let" => Tok::Let,
+                "mut" => Tok::Mut,
+                "struct" => Tok::Struct,
+                "if" => Tok::If,
+                "else" => Tok::Else,
+                "while" => Tok::While,
+                "loop" => Tok::Loop,
+                "for" => Tok::For,
+                "in" => Tok::In,
+                "break" => Tok::Break,
+                "continue" => Tok::Continue,
+                "return" => Tok::Return,
+                "as" => Tok::As,
+                "true" => Tok::True,
+                "false" => Tok::False,
+                _ => Tok::Ident(s.to_string()),
+            };
+            col += (i - start) as u32;
+            out.push((t, pos));
+            continue;
+        }
+        if c == b'0' && i + 2 < b.len() && (b[i + 1] == b'x' || b[i + 1] == b'X') && b[i + 2].is_ascii_hexdigit() {
+            // hex literal: 0xCF0000, 0x8000_0000 (up to 64 bits; the bit pattern is kept)
+            i += 2;
+            while i < b.len() && (b[i].is_ascii_hexdigit() || b[i] == b'_') {
+                i += 1;
+            }
+            let digits: String = src[start + 2..i].chars().filter(|&ch| ch != '_').collect();
+            let mut suffix = None;
+            for s in ["i32", "i64"] {
+                if src[i..].starts_with(s) && !src[i + 3..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+                    suffix = Some(s.to_string());
+                    i += 3;
+                }
+            }
+            col += (i - start) as u32;
+            match u64::from_str_radix(&digits, 16) {
+                Ok(v) => out.push((Tok::Int(v as i64, suffix, true), pos)),
+                Err(_) => return err(pos, format!("hex literal `0x{digits}` does not fit in 64 bits")),
+            }
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            let mut is_float = false;
+            // "1.5" is a float, but "0..10" is a range
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                let mut j = i + 1;
+                if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                    j += 1;
+                }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    is_float = true;
+                    i = j;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            let num: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
+            // optional type suffix: 1i32, 1.0f32, 1_f32
+            let mut suffix = None;
+            let sstart = i;
+            if i < b.len() && (b[i] == b'i' || b[i] == b'f') {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let s = &src[sstart..j];
+                if matches!(s, "i32" | "i64" | "f32" | "f64") {
+                    suffix = Some(s.to_string());
+                    i = j;
+                }
+            }
+            col += (i - start) as u32;
+            let float_suffix = matches!(suffix.as_deref(), Some("f32" | "f64"));
+            if is_float || float_suffix {
+                match num.parse::<f64>() {
+                    Ok(v) => out.push((Tok::Float(v, suffix), pos)),
+                    Err(_) => return err(pos, format!("bad float literal `{num}`")),
+                }
+            } else {
+                match num.parse::<i64>() {
+                    Ok(v) => out.push((Tok::Int(v, suffix, false), pos)),
+                    Err(_) => return err(pos, format!("bad integer literal `{num}`")),
+                }
+            }
+            continue;
+        }
+        if c == b'"' {
+            // string literal: \n \t \r \0 \\ \" \xNN
+            i += 1;
+            let mut bytes = Vec::new();
+            loop {
+                if i >= b.len() || b[i] == b'\n' {
+                    return err(pos, "unterminated string literal");
+                }
+                match b[i] {
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    b'\\' => {
+                        let esc = *b.get(i + 1).unwrap_or(&0);
+                        i += 2;
+                        bytes.push(match esc {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'r' => b'\r',
+                            b'0' => 0,
+                            b'\\' => b'\\',
+                            b'"' => b'"',
+                            b'x' => {
+                                let hex = src.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+                                i += 2;
+                                match hex {
+                                    Some(v) => v,
+                                    None => return err(pos, "bad \\x escape (need two hex digits)"),
+                                }
+                            }
+                            _ => return err(pos, format!("unknown escape `\\{}`", esc as char)),
+                        });
+                    }
+                    ch => {
+                        bytes.push(ch);
+                        i += 1;
+                    }
+                }
+            }
+            col += (i - start) as u32;
+            out.push((Tok::Str(bytes), pos));
+            continue;
+        }
+        let two = if i + 1 < b.len() { [c, b[i + 1]] } else { [c, 0] };
+        let t2 = match &two {
+            b"::" => Some(Tok::ColonColon),
+            b"->" => Some(Tok::Arrow),
+            b".." => Some(Tok::DotDot),
+            b"==" => Some(Tok::EqEq),
+            b"!=" => Some(Tok::Ne),
+            b"<=" => Some(Tok::Le),
+            b">=" => Some(Tok::Ge),
+            b"&&" => Some(Tok::AndAnd),
+            b"||" => Some(Tok::OrOr),
+            b"<<" => Some(Tok::Shl),
+            b">>" => Some(Tok::Shr),
+            b"+=" => Some(Tok::PlusEq),
+            b"-=" => Some(Tok::MinusEq),
+            b"*=" => Some(Tok::StarEq),
+            b"/=" => Some(Tok::SlashEq),
+            _ => None,
+        };
+        if let Some(t) = t2 {
+            out.push((t, pos));
+            i += 2;
+            col += 2;
+            continue;
+        }
+        let t = match c {
+            b'(' => Tok::LParen,
+            b')' => Tok::RParen,
+            b'{' => Tok::LBrace,
+            b'}' => Tok::RBrace,
+            b'[' => Tok::LBracket,
+            b']' => Tok::RBracket,
+            b',' => Tok::Comma,
+            b';' => Tok::Semi,
+            b':' => Tok::Colon,
+            b'.' => Tok::Dot,
+            b'+' => Tok::Plus,
+            b'-' => Tok::Minus,
+            b'*' => Tok::Star,
+            b'/' => Tok::Slash,
+            b'%' => Tok::Percent,
+            b'=' => Tok::Eq,
+            b'<' => Tok::Lt,
+            b'>' => Tok::Gt,
+            b'!' => Tok::Bang,
+            b'&' => Tok::Amp,
+            b'|' => Tok::Pipe,
+            b'^' => Tok::Caret,
+            _ => return err(pos, format!("unexpected character `{}`", c as char)),
+        };
+        out.push((t, pos));
+        i += 1;
+        col += 1;
+    }
+    out.push((Tok::Eof, Pos { line, col }));
+    Ok(out)
+}

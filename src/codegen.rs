@@ -1,0 +1,2208 @@
+// Type checking + lowering to Cranelift IR in a single pass over each function.
+//
+// Design rules (the "what you write is what runs" contract):
+//  * Structs are plain values. A struct local is split into one SSA variable per
+//    scalar leaf, so it lives in registers; nothing is heap-allocated behind your back.
+//  * Memory is only touched through explicit pointers: `p[i]`, `p[i].field`.
+//    Layout is C-like (fields in declared order, natural alignment), so AoS vs SoA
+//    is a choice made in the source.
+//  * No implicit numeric conversions. Use `as`.
+//  * The only optimizations are Cranelift's (register allocation, instruction
+//    selection, simple local cleanups). No inlining, no vectorization, no reordering.
+use std::collections::{HashMap, HashSet};
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, UserFuncName, Value};
+use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{default_libcall_names, DataDescription, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+
+use crate::ast::*;
+use crate::lexer::{err, CompileError, Pos};
+
+type R<T> = Result<T, CompileError>;
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Ty {
+    Unit,
+    Never, // type of an expression that does not finish (return/break inside)
+    Bool,
+    U8,
+    I32,
+    I64,
+    F32,
+    F64,
+    Ptr(Box<Ty>),
+    Struct(usize),
+    // SIMD vector: 4 or 8 lanes of 32 bits. Lowered to one 128-bit Cranelift
+    // vector per 4 lanes (Cranelift's x64 backend has no 256-bit types, so an
+    // x8 vector is exactly two 128-bit registers and every op is two instructions).
+    Vec(Lane, u8),
+    // address of a function with the platform C calling convention: fn(params) -> ret
+    FnPtr(Vec<Ty>, Box<Ty>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lane {
+    F32,
+    I32,
+    Mask, // result of a vector comparison: each lane all-ones or all-zeros
+}
+
+impl Ty {
+    fn is_int(&self) -> bool {
+        matches!(self, Ty::U8 | Ty::I32 | Ty::I64)
+    }
+    fn is_float(&self) -> bool {
+        matches!(self, Ty::F32 | Ty::F64)
+    }
+    // scalar type of one lane (masks read as i32: -1 or 0)
+    fn lane_ty(&self) -> Option<Ty> {
+        match self {
+            Ty::Vec(Lane::F32, _) => Some(Ty::F32),
+            Ty::Vec(_, _) => Some(Ty::I32),
+            _ => None,
+        }
+    }
+}
+
+fn chunk_ir(l: Lane) -> ir::Type {
+    match l {
+        Lane::F32 => types::F32X4,
+        _ => types::I32X4,
+    }
+}
+
+struct FieldInfo {
+    name: String,
+    ty: Ty,
+    offset: u32,
+    leaf_start: usize,
+}
+
+struct StructInfo {
+    name: String,
+    fields: Vec<FieldInfo>,
+    size: u32,
+    align: u32,
+    nleaves: usize,
+}
+
+pub struct Types {
+    structs: Vec<StructInfo>,
+    by_name: HashMap<String, usize>,
+}
+
+impl Types {
+    fn build(defs: &[StructDef]) -> R<Types> {
+        let mut by_name = HashMap::new();
+        for (i, d) in defs.iter().enumerate() {
+            if by_name.insert(d.name.clone(), i).is_some() {
+                return err(d.pos, format!("struct `{}` defined twice", d.name));
+            }
+        }
+        let mut t = Types { structs: Vec::new(), by_name };
+        let mut done: Vec<Option<StructInfo>> = (0..defs.len()).map(|_| None).collect();
+        let mut state = vec![0u8; defs.len()];
+        for i in 0..defs.len() {
+            t.layout(i, defs, &mut done, &mut state)?;
+        }
+        t.structs = done.into_iter().map(|s| s.unwrap()).collect();
+        Ok(t)
+    }
+
+    // compute layout of struct i after its by-value dependencies (detects infinite size)
+    fn layout(&self, i: usize, defs: &[StructDef], done: &mut Vec<Option<StructInfo>>, state: &mut Vec<u8>) -> R<()> {
+        if state[i] == 2 {
+            return Ok(());
+        }
+        if state[i] == 1 {
+            return err(defs[i].pos, format!("struct `{}` contains itself by value (use a pointer)", defs[i].name));
+        }
+        state[i] = 1;
+        let mut fields = Vec::new();
+        let (mut off, mut align, mut leaves) = (0u32, 1u32, 0usize);
+        for (fname, fty) in &defs[i].fields {
+            if fields.iter().any(|f: &FieldInfo| &f.name == fname) {
+                return err(defs[i].pos, format!("field `{fname}` defined twice"));
+            }
+            let ty = self.resolve(fty)?;
+            if let Ty::Struct(j) = ty {
+                self.layout(j, defs, done, state)?;
+            }
+            let (fs, fa, nl) = match &ty {
+                Ty::Struct(j) => {
+                    let s = done[*j].as_ref().unwrap();
+                    (s.size, s.align, s.nleaves)
+                }
+                t => {
+                    let (s, a) = self.size_align(t);
+                    (s, a, self.nleaves(t))
+                }
+            };
+            off = off.next_multiple_of(fa);
+            fields.push(FieldInfo { name: fname.clone(), ty, offset: off, leaf_start: leaves });
+            off += fs;
+            align = align.max(fa);
+            leaves += nl;
+        }
+        done[i] = Some(StructInfo { name: defs[i].name.clone(), fields, size: off.next_multiple_of(align), align, nleaves: leaves });
+        state[i] = 2;
+        Ok(())
+    }
+
+    fn resolve(&self, t: &TypeAst) -> R<Ty> {
+        Ok(match t {
+            TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
+            TypeAst::Fn(ps, r) => {
+                let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
+                let r = match r {
+                    Some(r) => self.resolve(r)?,
+                    None => Ty::Unit,
+                };
+                Ty::FnPtr(ps, Box::new(r))
+            }
+            TypeAst::Named(n, pos) => match n.as_str() {
+                "u8" => Ty::U8,
+                "i32" => Ty::I32,
+                "i64" => Ty::I64,
+                "f32" => Ty::F32,
+                "f64" => Ty::F64,
+                "bool" => Ty::Bool,
+                "f32x4" => Ty::Vec(Lane::F32, 4),
+                "f32x8" => Ty::Vec(Lane::F32, 8),
+                "i32x4" => Ty::Vec(Lane::I32, 4),
+                "i32x8" => Ty::Vec(Lane::I32, 8),
+                "m32x4" => Ty::Vec(Lane::Mask, 4),
+                "m32x8" => Ty::Vec(Lane::Mask, 8),
+                _ => match self.by_name.get(n) {
+                    Some(&i) => Ty::Struct(i),
+                    None => return err(*pos, format!("unknown type `{n}`")),
+                },
+            },
+        })
+    }
+
+    fn size_align(&self, t: &Ty) -> (u32, u32) {
+        match t {
+            Ty::Unit | Ty::Never => (0, 1),
+            Ty::Bool | Ty::U8 => (1, 1),
+            Ty::I32 | Ty::F32 => (4, 4),
+            Ty::I64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
+            Ty::Struct(i) => (self.structs[*i].size, self.structs[*i].align),
+            Ty::Vec(_, n) => (*n as u32 * 4, *n as u32 * 4),
+        }
+    }
+
+    fn scalar_ir(t: &Ty) -> Option<ir::Type> {
+        Some(match t {
+            Ty::Bool | Ty::U8 => types::I8,
+            Ty::I32 => types::I32,
+            Ty::I64 | Ty::Ptr(_) | Ty::FnPtr(..) => types::I64,
+            Ty::F32 => types::F32,
+            Ty::F64 => types::F64,
+            _ => return None,
+        })
+    }
+
+    // scalar leaves of a type as (byte offset, machine type), in declaration order
+    fn leaves(&self, t: &Ty, base: u32, out: &mut Vec<(u32, ir::Type)>) {
+        if let Some(it) = Self::scalar_ir(t) {
+            out.push((base, it));
+        } else if let Ty::Struct(i) = t {
+            for f in &self.structs[*i].fields {
+                self.leaves(&f.ty, base + f.offset, out);
+            }
+        } else if let Ty::Vec(l, n) = t {
+            for k in 0..(*n as u32 / 4) {
+                out.push((base + 16 * k, chunk_ir(*l)));
+            }
+        }
+    }
+
+    fn leaf_list(&self, t: &Ty) -> Vec<(u32, ir::Type)> {
+        let mut v = Vec::new();
+        self.leaves(t, 0, &mut v);
+        v
+    }
+
+    fn nleaves(&self, t: &Ty) -> usize {
+        match t {
+            Ty::Struct(i) => self.structs[*i].nleaves,
+            Ty::Unit | Ty::Never => 0,
+            Ty::Vec(_, n) => *n as usize / 4,
+            _ => 1,
+        }
+    }
+
+    pub fn show(&self, t: &Ty) -> String {
+        match t {
+            Ty::Unit => "()".into(),
+            Ty::Never => "!".into(),
+            Ty::Bool => "bool".into(),
+            Ty::U8 => "u8".into(),
+            Ty::I32 => "i32".into(),
+            Ty::I64 => "i64".into(),
+            Ty::F32 => "f32".into(),
+            Ty::F64 => "f64".into(),
+            Ty::Ptr(t) => format!("*{}", self.show(t)),
+            Ty::Struct(i) => self.structs[*i].name.clone(),
+            Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
+            Ty::FnPtr(ps, r) => {
+                let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
+                match **r {
+                    Ty::Unit => format!("fn({})", ps.join(", ")),
+                    _ => format!("fn({}) -> {}", ps.join(", "), self.show(r)),
+                }
+            }
+        }
+    }
+
+    // Signature of a function with the platform C calling convention, and how each koto
+    // value maps onto it. Structs by value follow the Win64 rules: a struct of exactly
+    // 1, 2, 4 or 8 bytes travels as one integer register (argument or return value);
+    // any other struct argument is copied to the caller's stack and passed by address;
+    // any other struct return value is written to a caller buffer whose address is a
+    // hidden first argument.
+    fn c_sig(&self, module: &dyn Module, params: &[Ty], ret: &Ty, structs: bool, pos: Pos, what: &str) -> R<(ir::Signature, CAbi)> {
+        let mut sig = module.make_signature();
+        let ptr = module.target_config().pointer_type();
+        let in_reg = |size: u32| match size {
+            1 => Some(types::I8),
+            2 => Some(types::I16),
+            4 => Some(types::I32),
+            8 => Some(types::I64),
+            _ => None,
+        };
+        let scalar = |t: &Ty| -> R<AbiParam> {
+            let Some(it) = Self::scalar_ir(t) else {
+                return err(pos, format!("{what}: `{}` cannot cross the C calling convention (numbers, pointers and structs only)", self.show(t)));
+            };
+            Ok(match t {
+                Ty::Bool | Ty::U8 => AbiParam::new(it).uext(),
+                Ty::I32 => AbiParam::new(it).sext(),
+                _ => AbiParam::new(it),
+            })
+        };
+        let check_struct = |t: &Ty| -> R<()> {
+            if !structs {
+                return err(pos, format!("{what}: struct `{}` by value is supported only when calling C (pass a pointer instead)", self.show(t)));
+            }
+            if !cfg!(windows) {
+                return err(pos, format!("{what}: structs by value follow the Win64 rules, which this target does not use"));
+            }
+            Ok(())
+        };
+        let mut abi = CAbi { params: Vec::new(), ret: RetAbi::Unit };
+        match ret {
+            Ty::Unit => {}
+            Ty::Struct(_) => {
+                check_struct(ret)?;
+                match in_reg(self.size_align(ret).0) {
+                    Some(t) => {
+                        sig.returns.push(AbiParam::new(t));
+                        abi.ret = RetAbi::InReg;
+                    }
+                    None => {
+                        sig.params.push(AbiParam::new(ptr));
+                        abi.ret = RetAbi::Sret;
+                    }
+                }
+            }
+            t => {
+                sig.returns.push(scalar(t)?);
+                abi.ret = RetAbi::Scalar;
+            }
+        }
+        for p in params {
+            if let Ty::Struct(_) = p {
+                check_struct(p)?;
+                match in_reg(self.size_align(p).0) {
+                    Some(t) => {
+                        sig.params.push(AbiParam::new(t));
+                        abi.params.push(ArgAbi::InReg(t));
+                    }
+                    None => {
+                        sig.params.push(AbiParam::new(ptr));
+                        abi.params.push(ArgAbi::ByRef);
+                    }
+                }
+            } else {
+                sig.params.push(scalar(p)?);
+                abi.params.push(ArgAbi::Scalar);
+            }
+        }
+        Ok((sig, abi))
+    }
+}
+
+// How koto values are passed to / returned from a C-convention function (see Types::c_sig).
+#[derive(Clone, Debug)]
+enum ArgAbi {
+    Scalar,
+    InReg(ir::Type), // small struct, packed into one integer
+    ByRef,           // struct copied to a stack slot; its address is passed
+}
+
+#[derive(Clone, Debug)]
+enum RetAbi {
+    Unit,
+    Scalar,
+    InReg, // small struct in one integer register
+    Sret,  // hidden first argument: where the callee writes the struct
+}
+
+#[derive(Clone, Debug)]
+struct CAbi {
+    params: Vec<ArgAbi>,
+    ret: RetAbi,
+}
+
+enum Callee {
+    Direct(ir::FuncRef),
+    Indirect(ir::SigRef, Value),
+}
+
+struct FnInfo {
+    idx: usize, // index into Program::fns
+    inline: bool,
+    has_return: bool,
+    id: FuncId,
+    params: Vec<Ty>,
+    ret: Ty,
+    // Some for functions with the C calling convention (`extern fn`): they can be
+    // called from C and used as function pointers
+    cabi: Option<CAbi>,
+}
+
+// ---------------------------------------------------------------- driver
+
+pub struct Options {
+    pub opt_speed: bool,
+    pub verify: bool,
+    pub print_clif: bool,
+    pub print_asm: bool,
+}
+
+pub struct Stats {
+    pub code_bytes: usize,
+    pub num_fns: usize,
+}
+
+// JIT result: code is in this process's memory
+pub struct Compiled {
+    pub module: JITModule,
+    pub main: *const u8,
+    pub main_returns_i64: bool,
+    pub stats: Stats,
+}
+
+// AOT result: a COFF object file, plus the libraries its `extern` declarations name
+pub struct Object {
+    pub bytes: Vec<u8>,
+    pub libs: Vec<String>,
+    pub stats: Stats,
+}
+
+struct Host {
+    print_i64: FuncId,
+    print_f64: FuncId,
+    alloc: FuncId,
+    free: FuncId,
+    clock: FuncId,
+}
+
+fn make_isa(opts: &Options) -> cranelift_codegen::isa::OwnedTargetIsa {
+    let mut flags = settings::builder();
+    flags.set("opt_level", if opts.opt_speed { "speed" } else { "none" }).unwrap();
+    flags.set("enable_verifier", if opts.verify { "true" } else { "false" }).unwrap();
+    flags.set("use_colocated_libcalls", "false").unwrap();
+    flags.set("is_pic", "false").unwrap();
+    cranelift_native::builder()
+        .expect("host machine is not supported by Cranelift")
+        .finish(settings::Flags::new(flags))
+        .unwrap()
+}
+
+// libraries named by `extern "lib" fn` declarations, in first-use order
+fn extern_libs(prog: &Program) -> Vec<String> {
+    let mut libs: Vec<String> = Vec::new();
+    for e in &prog.externs {
+        if let Some(l) = &e.lib {
+            if !libs.contains(l) {
+                libs.push(l.clone());
+            }
+        }
+    }
+    libs
+}
+
+mod win {
+    use std::ffi::CString;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(name: *const u8) -> usize;
+        fn GetProcAddress(module: usize, name: *const u8) -> *const u8;
+    }
+    pub fn load(dll: &str) -> usize {
+        let c = CString::new(dll).unwrap();
+        unsafe { LoadLibraryA(c.as_ptr() as *const u8) }
+    }
+    pub fn symbol(module: usize, name: &str) -> Option<*const u8> {
+        let c = CString::new(name).ok()?;
+        let p = unsafe { GetProcAddress(module, c.as_ptr() as *const u8) };
+        (!p.is_null()).then_some(p)
+    }
+}
+
+pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
+    let mut jb = JITBuilder::with_isa(make_isa(opts), default_libcall_names());
+    // the runtime is linked into the compiler itself (same source as koto_rt.lib)
+    jb.symbol("koto_print_i64", crate::rt::koto_print_i64 as *const u8);
+    jb.symbol("koto_print_f64", crate::rt::koto_print_f64 as *const u8);
+    jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
+    jb.symbol("koto_free", crate::rt::koto_free as *const u8);
+    jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
+    // C functions: look in the DLLs the program names, then the C runtime and kernel32
+    let mut handles = Vec::new();
+    let dlls = extern_libs(prog).into_iter().map(|l| format!("{l}.dll")).chain(["ucrtbase.dll".into(), "kernel32.dll".into()]);
+    for dll in dlls {
+        match win::load(&dll) {
+            0 => return err(Pos { line: 1, col: 1 }, format!("cannot load `{dll}`")),
+            h => handles.push(h),
+        }
+    }
+    jb.symbol_lookup_fn(Box::new(move |name| handles.iter().find_map(|&h| win::symbol(h, name))));
+    let mut module = JITModule::new(jb);
+    let out = lower_program(&mut module, prog, opts, false)?;
+    module.finalize_definitions().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("link error: {e}") })?;
+    let main = module.get_finalized_function(out.main_id);
+    Ok(Compiled { module, main, main_returns_i64: out.main_returns_i64, stats: out.stats })
+}
+
+pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
+    let builder = ObjectBuilder::new(make_isa(opts), "koto", default_libcall_names()).unwrap();
+    let mut module = ObjectModule::new(builder);
+    let out = lower_program(&mut module, prog, opts, true)?;
+    let bytes = module.finish().emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("cannot write object file: {e}") })?;
+    Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
+}
+
+struct Lowered {
+    main_id: FuncId,
+    main_returns_i64: bool,
+    stats: Stats,
+}
+
+// Declare and define every function of the program in `module` (JIT or object file).
+// With `c_entry`, also define the C `main(argc, argv) -> i32` that the C runtime calls.
+fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entry: bool) -> R<Lowered> {
+    let types = Types::build(&prog.structs)?;
+    let ptr_ty = module.target_config().pointer_type();
+
+    // runtime imports (platform C calling convention)
+    let import = |m: &mut dyn Module, name: &str, params: &[ir::Type], rets: &[ir::Type]| {
+        let mut sig = m.make_signature();
+        sig.params.extend(params.iter().map(|&t| AbiParam::new(t)));
+        sig.returns.extend(rets.iter().map(|&t| AbiParam::new(t)));
+        m.declare_function(name, Linkage::Import, &sig).unwrap()
+    };
+    let host = Host {
+        print_i64: import(module, "koto_print_i64", &[types::I64], &[]),
+        print_f64: import(module, "koto_print_f64", &[types::F64], &[]),
+        alloc: import(module, "koto_alloc", &[types::I64], &[ptr_ty]),
+        free: import(module, "koto_free", &[ptr_ty], &[]),
+        clock: import(module, "koto_clock", &[], &[types::F64]),
+    };
+
+    // declare every function first so calls can go in any order
+    let mut fns: HashMap<String, FnInfo> = HashMap::new();
+    let mut sigs = Vec::new();
+    for f in &prog.fns {
+        if fns.contains_key(&f.name) {
+            return err(f.pos, format!("function `{}` defined twice", f.name));
+        }
+        let params: Vec<Ty> = f.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
+        let ret = match &f.ret {
+            Some(t) => types.resolve(t)?,
+            None => Ty::Unit,
+        };
+        if f.c_abi && f.name == "main" {
+            return err(f.pos, "`main` cannot be `extern`");
+        }
+        let mut cabi = None;
+        let sig = if f.c_abi {
+            // callable from C: platform convention, scalars and pointers only
+            let (sig, abi) = types.c_sig(&*module, &params, &ret, false, f.pos, &format!("extern fn `{}`", f.name))?;
+            cabi = Some(abi);
+            sig
+        } else {
+            let mut sig = module.make_signature();
+            // internal functions use the `tail` convention: many return registers,
+            // so small structs (e.g. a Vec3) come back in registers, not memory.
+            if f.name != "main" {
+                sig.call_conv = CallConv::Tail;
+            }
+            for p in &params {
+                for (_, t) in types.leaf_list(p) {
+                    sig.params.push(AbiParam::new(t));
+                }
+            }
+            for (_, t) in types.leaf_list(&ret) {
+                sig.returns.push(AbiParam::new(t));
+            }
+            sig
+        };
+        // symbol names are prefixed so they never clash with C/OS symbols (e.g. the C `main`)
+        // an inline fn is never called, so it gets no symbol (an undefined one would fail to link)
+        let id = if f.inline {
+            FuncId::from_u32(u32::MAX)
+        } else {
+            module.declare_function(&format!("koto_fn_{}", f.name), Linkage::Local, &sig).unwrap()
+        };
+        if f.inline && f.name == "main" {
+            return err(f.pos, "`main` cannot be `inline`");
+        }
+        let idx = fns.len();
+        fns.insert(f.name.clone(), FnInfo { idx, inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        sigs.push(sig);
+    }
+    // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
+    for e in &prog.externs {
+        if fns.contains_key(&e.name) {
+            return err(e.pos, format!("function `{}` defined twice", e.name));
+        }
+        let params: Vec<Ty> = e.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
+        let ret = match &e.ret {
+            Some(t) => types.resolve(t)?,
+            None => Ty::Unit,
+        };
+        let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
+        let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
+        fns.insert(e.name.clone(), FnInfo { idx: usize::MAX, inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+    }
+    // constants: `const NAME: T = literal;`, substituted at each use
+    let mut consts: HashMap<String, (Ty, &Expr)> = HashMap::new();
+    for c in &prog.consts {
+        if consts.contains_key(&c.name) || fns.contains_key(&c.name) {
+            return err(c.pos, format!("`{}` defined twice", c.name));
+        }
+        let ty = types.resolve(&c.ty)?;
+        let lit = match &c.value.kind {
+            ExprKind::Unary(UnOp::Neg, x) => &x.kind,
+            k => k,
+        };
+        let ok = match lit {
+            ExprKind::Int(..) => ty.is_int(),
+            ExprKind::Float(..) => ty.is_float(),
+            ExprKind::Bool(_) => ty == Ty::Bool && matches!(c.value.kind, ExprKind::Bool(_)),
+            _ => false,
+        };
+        if !ok {
+            return err(c.value.pos, format!("constant `{}` must be a `{}` literal", c.name, types.show(&ty)));
+        }
+        consts.insert(c.name.clone(), (ty, &c.value));
+    }
+    let main = match fns.get("main") {
+        Some(m) if m.idx != usize::MAX => m,
+        _ => return err(Pos { line: 1, col: 1 }, "no `fn main()` found"),
+    };
+    if !main.params.is_empty() || !matches!(main.ret, Ty::Unit | Ty::I64) {
+        return err(prog.fns.iter().find(|f| f.name == "main").unwrap().pos, "main must be `fn main()` or `fn main() -> i64`");
+    }
+    let main_returns_i64 = main.ret == Ty::I64;
+    let main_id = main.id;
+
+    let mut ctx = module.make_context();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut code_bytes = 0;
+    let mut num_fns = 0;
+    let mut expanded: HashSet<usize> = HashSet::new();
+    let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
+    order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
+    for (f, sig) in order {
+        let info = &fns[&f.name];
+        let check_only = f.inline; // an inline fn is never called; compile it only to type-check it
+        if check_only && expanded.contains(&info.idx) {
+            continue;
+        }
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, info.id.as_u32());
+        {
+            let b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let mut cx = FnCx {
+                b,
+                types: &types,
+                fns: &fns,
+                consts: &consts,
+                prog,
+                expanded: &mut expanded,
+                inline_stack: Vec::new(),
+                inline_ret: None,
+                host: &host,
+                module: &mut *module,
+                refs: HashMap::new(),
+                scopes: Vec::new(),
+                loops: Vec::new(),
+                ret: info.ret.clone(),
+                term: false,
+            };
+            cx.function(f, &info.params)?;
+            let cfg = cx.module.target_config();
+            cx.b.finalize(cfg);
+        }
+        if check_only {
+            module.clear_context(&mut ctx);
+            continue;
+        }
+        if opts.print_clif {
+            println!("; ---- {} (CLIF)\n{}", f.name, ctx.func.display());
+        }
+        if opts.print_asm {
+            ctx.set_disasm(true);
+        }
+        module
+            .define_function(info.id, &mut ctx)
+            .map_err(|e| CompileError { pos: f.pos, msg: format!("backend error in `{}`: {e:?}", f.name) })?;
+        let cc = ctx.compiled_code().unwrap();
+        code_bytes += cc.code_info().total_size as usize;
+        num_fns += 1;
+        if opts.print_asm {
+            if let Some(asm) = &cc.vcode {
+                println!("; ---- {} (machine code, {} bytes)\n{}", f.name, cc.code_info().total_size, asm);
+            }
+        }
+        module.clear_context(&mut ctx);
+    }
+
+    if c_entry {
+        // int main(int argc, char **argv) { return (int)koto_main(); }
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.returns.push(AbiParam::new(types::I32));
+        let id = module.declare_function("main", Linkage::Export, &sig).unwrap();
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let blk = b.create_block();
+            b.append_block_params_for_function_params(blk);
+            b.switch_to_block(blk);
+            let callee = module.declare_func_in_func(main_id, b.func);
+            let call = b.ins().call(callee, &[]);
+            let code = match b.inst_results(call).first().copied() {
+                Some(v) => b.ins().ireduce(types::I32, v),
+                None => b.ins().iconst(types::I32, 0),
+            };
+            b.ins().return_(&[code]);
+            b.seal_all_blocks();
+            b.finalize(module.target_config());
+        }
+        module.define_function(id, &mut ctx).unwrap();
+        code_bytes += ctx.compiled_code().unwrap().code_info().total_size as usize;
+        module.clear_context(&mut ctx);
+    }
+    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns } })
+}
+
+// ---------------------------------------------------------------- per-function lowering
+
+#[derive(Clone)]
+struct V {
+    ty: Ty,
+    vals: Vec<Value>,
+}
+
+impl V {
+    fn unit() -> V {
+        V { ty: Ty::Unit, vals: vec![] }
+    }
+    fn never() -> V {
+        V { ty: Ty::Never, vals: vec![] }
+    }
+    fn one(ty: Ty, v: Value) -> V {
+        V { ty, vals: vec![v] }
+    }
+}
+
+struct Local {
+    ty: Ty,
+    vars: Vec<Variable>,
+    mutable: bool,
+}
+
+enum Place {
+    Vars { ty: Ty, vars: Vec<Variable>, mutable: bool, name: String },
+    Mem { ty: Ty, addr: Value, off: u32 },
+    // one lane of a vector held in a variable (read = extractlane, write = insertlane)
+    Lane { ty: Ty, var: Variable, lane: u8, mutable: bool, name: String },
+    // a temporary value (read-only), e.g. `f(x).y`
+    Val(V),
+}
+
+impl Place {
+    fn ty(&self) -> &Ty {
+        match self {
+            Place::Vars { ty, .. } | Place::Mem { ty, .. } | Place::Lane { ty, .. } => ty,
+            Place::Val(v) => &v.ty,
+        }
+    }
+}
+
+struct LoopCx {
+    cont: ir::Block,
+    exit: ir::Block,
+    breaks: usize,
+}
+
+struct FnCx<'a, 'f> {
+    b: FunctionBuilder<'f>,
+    types: &'a Types,
+    fns: &'a HashMap<String, FnInfo>,
+    consts: &'a HashMap<String, (Ty, &'a Expr)>,
+    prog: &'a Program,
+    expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
+    inline_stack: Vec<usize>,         // inline fns being expanded right now (recursion check)
+    inline_ret: Option<ir::Block>,    // `return` inside an expanded inline fn jumps here
+    host: &'a Host,
+    module: &'a mut dyn Module,
+    refs: HashMap<FuncId, ir::FuncRef>,
+    scopes: Vec<HashMap<String, Local>>,
+    loops: Vec<LoopCx>,
+    ret: Ty,
+    term: bool, // current block already ended (return/break/continue)
+}
+
+// evaluate an operand; if it diverged, the whole expression diverges
+macro_rules! val {
+    ($s:ident, $e:expr, $exp:expr) => {{
+        let v = $s.expr($e, $exp)?;
+        if $s.term {
+            return Ok(V::never());
+        }
+        v
+    }};
+}
+
+fn mem() -> MemFlagsData {
+    MemFlagsData::trusted()
+}
+
+impl<'a, 'f> FnCx<'a, 'f> {
+    fn show(&self, t: &Ty) -> String {
+        self.types.show(t)
+    }
+
+    fn expect_ty(&self, pos: Pos, want: &Ty, got: &Ty, what: &str) -> R<()> {
+        if want == got || *got == Ty::Never {
+            Ok(())
+        } else {
+            err(pos, format!("{what}: expected `{}`, found `{}`", self.show(want), self.show(got)))
+        }
+    }
+
+    fn func_ref(&mut self, id: FuncId) -> ir::FuncRef {
+        if let Some(r) = self.refs.get(&id) {
+            return *r;
+        }
+        let r = self.module.declare_func_in_func(id, self.b.func);
+        self.refs.insert(id, r);
+        r
+    }
+
+    fn new_vars(&mut self, ty: &Ty) -> Vec<Variable> {
+        self.types.leaf_list(ty).into_iter().map(|(_, t)| self.b.declare_var(t)).collect()
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Local> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn function(&mut self, f: &FnDef, params: &[Ty]) -> R<()> {
+        let entry = self.b.create_block();
+        self.b.append_block_params_for_function_params(entry);
+        self.b.switch_to_block(entry);
+        let args = self.b.block_params(entry).to_vec();
+        let mut scope = HashMap::new();
+        let mut k = 0;
+        for (p, ty) in f.params.iter().zip(params) {
+            let vars = self.new_vars(ty);
+            for &v in &vars {
+                self.b.def_var(v, args[k]);
+                k += 1;
+            }
+            scope.insert(p.name.clone(), Local { ty: ty.clone(), vars, mutable: p.mutable });
+        }
+        self.scopes.push(scope);
+        let ret = self.ret.clone();
+        let v = self.block(&f.body, Some(&ret))?;
+        if !self.term {
+            if v.ty != ret {
+                let pos = f.body.tail.as_ref().map(|t| t.pos).unwrap_or(f.pos);
+                return err(pos, format!("function `{}` must return `{}`, but its body ends with `{}`", f.name, self.show(&ret), self.show(&v.ty)));
+            }
+            self.b.ins().return_(&v.vals);
+        }
+        self.b.seal_all_blocks();
+        Ok(())
+    }
+
+    fn block(&mut self, blk: &Block, exp: Option<&Ty>) -> R<V> {
+        self.scopes.push(HashMap::new());
+        for s in &blk.stmts {
+            if self.term {
+                break; // unreachable code after return/break is dropped
+            }
+            self.stmt(s)?;
+        }
+        let v = if self.term {
+            V::never()
+        } else if let Some(t) = &blk.tail {
+            self.expr(t, exp)?
+        } else {
+            V::unit()
+        };
+        self.scopes.pop();
+        Ok(if self.term { V::never() } else { v })
+    }
+
+    // start emitting into `blk` (a block that has predecessors)
+    fn enter(&mut self, blk: ir::Block) {
+        self.b.switch_to_block(blk);
+        self.term = false;
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<()> {
+        match s {
+            Stmt::Let { name, mutable, ty, init, pos } => {
+                let declared = match ty {
+                    Some(t) => Some(self.types.resolve(t)?),
+                    None => None,
+                };
+                let v = self.expr(init, declared.as_ref())?;
+                if self.term {
+                    return Ok(());
+                }
+                if let Some(d) = &declared {
+                    self.expect_ty(init.pos, d, &v.ty, &format!("initializer of `{name}`"))?;
+                }
+                if v.ty == Ty::Unit {
+                    return err(*pos, format!("`{name}` would have type `()`"));
+                }
+                let vars = self.new_vars(&v.ty);
+                for (var, val) in vars.iter().zip(&v.vals) {
+                    self.b.def_var(*var, *val);
+                }
+                self.scopes.last_mut().unwrap().insert(name.clone(), Local { ty: v.ty, vars, mutable: *mutable });
+            }
+            Stmt::Assign { target, op, value, pos } => {
+                let place = match self.place(target)? {
+                    Some(p) => p,
+                    None => return err(target.pos, "left side of assignment is not assignable"),
+                };
+                if self.term {
+                    return Ok(());
+                }
+                match &place {
+                    Place::Vars { mutable: false, name, .. } | Place::Lane { mutable: false, name, .. } => {
+                        return err(*pos, format!("cannot assign to `{name}`: declare it with `let mut`"));
+                    }
+                    Place::Val(_) => return err(target.pos, "cannot assign to a temporary value"),
+                    _ => {}
+                }
+                let pty = place.ty().clone();
+                let rhs = self.expr(value, Some(&pty))?;
+                if self.term {
+                    return Ok(());
+                }
+                let newv = match op {
+                    None => rhs,
+                    Some(op) => {
+                        let cur = self.read(&place);
+                        self.binop_values(*op, cur, rhs, *pos)?
+                    }
+                };
+                self.expect_ty(value.pos, &pty, &newv.ty, "assignment")?;
+                self.write(&place, &newv);
+            }
+            Stmt::Expr(e) => {
+                self.expr(e, None)?;
+            }
+            Stmt::While { cond, body } => {
+                let header = self.b.create_block();
+                let body_b = self.b.create_block();
+                let exit = self.b.create_block();
+                self.b.ins().jump(header, &[]);
+                self.enter(header);
+                let c = self.expr(cond, Some(&Ty::Bool))?;
+                if self.term {
+                    return Ok(());
+                }
+                self.expect_ty(cond.pos, &Ty::Bool, &c.ty, "while condition")?;
+                self.b.ins().brif(c.vals[0], body_b, &[], exit, &[]);
+                self.enter(body_b);
+                self.loops.push(LoopCx { cont: header, exit, breaks: 0 });
+                self.block(body, None)?;
+                self.loops.pop();
+                if !self.term {
+                    self.b.ins().jump(header, &[]);
+                }
+                self.enter(exit);
+            }
+            Stmt::Loop { body } => {
+                let body_b = self.b.create_block();
+                let exit = self.b.create_block();
+                self.b.ins().jump(body_b, &[]);
+                self.enter(body_b);
+                self.loops.push(LoopCx { cont: body_b, exit, breaks: 0 });
+                self.block(body, None)?;
+                let lc = self.loops.pop().unwrap();
+                if !self.term {
+                    self.b.ins().jump(body_b, &[]);
+                }
+                if lc.breaks > 0 {
+                    self.enter(exit);
+                } else {
+                    self.term = true; // infinite loop: code after it is unreachable
+                }
+            }
+            Stmt::For { var, start, end, body, pos } => {
+                // for i in a..b  ==  let i = a; let end = b; while i < end { body; i += 1 }
+                // `0..n`: an untyped literal start takes the type of the end (a literal has
+                // no side effects, so evaluating the end first changes nothing)
+                let (s, e) = if Self::is_untyped_literal(start) && !Self::is_untyped_literal(end) {
+                    let e = self.expr(end, None)?;
+                    if self.term {
+                        return Ok(());
+                    }
+                    let s = self.expr(start, Some(&e.ty))?;
+                    (s, e)
+                } else {
+                    let s = self.expr(start, None)?;
+                    if self.term {
+                        return Ok(());
+                    }
+                    let e = self.expr(end, Some(&s.ty))?;
+                    (s, e)
+                };
+                if self.term {
+                    return Ok(());
+                }
+                if !s.ty.is_int() {
+                    return err(*pos, format!("for-range must be over integers, found `{}`", self.show(&s.ty)));
+                }
+                self.expect_ty(end.pos, &s.ty, &e.ty, "range end")?;
+                let ity = s.ty.clone();
+                let iv = self.b.declare_var(Types::scalar_ir(&ity).unwrap());
+                self.b.def_var(iv, s.vals[0]);
+                let header = self.b.create_block();
+                let body_b = self.b.create_block();
+                let inc = self.b.create_block();
+                let exit = self.b.create_block();
+                self.b.ins().jump(header, &[]);
+                self.enter(header);
+                let i = self.b.use_var(iv);
+                let c = self.b.ins().icmp(IntCC::SignedLessThan, i, e.vals[0]);
+                self.b.ins().brif(c, body_b, &[], exit, &[]);
+                self.enter(body_b);
+                let mut scope = HashMap::new();
+                scope.insert(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false });
+                self.scopes.push(scope);
+                self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
+                self.block(body, None)?;
+                self.loops.pop();
+                self.scopes.pop();
+                if !self.term {
+                    self.b.ins().jump(inc, &[]);
+                }
+                self.enter(inc);
+                let i = self.b.use_var(iv);
+                let i1 = self.b.ins().iadd_imm_s(i, 1);
+                self.b.def_var(iv, i1);
+                self.b.ins().jump(header, &[]);
+                self.enter(exit);
+            }
+            Stmt::Break(pos) | Stmt::Continue(pos) => {
+                let is_break = matches!(s, Stmt::Break(_));
+                let Some(lc) = self.loops.last_mut() else {
+                    return err(*pos, "`break`/`continue` outside of a loop");
+                };
+                let target = if is_break {
+                    lc.breaks += 1;
+                    lc.exit
+                } else {
+                    lc.cont
+                };
+                self.b.ins().jump(target, &[]);
+                self.term = true;
+            }
+            Stmt::Return(e, pos) => {
+                let ret = self.ret.clone();
+                let v = match e {
+                    Some(e) => self.expr(e, Some(&ret))?,
+                    None => V::unit(),
+                };
+                if self.term {
+                    return Ok(());
+                }
+                self.expect_ty(e.as_ref().map(|e| e.pos).unwrap_or(*pos), &ret, &v.ty, "return value")?;
+                match self.inline_ret {
+                    Some(rb) => {
+                        let args: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
+                        self.b.ins().jump(rb, &args);
+                    }
+                    None => {
+                        self.b.ins().return_(&v.vals);
+                    }
+                }
+                self.term = true;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- places (things that can be read and assigned)
+
+    fn is_place(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_) | ExprKind::Index(..) => true,
+            ExprKind::Field(b, _) => Self::is_place(b),
+            _ => false,
+        }
+    }
+
+    fn place(&mut self, e: &Expr) -> R<Option<Place>> {
+        Ok(Some(match &e.kind {
+            ExprKind::Var(name) => match self.lookup(name) {
+                Some(l) => Place::Vars { ty: l.ty.clone(), vars: l.vars.clone(), mutable: l.mutable, name: name.clone() },
+                None => {
+                    let (consts, fns) = (self.consts, self.fns);
+                    if let Some((ty, value)) = consts.get(name) {
+                        let v = self.expr(value, Some(ty))?;
+                        self.expect_ty(value.pos, ty, &v.ty, &format!("constant `{name}`"))?;
+                        return Ok(Some(Place::Val(v)));
+                    }
+                    if let Some(f) = fns.get(name) {
+                        // a function used as a value: its address
+                        if f.cabi.is_none() {
+                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer"));
+                        }
+                        let fr = self.func_ref(f.id);
+                        let a = self.b.ins().func_addr(types::I64, fr);
+                        return Ok(Some(Place::Val(V::one(Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone())), a))));
+                    }
+                    return err(e.pos, format!("unknown variable `{name}`"));
+                }
+            },
+            ExprKind::Field(base, fname) => {
+                let Some(bp) = self.place(base)? else { return Ok(None) };
+                if let Ty::Vec(_, n) = bp.ty() {
+                    let Some(k) = ["x", "y", "z", "w"].iter().position(|l| l == fname).filter(|&k| k < *n as usize) else {
+                        return err(e.pos, format!("vector `{}` has no lane `{fname}` (lanes: x y z w or [k])", self.show(bp.ty())));
+                    };
+                    return Ok(Some(self.lane_place(bp, k as u32)));
+                }
+                let (fty, foff, lstart) = self.field_of(bp.ty(), fname, e.pos)?;
+                match bp {
+                    Place::Vars { vars, mutable, name, .. } => {
+                        let n = self.types.nleaves(&fty);
+                        Place::Vars { ty: fty, vars: vars[lstart..lstart + n].to_vec(), mutable, name }
+                    }
+                    Place::Mem { addr, off, .. } => Place::Mem { ty: fty, addr, off: off + foff },
+                    Place::Val(v) => {
+                        let n = self.types.nleaves(&fty);
+                        Place::Val(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() })
+                    }
+                    Place::Lane { .. } => unreachable!("lanes are scalars"),
+                }
+            }
+            ExprKind::Index(base, idx) => {
+                let bp = if Self::is_place(base) {
+                    match self.place(base)? {
+                        Some(p) => p,
+                        None => return Ok(None),
+                    }
+                } else {
+                    let v = self.expr(base, None)?;
+                    if self.term {
+                        return Ok(None);
+                    }
+                    Place::Val(v)
+                };
+                if let Ty::Vec(_, n) = bp.ty() {
+                    let n = *n as i64;
+                    let k = match idx.kind {
+                        ExprKind::Int(k, ..) if (0..n).contains(&k) => k,
+                        _ => return err(idx.pos, format!("vector lane index must be a constant 0..{}", n - 1)),
+                    };
+                    return Ok(Some(self.lane_place(bp, k as u32)));
+                }
+                let p = self.read(&bp);
+                let Ty::Ptr(elem) = &p.ty else {
+                    return err(base.pos, format!("only pointers can be indexed, found `{}`", self.show(&p.ty)));
+                };
+                let elem = (**elem).clone();
+                let i = self.expr(idx, Some(&Ty::I64))?;
+                if self.term {
+                    return Ok(None);
+                }
+                let iv = match i.ty {
+                    Ty::I64 => i.vals[0],
+                    Ty::I32 => self.b.ins().sextend(types::I64, i.vals[0]),
+                    _ => return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty))),
+                };
+                let (size, _) = self.types.size_align(&elem);
+                let byte = self.b.ins().imul_imm_s(iv, size as i64);
+                let addr = self.b.ins().iadd(p.vals[0], byte);
+                Place::Mem { ty: elem, addr, off: 0 }
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn lane_place(&mut self, bp: Place, k: u32) -> Place {
+        let lty = bp.ty().lane_ty().unwrap();
+        match bp {
+            Place::Vars { vars, mutable, name, .. } => Place::Lane { ty: lty, var: vars[(k / 4) as usize], lane: (k % 4) as u8, mutable, name },
+            Place::Mem { addr, off, .. } => Place::Mem { ty: lty, addr, off: off + 4 * k },
+            Place::Val(v) => Place::Val(V::one(lty, self.b.ins().extractlane(v.vals[(k / 4) as usize], (k % 4) as u8))),
+            Place::Lane { .. } => unreachable!("lanes are scalars"),
+        }
+    }
+
+    fn field_of(&self, ty: &Ty, fname: &str, pos: Pos) -> R<(Ty, u32, usize)> {
+        let Ty::Struct(si) = ty else {
+            return err(pos, format!("`{}` has no field `{fname}` (not a struct)", self.show(ty)));
+        };
+        let s = &self.types.structs[*si];
+        match s.fields.iter().find(|f| f.name == fname) {
+            Some(f) => Ok((f.ty.clone(), f.offset, f.leaf_start)),
+            None => err(pos, format!("struct `{}` has no field `{fname}`", s.name)),
+        }
+    }
+
+    fn read(&mut self, p: &Place) -> V {
+        match p {
+            Place::Vars { ty, vars, .. } => V { ty: ty.clone(), vals: vars.iter().map(|v| self.b.use_var(*v)).collect() },
+            Place::Mem { ty, addr, off } => {
+                let vals = self.types.leaf_list(ty).into_iter().map(|(o, t)| self.b.ins().load(t, mem(), *addr, (off + o) as i32)).collect();
+                V { ty: ty.clone(), vals }
+            }
+            Place::Lane { ty, var, lane, .. } => {
+                let v = self.b.use_var(*var);
+                V::one(ty.clone(), self.b.ins().extractlane(v, *lane))
+            }
+            Place::Val(v) => v.clone(),
+        }
+    }
+
+    fn write(&mut self, p: &Place, v: &V) {
+        match p {
+            Place::Vars { vars, .. } => {
+                for (var, val) in vars.iter().zip(&v.vals) {
+                    self.b.def_var(*var, *val);
+                }
+            }
+            Place::Mem { ty, addr, off } => {
+                for ((o, _), val) in self.types.leaf_list(ty).into_iter().zip(&v.vals) {
+                    self.b.ins().store(mem(), *val, *addr, (off + o) as i32);
+                }
+            }
+            Place::Lane { var, lane, .. } => {
+                let cur = self.b.use_var(*var);
+                let nv = self.b.ins().insertlane(cur, v.vals[0], *lane);
+                self.b.def_var(*var, nv);
+            }
+            Place::Val(_) => unreachable!("checked before write"),
+        }
+    }
+
+    // ---- expressions
+
+    fn expr(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
+        if Self::is_place(e) {
+            let p = self.place(e)?;
+            if self.term {
+                return Ok(V::never());
+            }
+            return Ok(self.read(&p.unwrap()));
+        }
+        match &e.kind {
+            ExprKind::Int(v, suf, hex) => {
+                // i32 range; a hex literal is a bit pattern, so 0xFFFF_FFFF is -1 as an i32 (C flags, handles)
+                let as_i32 = |v: i64| -> Option<i64> {
+                    if let Ok(x) = i32::try_from(v) {
+                        Some(x as i64)
+                    } else if *hex {
+                        u32::try_from(v).ok().map(|x| x as i32 as i64)
+                    } else {
+                        None
+                    }
+                };
+                if let (None, Some(vt @ Ty::Vec(Lane::I32, _))) = (suf, exp) {
+                    let Some(x) = as_i32(*v) else {
+                        return err(e.pos, format!("{v} does not fit in i32"));
+                    };
+                    let x = self.b.ins().iconst(types::I32, x);
+                    return Ok(self.splat(vt.clone(), x));
+                }
+                let ty = match suf.as_deref() {
+                    Some("i32") => Ty::I32,
+                    Some("i64") => Ty::I64,
+                    _ => match exp {
+                        Some(t) if t.is_int() => t.clone(),
+                        _ => Ty::I64,
+                    },
+                };
+                let mut v = *v;
+                if ty == Ty::I32 {
+                    match as_i32(v) {
+                        Some(x) => v = x,
+                        None => return err(e.pos, format!("{v} does not fit in i32")),
+                    }
+                }
+                if ty == Ty::U8 && u8::try_from(v).is_err() {
+                    return err(e.pos, format!("{v} does not fit in u8"));
+                }
+                let it = Types::scalar_ir(&ty).unwrap();
+                Ok(V::one(ty, self.b.ins().iconst(it, v)))
+            }
+            ExprKind::Float(v, suf) => {
+                if let (None, Some(vt @ Ty::Vec(Lane::F32, _))) = (suf, exp) {
+                    let x = self.b.ins().f32const(*v as f32);
+                    return Ok(self.splat(vt.clone(), x));
+                }
+                let ty = match suf.as_deref() {
+                    Some("f32") => Ty::F32,
+                    Some("f64") => Ty::F64,
+                    _ => match exp {
+                        Some(t) if t.is_float() => t.clone(),
+                        _ => Ty::F64,
+                    },
+                };
+                let val = if ty == Ty::F32 { self.b.ins().f32const(*v as f32) } else { self.b.ins().f64const(*v) };
+                Ok(V::one(ty, val))
+            }
+            ExprKind::Str(bytes) => {
+                // a NUL-terminated byte string in read-only data; its value is a *u8
+                let id = self.module.declare_anonymous_data(false, false).unwrap();
+                let mut desc = DataDescription::new();
+                let mut data = bytes.clone();
+                data.push(0);
+                desc.define(data.into_boxed_slice());
+                self.module.define_data(id, &desc).unwrap();
+                let gv = self.module.declare_data_in_func(id, self.b.func);
+                let p = self.b.ins().symbol_value(types::I64, gv);
+                Ok(V::one(Ty::Ptr(Box::new(Ty::U8)), p))
+            }
+            ExprKind::Bool(bv) => Ok(V::one(Ty::Bool, self.b.ins().iconst(types::I8, *bv as i64))),
+            ExprKind::Var(_) | ExprKind::Index(..) => unreachable!(),
+            ExprKind::Field(base, fname) => {
+                // field of a non-place value, e.g. `make_vec().x`
+                let v = val!(self, base, None);
+                if matches!(v.ty, Ty::Vec(..)) {
+                    let Some(k) = ["x", "y", "z", "w"].iter().position(|l| l == fname) else {
+                        return err(e.pos, format!("vector has no lane `{fname}`"));
+                    };
+                    let lp = self.lane_place(Place::Val(v), k as u32);
+                    return Ok(self.read(&lp));
+                }
+                let (fty, _, lstart) = self.field_of(&v.ty, fname, e.pos)?;
+                let n = self.types.nleaves(&fty);
+                Ok(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() })
+            }
+            ExprKind::Unary(op, inner) => {
+                let v = val!(self, inner, exp);
+                if let Ty::Vec(l, _) = v.ty {
+                    let vals = v.vals.iter().map(|&x| match (op, l) {
+                        (UnOp::Neg, Lane::F32) => Ok(self.b.ins().fneg(x)),
+                        (UnOp::Neg, Lane::I32) => Ok(self.b.ins().ineg(x)),
+                        (UnOp::Not, Lane::I32 | Lane::Mask) => Ok(self.b.ins().bnot(x)),
+                        _ => err(e.pos, format!("cannot apply {:?} to `{}`", op, self.types.show(&v.ty))),
+                    }).collect::<R<Vec<_>>>()?;
+                    return Ok(V { ty: v.ty, vals });
+                }
+                let x = v.vals.first().copied();
+                let r = match (op, &v.ty) {
+                    (UnOp::Neg, t) if t.is_int() => self.b.ins().ineg(x.unwrap()),
+                    (UnOp::Neg, t) if t.is_float() => self.b.ins().fneg(x.unwrap()),
+                    (UnOp::Not, Ty::Bool) => self.b.ins().bxor_imm_s(x.unwrap(), 1),
+                    (UnOp::Not, t) if t.is_int() => self.b.ins().bnot(x.unwrap()),
+                    _ => return err(e.pos, format!("cannot apply {:?} to `{}`", op, self.show(&v.ty))),
+                };
+                Ok(V::one(v.ty, r))
+            }
+            ExprKind::Binary(op, l, r) => self.binary(*op, l, r, exp, e.pos),
+            ExprKind::Cast(inner, t) => {
+                let to = self.types.resolve(t)?;
+                let v = val!(self, inner, None);
+                self.cast(v, to, e.pos)
+            }
+            ExprKind::StructLit { name, fields } => {
+                let Some(&si) = self.types.by_name.get(name) else {
+                    return err(e.pos, format!("unknown struct `{name}`"));
+                };
+                let types = self.types;
+                let s = &types.structs[si];
+                let mut got: Vec<Option<V>> = vec![None; s.fields.len()];
+                for (fname, fe) in fields {
+                    let Some(k) = s.fields.iter().position(|f| &f.name == fname) else {
+                        return err(fe.pos, format!("struct `{name}` has no field `{fname}`"));
+                    };
+                    if got[k].is_some() {
+                        return err(fe.pos, format!("field `{fname}` given twice"));
+                    }
+                    let v = val!(self, fe, Some(&s.fields[k].ty));
+                    self.expect_ty(fe.pos, &s.fields[k].ty, &v.ty, &format!("field `{fname}`"))?;
+                    got[k] = Some(v);
+                }
+                let mut vals = Vec::new();
+                for (k, g) in got.into_iter().enumerate() {
+                    match g {
+                        Some(v) => vals.extend(v.vals),
+                        None => return err(e.pos, format!("missing field `{}` in `{name}`", s.fields[k].name)),
+                    }
+                }
+                Ok(V { ty: Ty::Struct(si), vals })
+            }
+            ExprKind::Block(b) => self.block(b, exp),
+            ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
+            ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
+        }
+    }
+
+    fn if_expr(&mut self, cond: &Expr, then: &Block, els: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let c = val!(self, cond, Some(&Ty::Bool));
+        self.expect_ty(cond.pos, &Ty::Bool, &c.ty, "if condition")?;
+        let then_b = self.b.create_block();
+        let else_b = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(c.vals[0], then_b, &[], else_b, &[]);
+
+        let mut result: Option<Ty> = None;
+        self.enter(then_b);
+        let tv = self.block(then, exp)?;
+        let then_term = self.term;
+        if !then_term {
+            for (_, t) in self.types.leaf_list(&tv.ty) {
+                self.b.append_block_param(merge, t);
+            }
+            let args: Vec<BlockArg> = tv.vals.iter().map(|&v| BlockArg::Value(v)).collect();
+            self.b.ins().jump(merge, &args);
+            result = Some(tv.ty);
+        }
+
+        self.enter(else_b);
+        let ev = match els {
+            Some(e) => self.expr(e, result.as_ref().or(exp))?,
+            None => V::unit(),
+        };
+        let else_term = self.term;
+        if !else_term {
+            match &result {
+                Some(t) => {
+                    if *t != ev.ty {
+                        let msg = if els.is_none() {
+                            format!("`if` without `else` must have type `()`, found `{}`", self.show(t))
+                        } else {
+                            format!("`if` branches differ: `{}` vs `{}`", self.show(t), self.show(&ev.ty))
+                        };
+                        return err(pos, msg);
+                    }
+                }
+                None => {
+                    for (_, t) in self.types.leaf_list(&ev.ty) {
+                        self.b.append_block_param(merge, t);
+                    }
+                    result = Some(ev.ty.clone());
+                }
+            }
+            let args: Vec<BlockArg> = ev.vals.iter().map(|&v| BlockArg::Value(v)).collect();
+            self.b.ins().jump(merge, &args);
+        }
+        if then_term && else_term {
+            self.term = true;
+            return Ok(V::never());
+        }
+        self.enter(merge);
+        Ok(V { ty: result.unwrap(), vals: self.b.block_params(merge).to_vec() })
+    }
+
+    fn is_untyped_literal(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Int(_, None, _) | ExprKind::Float(_, None) => true,
+            ExprKind::Unary(UnOp::Neg, x) => Self::is_untyped_literal(x),
+            _ => false,
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let lv = val!(self, l, Some(&Ty::Bool));
+            self.expect_ty(l.pos, &Ty::Bool, &lv.ty, "operand of && / ||")?;
+            let rhs_b = self.b.create_block();
+            let merge = self.b.create_block();
+            self.b.append_block_param(merge, types::I8);
+            let a = [BlockArg::Value(lv.vals[0])];
+            if op == BinOp::And {
+                self.b.ins().brif(lv.vals[0], rhs_b, &[], merge, &a);
+            } else {
+                self.b.ins().brif(lv.vals[0], merge, &a, rhs_b, &[]);
+            }
+            self.enter(rhs_b);
+            let rv = self.expr(r, Some(&Ty::Bool))?;
+            if !self.term {
+                self.expect_ty(r.pos, &Ty::Bool, &rv.ty, "operand of && / ||")?;
+                self.b.ins().jump(merge, &[BlockArg::Value(rv.vals[0])]);
+            }
+            self.enter(merge);
+            return Ok(V::one(Ty::Bool, self.b.block_params(merge)[0]));
+        }
+        let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        // literal typing: `x * 2.0` gives the literal x's type, whichever side it is on
+        let (lv, rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
+            let rv = val!(self, r, if arith { exp } else { None });
+            let lv = val!(self, l, Some(&rv.ty));
+            (lv, rv)
+        } else {
+            let lv = val!(self, l, if arith { exp } else { None });
+            let rv = val!(self, r, Some(&lv.ty));
+            (lv, rv)
+        };
+        self.binop_values(op, lv, rv, pos)
+    }
+
+    fn binop_values(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
+        // pointer offset: `p + i` is the address of p[i] (i scaled by the element size)
+        if let (Ty::Ptr(elem), BinOp::Add | BinOp::Sub, Ty::I64 | Ty::I32) = (&lv.ty, op, &rv.ty) {
+            let i = if rv.ty == Ty::I32 { self.b.ins().sextend(types::I64, rv.vals[0]) } else { rv.vals[0] };
+            let (size, _) = self.types.size_align(elem);
+            let bytes = self.b.ins().imul_imm_s(i, size as i64);
+            let r = if op == BinOp::Add { self.b.ins().iadd(lv.vals[0], bytes) } else { self.b.ins().isub(lv.vals[0], bytes) };
+            return Ok(V::one(lv.ty, r));
+        }
+        if lv.ty != rv.ty {
+            return err(pos, format!("operands of {:?} differ: `{}` vs `{}` (use `as` to convert)", op, self.show(&lv.ty), self.show(&rv.ty)));
+        }
+        if let Ty::Vec(..) = lv.ty {
+            return self.vec_binop(op, lv, rv, pos);
+        }
+        let ty = lv.ty;
+        let (Some(&a), Some(&b)) = (lv.vals.first(), rv.vals.first()) else {
+            return err(pos, format!("{:?} is not defined for `{}`", op, self.show(&ty)));
+        };
+        if matches!(ty, Ty::Struct(_)) {
+            return err(pos, format!("{:?} is not defined for struct `{}` (write a function)", op, self.show(&ty)));
+        }
+        let ins = self.b.ins();
+        use BinOp::*;
+        let int_like = ty.is_int() || ty == Ty::Bool || matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..));
+        // u8 and pointers compare unsigned; i32/i64 signed
+        let unsigned = matches!(ty, Ty::U8 | Ty::Ptr(_) | Ty::FnPtr(..));
+        let cmp_int = |op| match (op, unsigned) {
+            (Eq, _) => IntCC::Equal,
+            (Ne, _) => IntCC::NotEqual,
+            (Lt, false) => IntCC::SignedLessThan,
+            (Le, false) => IntCC::SignedLessThanOrEqual,
+            (Gt, false) => IntCC::SignedGreaterThan,
+            (_, false) => IntCC::SignedGreaterThanOrEqual,
+            (Lt, true) => IntCC::UnsignedLessThan,
+            (Le, true) => IntCC::UnsignedLessThanOrEqual,
+            (Gt, true) => IntCC::UnsignedGreaterThan,
+            (_, true) => IntCC::UnsignedGreaterThanOrEqual,
+        };
+        let cmp_f = |op| match op {
+            Eq => FloatCC::Equal,
+            Ne => FloatCC::NotEqual,
+            Lt => FloatCC::LessThan,
+            Le => FloatCC::LessThanOrEqual,
+            Gt => FloatCC::GreaterThan,
+            _ => FloatCC::GreaterThanOrEqual,
+        };
+        let bad = || err(pos, format!("{:?} is not defined for `{}`", op, self.types.show(&ty)));
+        let r = match op {
+            Eq | Ne | Lt | Le | Gt | Ge => {
+                let c = if int_like {
+                    if ty == Ty::Bool && !matches!(op, Eq | Ne) {
+                        return bad();
+                    }
+                    ins.icmp(cmp_int(op), a, b)
+                } else {
+                    ins.fcmp(cmp_f(op), a, b)
+                };
+                return Ok(V::one(Ty::Bool, c));
+            }
+            _ if ty.is_int() => match op {
+                Add => ins.iadd(a, b),
+                Sub => ins.isub(a, b),
+                Mul => ins.imul(a, b),
+                Div if unsigned => ins.udiv(a, b),
+                Rem if unsigned => ins.urem(a, b),
+                Div => ins.sdiv(a, b),
+                Rem => ins.srem(a, b),
+                BitAnd => ins.band(a, b),
+                BitOr => ins.bor(a, b),
+                BitXor => ins.bxor(a, b),
+                Shl => ins.ishl(a, b),
+                Shr if unsigned => ins.ushr(a, b),
+                Shr => ins.sshr(a, b),
+                _ => unreachable!(),
+            },
+            _ if ty.is_float() => match op {
+                Add => ins.fadd(a, b),
+                Sub => ins.fsub(a, b),
+                Mul => ins.fmul(a, b),
+                Div => ins.fdiv(a, b),
+                _ => return bad(),
+            },
+            BitAnd | BitOr | BitXor if ty == Ty::Bool => match op {
+                BitAnd => ins.band(a, b),
+                BitOr => ins.bor(a, b),
+                _ => ins.bxor(a, b),
+            },
+            _ => return bad(),
+        };
+        Ok(V::one(ty, r))
+    }
+
+    fn cast(&mut self, v: V, to: Ty, pos: Pos) -> R<V> {
+        let from = v.ty.clone();
+        if from == to {
+            return Ok(v);
+        }
+        let x = match v.vals.first() {
+            Some(&x) => x,
+            None => return err(pos, format!("cannot cast `{}`", self.show(&from))),
+        };
+        if let (Ty::Vec(lf, nf), Ty::Vec(lt, nt)) = (&from, &to) {
+            if nf != nt {
+                return err(pos, format!("cannot cast `{}` to `{}` (lane counts differ)", self.show(&from), self.show(&to)));
+            }
+            let vals = v.vals.iter().map(|&x| match (lf, lt) {
+                (Lane::I32, Lane::F32) => self.b.ins().fcvt_from_sint(types::F32X4, x),
+                (Lane::F32, Lane::I32) => self.b.ins().fcvt_to_sint_sat(types::I32X4, x),
+                _ => x, // mask -> i32xN: same bits (-1 / 0)
+            }).collect();
+            if matches!((lf, lt), (_, Lane::Mask) | (Lane::F32, Lane::F32)) {
+                return err(pos, format!("cannot cast `{}` to `{}`", self.show(&from), self.show(&to)));
+            }
+            return Ok(V { ty: to, vals });
+        }
+        let ti = Types::scalar_ir(&to);
+        let ins = self.b.ins();
+        let r = match (&from, &to) {
+            // integer <-> integer: widen by sign (u8 and bool zero-extend), narrow by truncation
+            (f, t) if (f.is_int() || *f == Ty::Bool) && t.is_int() => {
+                let (fw, tw) = (Types::scalar_ir(f).unwrap().bits(), ti.unwrap().bits());
+                if fw == tw {
+                    x
+                } else if tw < fw {
+                    ins.ireduce(ti.unwrap(), x)
+                } else if matches!(f, Ty::U8 | Ty::Bool) {
+                    ins.uextend(ti.unwrap(), x)
+                } else {
+                    ins.sextend(ti.unwrap(), x)
+                }
+            }
+            (Ty::U8, t) if t.is_float() => ins.fcvt_from_uint(ti.unwrap(), x),
+            (f, Ty::U8) if f.is_float() => ins.fcvt_to_uint_sat(types::I8, x),
+            (f, t) if f.is_int() && t.is_float() => ins.fcvt_from_sint(ti.unwrap(), x),
+            (f, t) if f.is_float() && t.is_int() => ins.fcvt_to_sint_sat(ti.unwrap(), x),
+            (Ty::F32, Ty::F64) => ins.fpromote(types::F64, x),
+            (Ty::F64, Ty::F32) => ins.fdemote(types::F32, x),
+            (Ty::Ptr(_), Ty::Ptr(_)) | (Ty::Ptr(_), Ty::I64) | (Ty::I64, Ty::Ptr(_)) => x,
+            // function pointers are addresses too (a C callback stored as an integer, e.g. in a window's user data)
+            (Ty::FnPtr(..), Ty::FnPtr(..) | Ty::Ptr(_) | Ty::I64) | (Ty::Ptr(_) | Ty::I64, Ty::FnPtr(..)) => x,
+            _ => return err(pos, format!("cannot cast `{}` to `{}`", self.show(&from), self.show(&to))),
+        };
+        Ok(V::one(to, r))
+    }
+
+    fn call_host(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
+        let fr = self.func_ref(id);
+        let c = self.b.ins().call(fr, args);
+        self.b.inst_results(c).first().copied()
+    }
+
+    // evaluate call arguments against the parameter types
+    fn args(&mut self, name: &str, params: &[Ty], args: &[Expr], pos: Pos) -> R<Option<Vec<V>>> {
+        if args.len() != params.len() {
+            return err(pos, format!("`{name}` takes {} argument(s), {} given", params.len(), args.len()));
+        }
+        let mut out = Vec::new();
+        for (a, pty) in args.iter().zip(params) {
+            let v = self.expr(a, Some(pty))?;
+            if self.term {
+                return Ok(None);
+            }
+            self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
+            out.push(v);
+        }
+        Ok(Some(out))
+    }
+
+    fn slot(&mut self, size: u32, align: u32) -> ir::StackSlot {
+        let align = align.max(8);
+        self.b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, size.max(8).next_multiple_of(align), align.trailing_zeros() as u8))
+    }
+
+    // copy a struct value to a fresh stack slot (field layout as in memory)
+    fn spill(&mut self, v: &V) -> ir::StackSlot {
+        let (size, align) = self.types.size_align(&v.ty);
+        let ss = self.slot(size, align);
+        for ((o, _), &x) in self.types.leaf_list(&v.ty).into_iter().zip(&v.vals) {
+            self.b.ins().stack_store(types::I64, x, ss, o as i32);
+        }
+        ss
+    }
+
+    fn unspill(&mut self, ty: &Ty, ss: ir::StackSlot) -> V {
+        let vals = self.types.leaf_list(ty).into_iter().map(|(o, t)| self.b.ins().stack_load(types::I64, t, ss, o as i32)).collect();
+        V { ty: ty.clone(), vals }
+    }
+
+    // a call with the platform C convention (see Types::c_sig for the struct rules)
+    fn c_call(&mut self, callee: Callee, abi: &CAbi, args: Vec<V>, ret: &Ty) -> V {
+        let mut flat = Vec::new();
+        let sret = match abi.ret {
+            RetAbi::Sret => {
+                let (size, align) = self.types.size_align(ret);
+                let ss = self.slot(size, align);
+                flat.push(self.b.ins().stack_addr(types::I64, ss, 0));
+                Some(ss)
+            }
+            _ => None,
+        };
+        for (a, k) in args.iter().zip(&abi.params) {
+            match k {
+                ArgAbi::Scalar => flat.push(a.vals[0]),
+                ArgAbi::InReg(t) => {
+                    let ss = self.spill(a);
+                    flat.push(self.b.ins().stack_load(types::I64, *t, ss, 0));
+                }
+                ArgAbi::ByRef => {
+                    let ss = self.spill(a);
+                    flat.push(self.b.ins().stack_addr(types::I64, ss, 0));
+                }
+            }
+        }
+        let inst = match callee {
+            Callee::Direct(fr) => self.b.ins().call(fr, &flat),
+            Callee::Indirect(sig, addr) => self.b.ins().call_indirect(sig, addr, &flat),
+        };
+        let res = self.b.inst_results(inst).to_vec();
+        match abi.ret {
+            RetAbi::Unit => V::unit(),
+            RetAbi::Scalar => V::one(ret.clone(), res[0]),
+            RetAbi::InReg => {
+                let ss = self.slot(8, 8);
+                self.b.ins().stack_store(types::I64, res[0], ss, 0);
+                self.unspill(ret, ss)
+            }
+            RetAbi::Sret => self.unspill(ret, sret.unwrap()),
+        }
+    }
+
+    fn call(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
+        // call through a function pointer held in a variable
+        if let Some(Local { ty: Ty::FnPtr(ps, r), vars, .. }) = self.lookup(name) {
+            let (ps, r, var) = (ps.clone(), (**r).clone(), vars[0]);
+            if type_arg.is_some() {
+                return err(pos, format!("`{name}` takes no type argument"));
+            }
+            let (sig, abi) = self.types.c_sig(&*self.module, &ps, &r, true, pos, &format!("call through `{name}`"))?;
+            let Some(argv) = self.args(name, &ps, args, pos)? else { return Ok(V::never()) };
+            let sig = self.b.import_signature(sig);
+            let addr = self.b.use_var(var);
+            return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
+        }
+        if let Some(f) = self.fns.get(name) {
+            if let Some(abi) = &f.cabi {
+                if type_arg.is_some() {
+                    return err(pos, format!("`{name}` takes no type argument"));
+                }
+                let Some(argv) = self.args(name, &f.params, args, pos)? else { return Ok(V::never()) };
+                let fr = self.func_ref(f.id);
+                return Ok(self.c_call(Callee::Direct(fr), abi, argv, &f.ret));
+            }
+            if type_arg.is_some() {
+                return err(pos, format!("`{name}` takes no type argument"));
+            }
+            if args.len() != f.params.len() {
+                return err(pos, format!("`{name}` takes {} argument(s), {} given", f.params.len(), args.len()));
+            }
+            if f.inline {
+                let mut argv = Vec::new();
+                for (a, pty) in args.iter().zip(&f.params) {
+                    let v = val!(self, a, Some(pty));
+                    self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
+                    argv.push(v);
+                }
+                return self.expand_inline(f, argv, pos);
+            }
+            let mut flat = Vec::new();
+            for (a, pty) in args.iter().zip(&f.params) {
+                let v = val!(self, a, Some(pty));
+                self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
+                flat.extend(v.vals);
+            }
+            let (id, ret) = (f.id, f.ret.clone());
+            let fr = self.func_ref(id);
+            let c = self.b.ins().call(fr, &flat);
+            return Ok(V { ty: ret, vals: self.b.inst_results(c).to_vec() });
+        }
+
+        // vector constructors: f32x4(a, b, c, d) etc.
+        if let Ok(vt @ Ty::Vec(l, n)) = self.types.resolve(&TypeAst::Named(name.to_string(), pos)) {
+            if l == Lane::Mask {
+                return err(pos, "masks come from comparisons; they cannot be constructed");
+            }
+            if args.len() != n as usize {
+                return err(pos, format!("`{name}` takes {n} lanes, {} given", args.len()));
+            }
+            let lty = vt.lane_ty().unwrap();
+            let mut lanes = Vec::new();
+            for a in args {
+                let v = val!(self, a, Some(&lty));
+                self.expect_ty(a.pos, &lty, &v.ty, &format!("lane of `{name}`"))?;
+                lanes.push(v.vals[0]);
+            }
+            let mut vals = Vec::new();
+            for c in lanes.chunks(4) {
+                let mut x = self.b.ins().splat(chunk_ir(l), c[0]);
+                for (k, &y) in c.iter().enumerate().skip(1) {
+                    x = self.b.ins().insertlane(x, y, k as u8);
+                }
+                vals.push(x);
+            }
+            return Ok(V { ty: vt, vals });
+        }
+        match name {
+            "splat" | "select" | "hsum" | "any" | "all" | "shuffle" => return self.vec_builtin(name, type_arg, args, exp, pos),
+            _ => {}
+        }
+
+        if name == "size_of" {
+            // size_of::<T>(): size in bytes of T as laid out in memory (an i64 constant)
+            let Some(t) = type_arg else {
+                return err(pos, "write `size_of::<T>()`");
+            };
+            if !args.is_empty() {
+                return err(pos, "`size_of` takes no arguments");
+            }
+            let t = self.types.resolve(t)?;
+            let (size, _) = self.types.size_align(&t);
+            let it = match exp {
+                Some(Ty::I32) => Ty::I32,
+                _ => Ty::I64,
+            };
+            return Ok(V::one(it.clone(), self.b.ins().iconst(Types::scalar_ir(&it).unwrap(), size as i64)));
+        }
+
+        // builtins
+        let nargs = match name {
+            "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" => 1,
+            "min" | "max" => 2,
+            "clock" => 0,
+            _ => return err(pos, format!("unknown function `{name}`")),
+        };
+        if args.len() != nargs {
+            return err(pos, format!("`{name}` takes {nargs} argument(s), {} given", args.len()));
+        }
+        if name == "alloc" {
+            // alloc::<T>(n): n zeroed elements of T, 64-byte aligned
+            let Some(t) = type_arg else {
+                return err(pos, "write `alloc::<T>(count)`");
+            };
+            let elem = self.types.resolve(t)?;
+            let n = val!(self, &args[0], Some(&Ty::I64));
+            self.expect_ty(args[0].pos, &Ty::I64, &n.ty, "alloc count")?;
+            let (size, _) = self.types.size_align(&elem);
+            let bytes = self.b.ins().imul_imm_s(n.vals[0], size as i64);
+            let p = self.call_host(self.host.alloc, &[bytes]).unwrap();
+            return Ok(V::one(Ty::Ptr(Box::new(elem)), p));
+        }
+        if type_arg.is_some() {
+            return err(pos, format!("`{name}` takes no type argument"));
+        }
+        if name == "clock" {
+            let t = self.call_host(self.host.clock, &[]).unwrap();
+            return Ok(V::one(Ty::F64, t));
+        }
+        let a = val!(self, &args[0], if name == "print" || name == "free" { None } else { exp });
+        let x = a.vals.first().copied();
+        let ty = a.ty.clone();
+        if let Ty::Vec(l, _) = ty {
+            return self.vec_math(name, l, a, &args[1..], pos);
+        }
+        match name {
+            "print" => {
+                let x = match &ty {
+                    Ty::I64 => x.unwrap(),
+                    Ty::I32 => self.b.ins().sextend(types::I64, x.unwrap()),
+                    Ty::U8 => self.b.ins().uextend(types::I64, x.unwrap()),
+                    Ty::Bool => self.b.ins().uextend(types::I64, x.unwrap()),
+                    Ty::F64 => x.unwrap(),
+                    Ty::F32 => self.b.ins().fpromote(types::F64, x.unwrap()),
+                    t => return err(args[0].pos, format!("cannot print `{}`", self.show(t))),
+                };
+                let id = if ty.is_float() { self.host.print_f64 } else { self.host.print_i64 };
+                self.call_host(id, &[x]);
+                Ok(V::unit())
+            }
+            "free" => {
+                if !matches!(ty, Ty::Ptr(_)) {
+                    return err(args[0].pos, "free expects a pointer");
+                }
+                self.call_host(self.host.free, &[x.unwrap()]);
+                Ok(V::unit())
+            }
+            "sqrt" | "floor" | "abs" => {
+                let x = x.unwrap_or_else(|| self.b.ins().iconst(types::I8, 0));
+                let r = match (name, &ty) {
+                    ("sqrt", t) if t.is_float() => self.b.ins().sqrt(x),
+                    ("floor", t) if t.is_float() => self.b.ins().floor(x),
+                    ("abs", t) if t.is_float() => self.b.ins().fabs(x),
+                    ("abs", t) if t.is_int() => self.b.ins().iabs(x),
+                    _ => return err(args[0].pos, format!("`{name}` is not defined for `{}`", self.show(&ty))),
+                };
+                Ok(V::one(ty, r))
+            }
+            _ => {
+                // min / max
+                let bv = val!(self, &args[1], Some(&ty));
+                self.expect_ty(args[1].pos, &ty, &bv.ty, &format!("second argument of `{name}`"))?;
+                let (x, y) = match (x, bv.vals.first()) {
+                    (Some(x), Some(&y)) => (x, y),
+                    _ => return err(pos, format!("`{name}` is not defined for `{}`", self.show(&ty))),
+                };
+                let r = match (name, &ty) {
+                    ("min", t) if t.is_float() => self.b.ins().fmin(x, y),
+                    ("max", t) if t.is_float() => self.b.ins().fmax(x, y),
+                    ("min", t) if t.is_int() => self.b.ins().smin(x, y),
+                    ("max", t) if t.is_int() => self.b.ins().smax(x, y),
+                    _ => return err(pos, format!("`{name}` is not defined for `{}`", self.show(&ty))),
+                };
+                Ok(V::one(ty, r))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ SIMD helpers
+
+    fn splat(&mut self, vt: Ty, x: Value) -> V {
+        let Ty::Vec(l, n) = vt else { unreachable!() };
+        let c = self.b.ins().splat(chunk_ir(l), x);
+        V { ty: vt, vals: vec![c; n as usize / 4] }
+    }
+
+    fn mask_as_f32(&mut self, m: Value) -> Value {
+        let le = MemFlagsData::new().with_endianness(ir::Endianness::Little);
+        self.b.ins().bitcast(types::F32X4, le, m)
+    }
+
+    // lane-wise `m ? a : b` on one 128-bit chunk
+    fn select_chunk(&mut self, l: Lane, m: Value, a: Value, b: Value) -> Value {
+        let m = if l == Lane::F32 { self.mask_as_f32(m) } else { m };
+        self.b.ins().bitselect(m, a, b)
+    }
+
+    fn vec_binop(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
+        let Ty::Vec(l, n) = lv.ty else { unreachable!() };
+        use BinOp::*;
+        let is_cmp = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+        let mut vals = Vec::new();
+        for (&a, &b) in lv.vals.iter().zip(&rv.vals) {
+            let ins = self.b.ins();
+            let r = match (l, op) {
+                (Lane::F32, Add) => ins.fadd(a, b),
+                (Lane::F32, Sub) => ins.fsub(a, b),
+                (Lane::F32, Mul) => ins.fmul(a, b),
+                (Lane::F32, Div) => ins.fdiv(a, b),
+                (Lane::F32, _) if is_cmp => ins.fcmp(
+                    match op {
+                        Eq => FloatCC::Equal,
+                        Ne => FloatCC::NotEqual,
+                        Lt => FloatCC::LessThan,
+                        Le => FloatCC::LessThanOrEqual,
+                        Gt => FloatCC::GreaterThan,
+                        _ => FloatCC::GreaterThanOrEqual,
+                    },
+                    a,
+                    b,
+                ),
+                (Lane::I32, Add) => ins.iadd(a, b),
+                (Lane::I32, Sub) => ins.isub(a, b),
+                (Lane::I32, Mul) => ins.imul(a, b),
+                (Lane::I32, Shl) => {
+                    let s = ins.extractlane(b, 0);
+                    self.b.ins().ishl(a, s)
+                }
+                (Lane::I32, Shr) => {
+                    let s = ins.extractlane(b, 0);
+                    self.b.ins().sshr(a, s)
+                }
+                (Lane::I32, _) if is_cmp => ins.icmp(
+                    match op {
+                        Eq => IntCC::Equal,
+                        Ne => IntCC::NotEqual,
+                        Lt => IntCC::SignedLessThan,
+                        Le => IntCC::SignedLessThanOrEqual,
+                        Gt => IntCC::SignedGreaterThan,
+                        _ => IntCC::SignedGreaterThanOrEqual,
+                    },
+                    a,
+                    b,
+                ),
+                (Lane::I32 | Lane::Mask, BitAnd) => ins.band(a, b),
+                (Lane::I32 | Lane::Mask, BitOr) => ins.bor(a, b),
+                (Lane::I32 | Lane::Mask, BitXor) => ins.bxor(a, b),
+                _ => return err(pos, format!("{:?} is not defined for `{}`", op, self.types.show(&lv.ty))),
+            };
+            vals.push(r);
+        }
+        let ty = if is_cmp { Ty::Vec(Lane::Mask, n) } else { lv.ty };
+        Ok(V { ty, vals })
+    }
+
+    // sqrt / abs / floor / min / max on vectors
+    fn vec_math(&mut self, name: &str, l: Lane, a: V, rest: &[Expr], pos: Pos) -> R<V> {
+        let ty = a.ty.clone();
+        let bad = |s: &Self| err(pos, format!("`{name}` is not defined for `{}`", s.show(&ty)));
+        match name {
+            "sqrt" | "abs" | "floor" => {
+                let vals = a.vals.iter().map(|&x| match (name, l) {
+                    ("sqrt", Lane::F32) => Some(self.b.ins().sqrt(x)),
+                    ("floor", Lane::F32) => Some(self.b.ins().floor(x)),
+                    ("abs", Lane::F32) => Some(self.b.ins().fabs(x)),
+                    ("abs", Lane::I32) => Some(self.b.ins().iabs(x)),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>();
+                match vals {
+                    Some(vals) => Ok(V { ty, vals }),
+                    None => bad(self),
+                }
+            }
+            "min" | "max" => {
+                let b = val!(self, &rest[0], Some(&ty));
+                self.expect_ty(rest[0].pos, &ty, &b.ty, &format!("second argument of `{name}`"))?;
+                let mut vals = Vec::new();
+                for (&x, &y) in a.vals.iter().zip(&b.vals) {
+                    let r = match l {
+                        // min(x, y) = x < y ? x : y  (x86 minps semantics; no NaN fix-ups)
+                        Lane::F32 => {
+                            let m = if name == "min" { self.b.ins().fcmp(FloatCC::LessThan, x, y) } else { self.b.ins().fcmp(FloatCC::LessThan, y, x) };
+                            self.select_chunk(l, m, x, y)
+                        }
+                        Lane::I32 if name == "min" => self.b.ins().smin(x, y),
+                        Lane::I32 => self.b.ins().smax(x, y),
+                        Lane::Mask => return bad(self),
+                    };
+                    vals.push(r);
+                }
+                Ok(V { ty, vals })
+            }
+            _ => bad(self),
+        }
+    }
+
+    fn vec_builtin(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let want = match name {
+            "splat" | "hsum" | "any" | "all" => 1,
+            "select" => 3,
+            _ => 5, // shuffle(v, i0, i1, i2, i3)
+        };
+        if args.len() != want {
+            return err(pos, format!("`{name}` takes {want} argument(s), {} given", args.len()));
+        }
+        match name {
+            "splat" => {
+                // splat::<f32x8>(x): every lane = x
+                let vt = match type_arg {
+                    Some(t) => self.types.resolve(t)?,
+                    None => match exp {
+                        Some(t @ Ty::Vec(..)) => t.clone(),
+                        _ => return err(pos, "write `splat::<f32x4>(x)` (vector type unknown here)"),
+                    },
+                };
+                let Some(lty) = vt.lane_ty().filter(|_| !matches!(vt, Ty::Vec(Lane::Mask, _))) else {
+                    return err(pos, format!("cannot splat into `{}`", self.show(&vt)));
+                };
+                let x = val!(self, &args[0], Some(&lty));
+                self.expect_ty(args[0].pos, &lty, &x.ty, "splat value")?;
+                Ok(self.splat(vt, x.vals[0]))
+            }
+            "select" => {
+                // select(mask, a, b): lane-wise mask ? a : b  (no branch)
+                let m = val!(self, &args[0], None);
+                let Ty::Vec(Lane::Mask, n) = m.ty else {
+                    return err(args[0].pos, format!("select needs a mask (from a vector comparison), found `{}`", self.show(&m.ty)));
+                };
+                let a = val!(self, &args[1], exp);
+                let b = val!(self, &args[2], Some(&a.ty));
+                self.expect_ty(args[2].pos, &a.ty, &b.ty, "select branches")?;
+                let Ty::Vec(l, na) = a.ty else {
+                    return err(args[1].pos, "select works on vectors");
+                };
+                if na != n {
+                    return err(pos, "mask and values have different lane counts");
+                }
+                let vals = (0..m.vals.len()).map(|k| self.select_chunk(l, m.vals[k], a.vals[k], b.vals[k])).collect();
+                Ok(V { ty: a.ty, vals })
+            }
+            "hsum" => {
+                // sum of lanes, strictly in lane order 0,1,2,...
+                let v = val!(self, &args[0], None);
+                let Some(lty @ (Ty::F32 | Ty::I32)) = v.ty.lane_ty().filter(|_| !matches!(v.ty, Ty::Vec(Lane::Mask, _))) else {
+                    return err(args[0].pos, format!("hsum needs f32xN or i32xN, found `{}`", self.show(&v.ty)));
+                };
+                let mut acc: Option<Value> = None;
+                for &c in &v.vals {
+                    for k in 0..4u8 {
+                        let x = self.b.ins().extractlane(c, k);
+                        acc = Some(match acc {
+                            None => x,
+                            Some(s) if lty == Ty::F32 => self.b.ins().fadd(s, x),
+                            Some(s) => self.b.ins().iadd(s, x),
+                        });
+                    }
+                }
+                Ok(V::one(lty, acc.unwrap()))
+            }
+            "any" | "all" => {
+                let m = val!(self, &args[0], None);
+                if !matches!(m.ty, Ty::Vec(Lane::Mask, _)) {
+                    return err(args[0].pos, format!("`{name}` needs a mask, found `{}`", self.show(&m.ty)));
+                }
+                let mut c = m.vals[0];
+                for &x in &m.vals[1..] {
+                    c = if name == "any" { self.b.ins().bor(c, x) } else { self.b.ins().band(c, x) };
+                }
+                let r = if name == "any" { self.b.ins().vany_true(c) } else { self.b.ins().vall_true(c) };
+                Ok(V::one(Ty::Bool, r))
+            }
+            _ => {
+                // shuffle(v, i0, i1, i2, i3): 4-lane permutation with constant lane numbers (pshufd)
+                let v = val!(self, &args[0], exp);
+                let Ty::Vec(l, 4) = v.ty else {
+                    return err(args[0].pos, format!("shuffle works on 4-lane vectors, found `{}`", self.show(&v.ty)));
+                };
+                let mut bytes = Vec::with_capacity(16);
+                for a in &args[1..] {
+                    let k = match a.kind {
+                        ExprKind::Int(k, ..) if (0..4).contains(&k) => k as u8,
+                        _ => return err(a.pos, "shuffle lanes must be constants 0..3"),
+                    };
+                    for byte in 0..4 {
+                        bytes.push(k * 4 + byte);
+                    }
+                }
+                let le = MemFlagsData::new().with_endianness(ir::Endianness::Little);
+                let x = self.b.ins().bitcast(types::I8X16, le, v.vals[0]);
+                let imm = self.b.func.dfg.immediates.push(ir::ConstantData::from(bytes));
+                let sh = self.b.ins().shuffle(x, x, imm);
+                let r = self.b.ins().bitcast(chunk_ir(l), le, sh);
+                Ok(V::one(v.ty, r))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ inline fn
+
+    // Expand the body of an `inline fn` at the call site. The callee sees only its own
+    // parameters (fresh variables bound to the evaluated arguments), exactly as in a call.
+    fn expand_inline(&mut self, f: &FnInfo, args: Vec<V>, pos: Pos) -> R<V> {
+        let def = &self.prog.fns[f.idx];
+        if self.inline_stack.contains(&f.idx) {
+            return err(pos, format!("`inline fn {}` calls itself; recursive functions cannot be inline", def.name));
+        }
+        self.expanded.insert(f.idx);
+        self.inline_stack.push(f.idx);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
+
+        let mut scope = HashMap::new();
+        for (p, a) in def.params.iter().zip(args) {
+            let vars = self.new_vars(&a.ty);
+            for (var, val) in vars.iter().zip(&a.vals) {
+                self.b.def_var(*var, *val);
+            }
+            scope.insert(p.name.clone(), Local { ty: a.ty, vars, mutable: p.mutable });
+        }
+        self.scopes.push(scope);
+        // only bodies with `return` need a join block; others just yield their tail value
+        let ret_block = if f.has_return {
+            let rb = self.b.create_block();
+            for (_, t) in self.types.leaf_list(&f.ret) {
+                self.b.append_block_param(rb, t);
+            }
+            Some(rb)
+        } else {
+            None
+        };
+        let saved_iret = std::mem::replace(&mut self.inline_ret, ret_block);
+
+        let body = self.block(&def.body, Some(&f.ret));
+        let result = body.and_then(|v| {
+            if !self.term && v.ty != f.ret {
+                let p = def.body.tail.as_ref().map(|t| t.pos).unwrap_or(def.pos);
+                return err(p, format!("function `{}` must return `{}`, but its body ends with `{}`", def.name, self.show(&f.ret), self.show(&v.ty)));
+            }
+            Ok(match ret_block {
+                Some(rb) => {
+                    if !self.term {
+                        let a: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
+                        self.b.ins().jump(rb, &a);
+                    }
+                    self.enter(rb);
+                    V { ty: f.ret.clone(), vals: self.b.block_params(rb).to_vec() }
+                }
+                None if self.term => V::never(),
+                None => v,
+            })
+        });
+
+        self.inline_ret = saved_iret;
+        self.ret = saved_ret;
+        self.loops = saved_loops;
+        self.scopes = saved_scopes;
+        self.inline_stack.pop();
+        result
+    }
+}
+
+// ---------------------------------------------------------------- AST queries
+
+fn block_has_return(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_has_return) || b.tail.as_deref().is_some_and(expr_has_return)
+}
+
+fn stmt_has_return(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(..) => true,
+        Stmt::Let { init, .. } => expr_has_return(init),
+        Stmt::Assign { target, value, .. } => expr_has_return(target) || expr_has_return(value),
+        Stmt::Expr(e) => expr_has_return(e),
+        Stmt::While { cond, body } => expr_has_return(cond) || block_has_return(body),
+        Stmt::Loop { body } => block_has_return(body),
+        Stmt::For { start, end, body, .. } => expr_has_return(start) || expr_has_return(end) || block_has_return(body),
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+    }
+}
+
+fn expr_has_return(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => false,
+        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr_has_return(x),
+        ExprKind::Call { args, .. } => args.iter().any(expr_has_return),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, x)| expr_has_return(x)),
+        ExprKind::If { cond, then, els } => expr_has_return(cond) || block_has_return(then) || els.as_deref().is_some_and(expr_has_return),
+        ExprKind::Block(b) => block_has_return(b),
+    }
+}
