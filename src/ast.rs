@@ -223,6 +223,7 @@ pub enum Stmt {
     LetElse(Box<LetElse>),
     Assign { target: Expr, op: Option<BinOp>, value: Expr, pos: Pos },
     Expr(Expr),
+    Ended(Expr), // `if`, `match` or `{ .. }`, and the next statement starts with `-`, `&` or `[`: no value
     While { cond: Expr, body: Block },
     Loop { body: Block },
     For { var: String, start: Expr, end: Expr, body: Block, pos: Pos },

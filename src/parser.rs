@@ -715,7 +715,26 @@ impl Parser {
                     stmts.push(Stmt::Return(v, pos));
                 }
                 _ => {
-                    let e = self.expr(false)?;
+                    let e = if matches!(self.peek(), Tok::If | Tok::Match | Tok::LBrace) {
+                        // like Rust: the statement ends after the `}`, and `-x` or `&x` is the next one
+                        let e = self.primary(false)?;
+                        match self.peek() {
+                            Tok::Dot | Tok::Question => {
+                                let e = self.postfix(e)?;
+                                self.operators(e, 0, false)?
+                            }
+                            Tok::Minus | Tok::Amp | Tok::LBracket => {
+                                stmts.push(Stmt::Ended(e));
+                                continue;
+                            }
+                            t if t == &Tok::As || Self::binop_info(t).is_some() => {
+                                return err(self.pos(), "a statement that starts with `if`, `match` or `{` ends after its `}`: write `( )` around it to go on with its value");
+                            }
+                            _ => e,
+                        }
+                    } else {
+                        self.expr(false)?
+                    };
                     if let Some(op) = self.assign_op() {
                         let value = self.expr(false)?;
                         self.expect(Tok::Semi)?;
@@ -768,7 +787,13 @@ impl Parser {
 
     // precedence climbing; all binary operators are left-associative
     fn binary(&mut self, min_prec: u8, ns: bool) -> R<Expr> {
-        let mut lhs = self.cast(ns)?;
+        let e = self.unary(ns)?;
+        self.operators(e, min_prec, ns)
+    }
+
+    // `e`, and the `as` and binary operators after it
+    fn operators(&mut self, e: Expr, min_prec: u8, ns: bool) -> R<Expr> {
+        let mut lhs = self.cast(e)?;
         while let Some((op, prec)) = Self::binop_info(self.peek()) {
             if prec <= min_prec {
                 break;
@@ -781,8 +806,7 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn cast(&mut self, ns: bool) -> R<Expr> {
-        let mut e = self.unary(ns)?;
+    fn cast(&mut self, mut e: Expr) -> R<Expr> {
         while self.peek() == &Tok::As {
             let pos = self.pos();
             self.bump();
@@ -801,15 +825,17 @@ impl Parser {
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
-            _ => return self.postfix(ns),
+            _ => {
+                let e = self.primary(ns)?;
+                return self.postfix(e);
+            }
         };
         self.bump();
         let e = self.unary(ns)?;
         Ok(Expr { kind: ExprKind::Unary(op, Box::new(e)), pos })
     }
 
-    fn postfix(&mut self, ns: bool) -> R<Expr> {
-        let mut e = self.primary(ns)?;
+    fn postfix(&mut self, mut e: Expr) -> R<Expr> {
         loop {
             let pos = self.pos();
             match self.peek() {

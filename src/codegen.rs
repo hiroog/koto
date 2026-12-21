@@ -1780,6 +1780,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
+        // Cranelift keeps lines as the distance from the first one that it sees, and -1 means
+        // none: the line above, which may be an `inline fn`, would be lost
+        self.b.func.params.ensure_base_srcloc(SourceLoc::new(0));
         self.at_line(f.pos);
         let args = self.b.block_params(entry).to_vec();
         self.mem_uses = mem_uses(&f.body, &self.types.consts);
@@ -1940,6 +1943,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Stmt::Expr(e) => {
                 let v = self.expr(e, None)?;
                 self.dropped(&v.ty, e)?;
+            }
+            Stmt::Ended(e) => {
+                let v = self.expr(e, None)?;
+                self.dropped(&v.ty, e)?;
+                if !self.term && v.ty != Ty::Unit {
+                    return err(e.pos, format!("this statement ends after its `}}`, and its value (`{}`) would be lost: write `( )` around it to go on with the value, or `;` after it", self.show(&v.ty)));
+                }
             }
             Stmt::While { cond, body } => {
                 let header = self.b.create_block();
@@ -4245,7 +4255,7 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 walk_expr(target, f);
                 walk_expr(value, f);
             }
-            Stmt::Expr(e) => walk_expr(e, f),
+            Stmt::Expr(e) | Stmt::Ended(e) => walk_expr(e, f),
             Stmt::While { cond, body } => {
                 walk_expr(cond, f);
                 walk_block(body, f);
@@ -4367,7 +4377,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
         Stmt::Let { init, .. } => expr_has_return(init),
         Stmt::LetElse(l) => expr_has_return(&l.init) || block_has_return(&l.els),
         Stmt::Assign { target, value, .. } => expr_has_return(target) || expr_has_return(value),
-        Stmt::Expr(e) => expr_has_return(e),
+        Stmt::Expr(e) | Stmt::Ended(e) => expr_has_return(e),
         Stmt::While { cond, body } => expr_has_return(cond) || block_has_return(body),
         Stmt::Loop { body } => block_has_return(body),
         Stmt::For { start, end, body, .. } => expr_has_return(start) || expr_has_return(end) || block_has_return(body),

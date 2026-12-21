@@ -132,7 +132,7 @@ impl Names {
                     self.expr(target);
                     self.expr(value);
                 }
-                Stmt::Expr(e) | Stmt::Return(Some(e), _) => self.expr(e),
+                Stmt::Expr(e) | Stmt::Ended(e) | Stmt::Return(Some(e), _) => self.expr(e),
                 Stmt::While { cond, body } => {
                     self.expr(cond);
                     self.block(body);

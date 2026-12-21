@@ -1495,6 +1495,48 @@ fn struct_type_errors() {
     }
 }
 
+// a statement that starts with `if`, `match` or `{` ends after its `}`, as in Rust
+#[test]
+fn statement_after_block() {
+    numbers(
+        "statement_after_block",
+        "struct P { a: i64 }
+         fn neg(x: i64) -> i64 { let mut y = 1; if x > 0 { y = 2; } -y }
+         fn at(p: *P, x: i64) -> *i64 { if x == 0 { print(8); }
+            &p.a }
+         fn both(x: i64) -> [i64; 2] { match x { 0 => {}, _ => print(7) } [x, 2] }
+         fn never(x: i64) -> i64 { if x > 0 { return 4; } else { return 5; } -x }
+         fn field(p: P) -> i64 { { p }.a + 1 }
+         fn main() {
+            print(neg(3)); let p = P { a: 5 }; print(at(&p, 0)[0]); print(both(4)[0]); print(never(1)); print(field(p));
+            let k = if p.a > 0 { 1 } else { 2 } - 3; print(k);
+            { print(6); } -1;
+            print((if p.a > 0 { 1 } else { 2 }) + 3);
+         }",
+        "-2 8 5 7 4 4 6 -2 6 4",
+    );
+    let d = dir("statement_after_block");
+    for (code, want) in [
+        ("fn f(x: i64) -> i64 { if x > 0 { 1 } else { 2 } - 3 } fn main() { }", "its value (`i64`) would be lost: write `( )` around it"),
+        ("fn f(x: i64) -> i64 { if x > 0 { 1 } else { 2 } + 3 } fn main() { }", "ends after its `}`: write `( )` around it"),
+        ("fn f(x: i64) -> i32 { match x { 0 => 1, _ => 2 } as i32 } fn main() { }", "ends after its `}`: write `( )` around it"),
+    ] {
+        let e = compile_error(&d, code);
+        assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
+// the line just above a function, where an `inline fn` may be, is one of the lines in a crash report
+#[test]
+fn crash_in_the_line_above() {
+    let d = dir("crash_in_the_line_above");
+    let src = source(&d, "above.k", "inline fn at(s: [u8], i: i64) -> u8 {\n s[i] }\nfn main() { let a = [1u8, 2]; print(at(a[..], 0));\n print(5);\n print(at(a[..], 7)); }");
+    for o in both_with(&src, &d, &["--debug"]) {
+        let e = text(&o.stderr);
+        assert!(e.contains("index 7 is out of bounds") && e.contains("at at (") && e.contains("above.k:2, inline in main)"), "{e}");
+    }
+}
+
 // functions with types as parameters: from the arguments, the type that is wanted, `f::<T>(..)`,
 // or a literal; inside each other, with `return` and `?`, and with `()`
 const FUNCTIONS: &str = r#"
