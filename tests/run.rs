@@ -266,3 +266,22 @@ fn out_of_memory() {
     crash("out_of_memory", "fn get(n: i64) -> *u8 {\n    alloc::<u8>(n) }\nfn main() {\n    get(1 << 60);\n}\n", 3,
         "koto: out of memory (alloc of 1152921504606846976 bytes)\n  at get (t.k:2)\n  at main (t.k:4)\n");
 }
+
+// frames far larger than a page work, and an overflow with them is still called that
+#[test]
+fn large_frames() {
+    let d = dir("large_frames");
+    let code = "\
+fn f(n: i64) -> i64 {
+    let mut a = [0; 5000];
+    a[n % 5000] = n;
+    if n == 0 { 0 } else { f(n - 1) + a[n % 5000] }
+}
+fn main() { print(f(10)); print(f(1000)); }
+";
+    for o in both(&source(&d, "t.k", code), &d) {
+        assert_eq!(text(&o.stdout), "55\n");
+        assert!(text(&o.stderr).contains("koto: crashed: stack overflow\n  at f ("), "{}", text(&o.stderr));
+        assert_eq!(o.status.code(), Some(0xC000_00FDu32 as i32));
+    }
+}

@@ -779,6 +779,10 @@ fn make_isa(opts: &Options) -> cranelift_codegen::isa::OwnedTargetIsa {
     flags.set("enable_verifier", if opts.verify { "true" } else { "false" }).unwrap();
     flags.set("use_colocated_libcalls", "false").unwrap();
     flags.set("is_pic", "false").unwrap();
+    // Windows grows the stack one page at a time: a function with a frame larger than a page
+    // has to touch every page in order, or it crashes although there is stack left
+    flags.set("enable_probestack", "true").unwrap();
+    flags.set("probestack_strategy", "inline").unwrap();
     cranelift_native::builder()
         .expect("host machine is not supported by Cranelift")
         .finish(settings::Flags::new(flags))
