@@ -587,3 +587,165 @@ fn main() {
     assert_eq!(output(command(&exe).env("KOTO_LOG", &log)).status.code(), Some(3));
     assert_eq!(of(&std::fs::read(&log).unwrap()), want);
 }
+
+// ---------------------------------------------------------------- C headers (v0.18)
+
+#[test]
+fn untyped_consts_and_type_names() {
+    let d = dir("untyped_consts");
+    source(&d, "decls.k", "struct X;\ntype P = Pair;\ntype H = *X;\nstruct Pair { a: u8, b: i32 }\nconst SEVEN = 7;\nextern fn labs(x: i32) -> i32;\n");
+    let src = source(
+        &d,
+        "main.k",
+        r#"use "decls.k";
+const HIGH = 0x80000000;
+const SUM = SEVEN * 2 + 1;
+const HALF = 0.5;
+fn handle(h: H) -> bool { h == null }
+fn main() {
+    let a: i32 = HIGH;
+    let b: u32 = HIGH;
+    let c: u8 = SEVEN;
+    let e: f32 = HALF;
+    let p = P { b: SUM, .. };
+    let q: *Pair = &p;
+    let xs = [0i32; SEVEN];
+    let SEVEN = 1i64;
+    print("{} {} {} {} {} {} {} {} {}", a, b, c, e, q.b, xs[..].len, SEVEN, handle(null), labs(-3));
+}
+"#,
+    );
+    for o in both(&src, &d) {
+        assert_eq!(text(&o.stdout), "-2147483648 2147483648 7 0.5 15 7 1 1 3\n", "{}", text(&o.stderr));
+    }
+}
+
+#[test]
+fn declaration_errors() {
+    let d = dir("declaration_errors");
+    source(&d, "broken.k", "const A = 1;\nstruct S { x: Nothing }\n");
+    source(&d, "function.k", "fn f() {}\n");
+    for (code, message) in [
+        ("struct X;\nfn main() { let x = X { .. }; }", "X"),
+        ("struct X;\nfn f(x: X) {}\nfn main() {}", "only the name of `X` is known"),
+        ("struct X;\nfn f(x: *X) -> *X { x + 1 }\nfn main() {}", "the size of `X` is not known"),
+        ("struct X;\nfn f(x: *X) -> i32 { x.a }\nfn main() {}", "the fields of `X` are not known"),
+        ("type A = *B;\ntype B = A;\nfn main() {}", "is defined by itself"),
+        ("type A = i32;\ntype A = i64;\nfn main() {}", "defined twice"),
+        ("const T = true;\nfn main() {}", "write the type: `const T: bool = ..`"),
+        ("const BIG = 300;\nfn main() { let x: u8 = BIG; }", "error.k:2:"),
+        ("use \"broken.k\";\nfn main() {}", "broken.k:2:"),
+        ("use \"function.k\";\nfn main() {}", "function.k:1:"),
+        ("use \"missing.k\";\nfn main() {}", "error.k:1:"),
+        ("use \"missing.k\" from \"a.h\";\nfn main() {}", "koto bind"),
+    ] {
+        let e = compile_error(&d, code);
+        assert!(e.contains(message), "{code}\n{e}");
+    }
+}
+
+const HEADER: &str = r#"
+#include <stdlib.h>
+#include <stdio.h>
+typedef struct tagPAIR { char a; int b; } PAIR, *PPAIR;
+struct node {
+    struct node *next; PAIR pair; union { int i; double d; } u;
+    unsigned low : 3, high : 5; short last, in; PAIR many[2];
+};
+#pragma pack(push, 1)
+typedef struct { char a; int b; } PACKED;
+#pragma pack(pop)
+enum color { RED, GREEN = 5, BLUE };
+#define FLAGS (0x10L | 0x80000000UL)
+#define NAME "koto"
+#define RATIO (3.0 / 2)
+#define MINUS (-1000)
+#define ALIAS labs
+#define TWICE(x) ((x) * 2)
+struct handle__ { int unused; }; typedef struct handle__ *HANDLE_T;
+HANDLE_T __stdcall not_in_a_library(HANDLE_T from);
+struct IThing;
+typedef struct IThingVtbl {
+    int (__stdcall *First)(struct IThing *This);
+    int (__stdcall *Second)(struct IThing *This, const PAIR *p);
+    HANDLE_T (__stdcall *Third)(struct IThing *This);
+} IThingVtbl;
+struct IThing { struct IThingVtbl *lpVtbl; };
+typedef struct { unsigned long Data1; unsigned short Data2, Data3; unsigned char Data4[8]; } GUID;
+extern const GUID __declspec(selectany) IID_Thing = { 0x89abcdef, 0x12, 0x34, { 1, 2, 3, 4, 5, 6, 7, 0xff } };
+"#;
+
+fn bind(src: &Path) -> Output {
+    output(command(Path::new(KOTO)).arg("bind").arg(src))
+}
+
+#[test]
+fn bind_header() {
+    let d = dir("bind_header");
+    source(&d, "test.h", HEADER);
+    let src = source(
+        &d,
+        "main.k",
+        r#"use "decls.k" from "test.h";
+static mut h: HANDLE_T;
+extern fn second(this: *IThing, p: *PAIR) -> i32 { p.b + 1 }
+fn main() {
+    let n = node { pair: PAIR { b: 4, .. }, last: 9, in_: 8, .. };
+    let at = &n as i64;
+    print("{} {} {} {}", size_of::<node>(), &n.pair.b as i64 - at, &n.last as i64 - at, &n.many[1].b as i64 - at);
+    let table = IThingVtbl { Second: second, .. };
+    let t = IThing { lpVtbl: &table };
+    print("{} {}", size_of::<IThingVtbl>(), t.lpVtbl.Second(&t, &n.pair));
+    let flags: u32 = FLAGS;
+    let same: i32 = FLAGS;
+    let ratio: f32 = RATIO;
+    print("{} {} {} {} {} {}", flags, same, ratio, MINUS as i64, BLUE as i32, NAME);
+    print("{:x} {} {}", IID_Thing.Data1, IID_Thing.Data4[7], div(17, 5).rem);
+    print(h == null);
+}
+"#,
+    );
+    let o = bind(&src);
+    let decls = std::fs::read_to_string(d.join("decls.k")).unwrap();
+    assert!(o.status.success(), "{}{decls}", text(&o.stderr));
+    for line in ["type HANDLE_T = *handle__;", "struct handle__;", "    _0: i64,", "    _2: i64,", "const BLUE = 6;", "extern fn div("] {
+        assert!(decls.contains(line), "{line}\n{decls}");
+    }
+    for o in both(&src, &d) {
+        assert_eq!(text(&o.stdout), "48 12 28 44\n24 5\n2147483664 -2147483632 1.5 -1000 6 koto\n89abcdef 255 2\n1\n", "{}{decls}", text(&o.stderr));
+    }
+    // the same again: nothing depends on what was written before
+    assert!(bind(&src).status.success());
+    assert_eq!(std::fs::read_to_string(d.join("decls.k")).unwrap(), decls);
+}
+
+#[test]
+fn bind_errors() {
+    let d = dir("bind_errors");
+    source(&d, "test.h", HEADER);
+    let src = source(
+        &d,
+        "main.k",
+        "use \"decls.k\" from \"test.h\";\nfn main() {\n    let p: *PACKED = null;\n    ALIAS(1);\n    printf(\"\");\n    not_in_a_library(null);\n    TWICE(2);\n    missing();\n    labs(-1);\n}\n",
+    );
+    let o = bind(&src);
+    let e = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{e}");
+    for (line, message) in [
+        (3, "`PACKED` needs `PACKED`, which is packed"),
+        (4, "`ALIAS` is a macro for `labs`"),
+        (5, "`printf` takes any number of arguments"),
+        (6, "`not_in_a_library` is a function that no import library has"),
+        (7, "`TWICE` is not in these headers"),
+        (8, "`missing` is not in these headers"),
+    ] {
+        assert!(e.lines().any(|l| l.contains(&format!("main.k:{line}:")) && l.contains(message)), "{message}\n{e}");
+    }
+    assert!(std::fs::read_to_string(d.join("decls.k")).unwrap().contains("extern fn labs("));
+    let e = compile_error(&d, "use \"decls.k\" from \"test.h\";\nfn main() { labs(1); llabs(1); }");
+    assert!(e.contains("koto bind"), "{e}");
+    let e = text(&bind(&source(&d, "none.k", "fn main() {}")).stderr);
+    assert!(e.contains("nothing to bind"), "{e}");
+    let e = text(&bind(&source(&d, "header.k", "use \"d.k\" from \"no_such.h\";\nfn main() {}")).stderr);
+    assert!(e.contains("no_such.h"), "{e}");
+}

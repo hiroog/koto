@@ -4,6 +4,7 @@
 pub struct Pos {
     pub line: u32,
     pub col: u32,
+    pub file: u32, // 0: the program, n: the n-th file it uses
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,7 +37,7 @@ pub fn err<T>(pos: Pos, msg: impl Into<String>) -> Result<T, CompileError> {
 
 const INT_SUFFIXES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
 
-pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
+pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
     let b = src.as_bytes();
     let mut i = 0;
     let (mut line, mut col) = (1u32, 1u32);
@@ -44,7 +45,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
 
     while i < b.len() {
         let c = b[i];
-        let pos = Pos { line, col };
+        let pos = Pos { line, col, file };
         // whitespace & comments
         if c == b'\n' {
             i += 1;
@@ -261,7 +262,7 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
         i += 1;
         col += 1;
     }
-    out.push((Tok::Eof, Pos { line, col }));
+    out.push((Tok::Eof, Pos { line, col, file }));
     Ok(out)
 }
 
@@ -325,7 +326,7 @@ fn multiline_string(src: &str, start: usize, pos: Pos) -> Result<(Vec<u8>, usize
         if k > 0 {
             out.push(b'\n');
         }
-        let here = Pos { line: pos.line + 1 + k as u32, col: 1 };
+        let here = Pos { line: pos.line + 1 + k as u32, col: 1, file: pos.file };
         let mut i = if src[from..to].starts_with(indent) {
             from + indent.len()
         } else if src[from..to].trim().is_empty() {

@@ -16,6 +16,24 @@ pub enum TypeAst {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, TypeAst)>,
+    pub opaque: bool, // `struct X;`: only pointers to it can be used
+    pub pos: Pos,
+}
+
+// `type NAME = T;`: another name for a type
+#[derive(Debug)]
+pub struct TypeDef {
+    pub name: String,
+    pub ty: TypeAst,
+    pub pos: Pos,
+}
+
+// `use "file.k";`: the declarations in a file next to this one. `from "a.h", ..`: `koto bind`
+// writes that file, from these C headers.
+#[derive(Debug)]
+pub struct UseDef {
+    pub path: String,
+    pub headers: Vec<String>,
     pub pos: Pos,
 }
 
@@ -49,11 +67,12 @@ pub struct ExternDef {
     pub pos: Pos,
 }
 
-// `const NAME: T = constant expression;`
+// `const NAME: T = constant expression;`, or without a type `const NAME = literals;`, which has
+// the type that its literals would have where it is used
 #[derive(Debug)]
 pub struct ConstDef {
     pub name: String,
-    pub ty: TypeAst,
+    pub ty: Option<TypeAst>,
     pub value: Expr,
     pub pos: Pos,
 }
@@ -70,6 +89,8 @@ pub struct StaticDef {
 
 #[derive(Debug, Default)]
 pub struct Program {
+    pub uses: Vec<UseDef>,
+    pub types: Vec<TypeDef>,
     pub consts: Vec<ConstDef>,
     pub statics: Vec<StaticDef>,
     pub structs: Vec<StructDef>,

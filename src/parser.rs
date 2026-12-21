@@ -69,7 +69,9 @@ impl Parser {
                 },
                 Tok::Const => p.consts.push(self.const_def()?),
                 Tok::Static => p.statics.push(self.static_def()?),
-                t => return err(self.pos(), format!("expected `fn`, `struct`, `extern`, `const` or `static`, found {:?}", t)),
+                Tok::Ident(w) if w == "type" => p.types.push(self.type_def()?),
+                Tok::Ident(w) if w == "use" => p.uses.push(self.use_def()?),
+                t => return err(self.pos(), format!("expected `fn`, `struct`, `extern`, `const`, `static`, `type` or `use`, found {:?}", t)),
             }
         }
         Ok(p)
@@ -108,10 +110,48 @@ impl Parser {
         Ok(TypeAst::Named(self.ident()?, pos))
     }
 
+    fn type_def(&mut self) -> R<TypeDef> {
+        let pos = self.pos();
+        self.bump();
+        let name = self.ident()?;
+        self.expect(Tok::Eq)?;
+        let ty = self.ty()?;
+        self.expect(Tok::Semi)?;
+        Ok(TypeDef { name, ty, pos })
+    }
+
+    // `use "file.k";` or `use "file.k" from "a.h", "b.h";`
+    fn use_def(&mut self) -> R<UseDef> {
+        let pos = self.pos();
+        self.bump();
+        let path = self.file_name()?;
+        let mut headers = Vec::new();
+        if matches!(self.peek(), Tok::Ident(w) if w == "from") {
+            self.bump();
+            headers.push(self.file_name()?);
+            while self.eat(&Tok::Comma) {
+                headers.push(self.file_name()?);
+            }
+        }
+        self.expect(Tok::Semi)?;
+        Ok(UseDef { path, headers, pos })
+    }
+
+    fn file_name(&mut self) -> R<String> {
+        let pos = self.pos();
+        match self.bump() {
+            Tok::Str(s) => String::from_utf8(s).map_err(|_| CompileError { pos, msg: "a file name must be UTF-8".into() }),
+            t => err(pos, format!("expected a file name in quotes, found {t:?}")),
+        }
+    }
+
     fn struct_def(&mut self) -> R<StructDef> {
         let pos = self.pos();
         self.expect(Tok::Struct)?;
         let name = self.ident()?;
+        if self.eat(&Tok::Semi) {
+            return Ok(StructDef { name, fields: Vec::new(), opaque: true, pos });
+        }
         self.expect(Tok::LBrace)?;
         let mut fields = Vec::new();
         while self.peek() != &Tok::RBrace {
@@ -123,15 +163,14 @@ impl Parser {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(StructDef { name, fields, pos })
+        Ok(StructDef { name, fields, opaque: false, pos })
     }
 
     fn const_def(&mut self) -> R<ConstDef> {
         let pos = self.pos();
         self.expect(Tok::Const)?;
         let name = self.ident()?;
-        self.expect(Tok::Colon)?;
-        let ty = self.ty()?;
+        let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
         self.expect(Tok::Eq)?;
         let value = self.expr(false)?;
         self.expect(Tok::Semi)?;

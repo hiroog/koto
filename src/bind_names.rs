@@ -1,0 +1,167 @@
+// For `koto bind`: the names that a program uses and does not declare.
+use crate::ast::*;
+use crate::lexer::Pos;
+use std::collections::HashSet;
+
+const BUILTIN: &[&str] = &[
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
+    "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
+];
+
+#[derive(Default)]
+pub struct Names {
+    pub declared: HashSet<String>,
+    pub wanted: Vec<(String, Pos)>, // in the order of the program
+    pub fields: HashSet<String>,    // all field names in the program: `x.name`, `S { name: .. }`
+    seen: HashSet<String>,
+    // of the function being looked at
+    locals: HashSet<String>,
+    vars: Vec<(String, Pos)>,
+}
+
+impl Names {
+    pub fn of(p: &Program) -> Names {
+        let mut n = Names::default();
+        n.declared.extend(p.types.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.structs.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.consts.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.statics.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.externs.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
+        p.types.iter().for_each(|d| n.ty(&d.ty));
+        p.structs.iter().flat_map(|d| &d.fields).for_each(|f| n.ty(&f.1));
+        for d in &p.consts {
+            d.ty.iter().for_each(|t| n.ty(t));
+            n.expr(&d.value);
+        }
+        for d in &p.statics {
+            n.ty(&d.ty);
+            d.init.iter().for_each(|e| n.expr(e));
+        }
+        for d in &p.externs {
+            d.params.iter().map(|p| &p.ty).chain(&d.ret).for_each(|t| n.ty(t));
+        }
+        n.end_of_function();
+        for d in &p.fns {
+            for p in &d.params {
+                n.ty(&p.ty);
+                n.locals.insert(p.name.clone());
+            }
+            d.ret.iter().for_each(|t| n.ty(t));
+            n.block(&d.body);
+            n.end_of_function();
+        }
+        n
+    }
+
+    fn want(&mut self, name: &str, pos: Pos) {
+        if !self.declared.contains(name) && !BUILTIN.contains(&name) && self.seen.insert(name.to_string()) {
+            self.wanted.push((name.to_string(), pos));
+        }
+    }
+
+    fn end_of_function(&mut self) {
+        for (n, pos) in std::mem::take(&mut self.vars) {
+            if !self.locals.contains(&n) {
+                self.want(&n, pos);
+            }
+        }
+        self.locals.clear();
+    }
+
+    fn ty(&mut self, t: &TypeAst) {
+        match t {
+            TypeAst::Named(n, pos) => self.want(n, *pos),
+            TypeAst::Ptr(t) | TypeAst::Slice(t) => self.ty(t),
+            TypeAst::Array(t, n) => {
+                self.ty(t);
+                self.expr(n);
+            }
+            TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).for_each(|t| self.ty(t)),
+        }
+    }
+
+    fn block(&mut self, b: &Block) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let { name, ty, init, .. } => {
+                    self.locals.insert(name.clone());
+                    ty.iter().for_each(|t| self.ty(t));
+                    self.expr(init);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    self.expr(target);
+                    self.expr(value);
+                }
+                Stmt::Expr(e) | Stmt::Return(Some(e), _) => self.expr(e),
+                Stmt::While { cond, body } => {
+                    self.expr(cond);
+                    self.block(body);
+                }
+                Stmt::Loop { body } => self.block(body),
+                Stmt::For { var, start, end, body, .. } => {
+                    self.locals.insert(var.clone());
+                    self.expr(start);
+                    self.expr(end);
+                    self.block(body);
+                }
+                Stmt::ForEach { items, body, .. } => {
+                    for x in items {
+                        self.locals.insert(x.name.clone());
+                        self.expr(&x.over);
+                    }
+                    self.block(body);
+                }
+                Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+            }
+        }
+        b.tail.iter().for_each(|e| self.expr(e));
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) => {}
+            ExprKind::Var(n) => self.vars.push((n.clone(), e.pos)),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::ArrayRepeat(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::Unary(_, x) | ExprKind::AddrOf(x) => self.expr(x),
+            ExprKind::Call { name, type_arg, args } => {
+                self.vars.push((name.clone(), e.pos)); // or a local function pointer
+                type_arg.iter().for_each(|t| self.ty(t));
+                args.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::CallPtr(f, args) => {
+                self.expr(f);
+                args.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::Field(x, f) => {
+                self.fields.insert(f.clone());
+                self.expr(x);
+            }
+            ExprKind::SliceOf(x, a, b) => {
+                self.expr(x);
+                a.iter().chain(b).for_each(|x| self.expr(x));
+            }
+            ExprKind::StructLit { name, fields, .. } => {
+                self.want(name, e.pos);
+                for (f, x) in fields {
+                    self.fields.insert(f.clone());
+                    self.expr(x);
+                }
+            }
+            ExprKind::Cast(x, t) => {
+                self.expr(x);
+                self.ty(t);
+            }
+            ExprKind::If { cond, then, els } => {
+                self.expr(cond);
+                self.block(then);
+                els.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::ArrayLit(xs) => xs.iter().for_each(|x| self.expr(x)),
+        }
+    }
+}

@@ -95,6 +95,12 @@ fn toolchain(need_lld: bool) -> Result<Toolchain, String> {
     Ok(t)
 }
 
+// cl.exe, which is installed with link.exe, and the environment (INCLUDE, LIB, PATH) it needs
+pub fn c_compiler() -> Result<(PathBuf, Vec<(String, String)>), String> {
+    let t = toolchain(false)?;
+    Ok((t.link.with_file_name("cl.exe"), t.env))
+}
+
 // `gui`: a Windows-subsystem program (no console window); the C runtime still starts at `main`
 pub fn link(obj: &Path, out: &Path, libs: &[String], linker: Linker, gui: bool) -> Result<LinkTimes, String> {
     let t0 = Instant::now();

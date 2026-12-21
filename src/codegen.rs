@@ -116,6 +116,7 @@ struct FieldInfo {
 struct StructInfo {
     name: String,
     fields: Vec<FieldInfo>,
+    opaque: bool,
     size: u32,
     align: u32,
     nleaves: usize,
@@ -147,7 +148,12 @@ impl StructInfo {
 pub struct Types {
     structs: Vec<StructInfo>,
     by_name: HashMap<String, usize>,
+    opaque: HashSet<usize>,            // `struct X;`
+    aliases: HashMap<String, TypeAst>, // `type X = T;`
     consts: Consts,
+    // `const X = 5;`: used like the expression itself, so its type comes from the context.
+    // (It is in `consts` as well, with the type that it has without one.)
+    untyped: HashMap<String, Expr>,
 }
 
 // Every `const`, evaluated.
@@ -170,14 +176,26 @@ fn wrap(x: i64, t: &Ty) -> i64 {
 }
 
 impl Types {
-    fn build(defs: &[StructDef], consts: &[ConstDef]) -> R<Types> {
+    fn build(defs: &[StructDef], type_defs: &[TypeDef], consts: &[ConstDef]) -> R<Types> {
         let mut by_name = HashMap::new();
         for (i, d) in defs.iter().enumerate() {
             if by_name.insert(d.name.clone(), i).is_some() {
                 return err(d.pos, format!("struct `{}` defined twice", d.name));
             }
         }
-        let mut t = Types { structs: Vec::new(), by_name, consts: HashMap::new() };
+        let mut aliases = HashMap::new();
+        for d in type_defs {
+            if by_name.contains_key(&d.name) || aliases.insert(d.name.clone(), d.ty.clone()).is_some() {
+                return err(d.pos, format!("type `{}` defined twice", d.name));
+            }
+        }
+        let opaque = (0..defs.len()).filter(|&i| defs[i].opaque).collect();
+        let mut t = Types { structs: Vec::new(), by_name, opaque, aliases, consts: HashMap::new(), untyped: HashMap::new() };
+        for d in type_defs {
+            if t.names_itself(&d.ty, &d.name, type_defs.len()) {
+                return err(d.pos, format!("type `{}` is defined by itself", d.name));
+            }
+        }
         // array lengths in structs need the constants, `size_of` in a constant needs the
         // structs: constants without `size_of` first, then the structs, then the others
         let mut by_const = HashMap::new();
@@ -224,7 +242,17 @@ impl Types {
         }
         active.pop();
         if ready {
-            let ty = self.resolve(&c.ty)?;
+            let Some(ty) = &c.ty else {
+                let (ty, v) = self.const_expr(&c.value, None)?;
+                let known = |n: &str| self.untyped.contains_key(n);
+                if !is_flexible(&c.value, &|_| false, &known) || !(ty.is_int() || ty.is_float()) {
+                    return err(c.pos, format!("write the type: `const {}: {} = ..` (without one, only numbers without a type can be the value)", c.name, self.show(&ty)));
+                }
+                self.untyped.insert(c.name.clone(), c.value.clone());
+                self.consts.insert(c.name.clone(), (ty, v));
+                return Ok(true);
+            };
+            let ty = self.resolve(ty)?;
             if !(ty.is_int() || ty.is_float() || ty == Ty::Bool) {
                 return err(c.pos, "a constant is a number or a `bool` (use a `static` for anything else)");
             }
@@ -268,6 +296,9 @@ impl Types {
             ExprKind::Int(v, suf, hex) => int(*v, suf, *hex),
             ExprKind::Float(v, suf) => Ok(float(suffix(suf)?.or(exp.filter(|t| t.is_float()).cloned()).unwrap_or(Ty::F64), *v)),
             ExprKind::Bool(b) => Ok((Ty::Bool, Const::Bool(*b))),
+            ExprKind::Var(n) if self.untyped.contains_key(n) => {
+                self.const_expr(&self.untyped[n], exp).map_err(|x| CompileError { pos: e.pos, msg: x.msg })
+            }
             ExprKind::Var(n) => match self.consts.get(n) {
                 Some(c) => Ok(c.clone()),
                 None if self.structs.len() < self.by_name.len() => {
@@ -326,7 +357,8 @@ impl Types {
                 let exp = if compare { None } else { exp };
                 let (lt, lv, rt, rv);
                 let size_of = |n: &str| n == "size_of";
-                if is_flexible(l, &size_of) && !is_flexible(r, &size_of) {
+                let untyped = |n: &str| self.untyped.contains_key(n);
+                if is_flexible(l, &size_of, &untyped) && !is_flexible(r, &size_of, &untyped) {
                     (rt, rv) = self.const_expr(r, exp)?;
                     (lt, lv) = self.const_expr(l, Some(&rt))?;
                 } else {
@@ -441,7 +473,7 @@ impl Types {
             align = align.max(fa);
             leaves += nl;
         }
-        done[i] = Some(StructInfo { name: defs[i].name.clone(), fields, size: off.next_multiple_of(align), align, nleaves: leaves });
+        done[i] = Some(StructInfo { name: defs[i].name.clone(), fields, opaque: defs[i].opaque, size: off.next_multiple_of(align), align, nleaves: leaves });
         state[i] = 2;
         Ok(())
     }
@@ -482,10 +514,41 @@ impl Types {
         }
     }
 
+    // does the type `t` lead back to the alias `name`?
+    fn names_itself(&self, t: &TypeAst, name: &str, depth: usize) -> bool {
+        match t {
+            TypeAst::Named(n, _) => {
+                n == name || depth > 0 && self.aliases.get(n).is_some_and(|t| self.names_itself(t, name, depth - 1))
+            }
+            TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) => self.names_itself(t, name, depth),
+            TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(|t| self.names_itself(t, name, depth)),
+        }
+    }
+
+    // the struct that the name `n` means, itself or by a `type`
+    fn struct_named(&self, n: &str) -> Option<usize> {
+        match self.aliases.get(n) {
+            Some(TypeAst::Named(n, _)) => self.struct_named(n),
+            _ => self.by_name.get(n).copied(),
+        }
+    }
+
+    // a type that values can have
     fn resolve(&self, t: &TypeAst) -> R<Ty> {
+        let ty = self.resolve_any(t)?;
+        match (&ty, t) {
+            (Ty::Struct(i), TypeAst::Named(n, pos)) if self.opaque.contains(i) => {
+                err(*pos, format!("only the name of `{n}` is known (`struct {n};`): it can only be used as `*{n}`"))
+            }
+            _ => Ok(ty),
+        }
+    }
+
+    // a type that a pointer can point to
+    fn resolve_any(&self, t: &TypeAst) -> R<Ty> {
         Ok(match t {
             TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
-            TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
+            TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve_any(inner)?)),
             TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), self.array_len(n)?),
             TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve(e)?)),
             TypeAst::Fn(ps, r) => {
@@ -515,9 +578,10 @@ impl Types {
                 "i32x8" => Ty::Vec(Lane::I32, 8),
                 "m32x4" => Ty::Vec(Lane::Mask, 4),
                 "m32x8" => Ty::Vec(Lane::Mask, 8),
-                _ => match self.by_name.get(n) {
-                    Some(&i) => Ty::Struct(i),
-                    None => return err(*pos, format!("unknown type `{n}`")),
+                _ => match (self.by_name.get(n), self.aliases.get(n)) {
+                    (Some(&i), _) => Ty::Struct(i),
+                    (None, Some(t)) => return self.resolve_any(t),
+                    _ => return err(*pos, format!("unknown type `{n}`")),
                 },
             },
         })
@@ -866,7 +930,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     let dlls = extern_libs(prog).into_iter().map(|l| format!("{l}.dll")).chain(["ucrtbase.dll".into(), "kernel32.dll".into()]);
     for dll in dlls {
         match win::load(&dll) {
-            0 => return err(Pos { line: 1, col: 1 }, format!("cannot load `{dll}`")),
+            0 => return err(Pos { line: 1, col: 1, file: 0 }, format!("cannot load `{dll}`")),
             h => handles.push(h),
         }
     }
@@ -874,7 +938,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     let mut module = JITModule::new(jb);
     let out = lower_program(&mut module, prog, opts, false)?;
     let unwind = debug::define_unwind(&mut module, &out.codes);
-    module.finalize_definitions().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("link error: {e}") })?;
+    module.finalize_definitions().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("link error: {e}") })?;
     if let Some(u) = unwind {
         debug::register_unwind(&module, &out.codes, u);
     }
@@ -889,7 +953,7 @@ pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
     let out = lower_program(&mut module, prog, opts, true)?;
     let mut product = module.finish();
     debug::unwind_sections(&mut product, &out.codes);
-    let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("cannot write object file: {e}") })?;
+    let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("cannot write object file: {e}") })?;
     Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
 }
 
@@ -904,7 +968,7 @@ struct Lowered {
 // Declare and define every function of the program in `module` (JIT or object file).
 // With `c_entry`, also define the C `main(argc, argv) -> i32` that the C runtime calls.
 fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entry: bool) -> R<Lowered> {
-    let types = Types::build(&prog.structs, &prog.consts)?;
+    let types = Types::build(&prog.structs, &prog.types, &prog.consts)?;
     let ptr_ty = module.target_config().pointer_type();
 
     // runtime imports (platform C calling convention)
@@ -1007,7 +1071,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let statics = define_statics(module, prog, &types, &fns)?;
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
-        _ => return err(Pos { line: 1, col: 1 }, "no `fn main()` found"),
+        _ => return err(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"),
     };
     if !main.params.is_empty() || !matches!(main.ret, Ty::Unit | Ty::I64) {
         return err(prog.fns.iter().find(|f| f.name == "main").unwrap().pos, "main must be `fn main()` or `fn main() -> i64`");
@@ -1256,7 +1320,7 @@ impl StaticImage<'_> {
             (ExprKind::StructLit { name, fields, rest }, Ty::Struct(si)) => {
                 let types = self.types;
                 let s = &types.structs[*si];
-                if s.name != *name {
+                if types.struct_named(name) != Some(*si) {
                     return err(e.pos, format!("static initializer: expected `{}`, found `{name}`", s.name));
                 }
                 for (f, fe) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
@@ -1827,15 +1891,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         return Ok(Some(Place::Mem { ty: s.ty.clone(), addr, off: 0, ro: (!s.mutable).then(|| name.clone()) }));
                     }
                     if let Some((ty, value)) = types.consts.get(name) {
-                        let it = Types::scalar_ir(ty).unwrap();
-                        let v = match *value {
-                            // iconst wants the bits zero-extended
-                            Const::Int(x) if it.bits() < 64 => self.b.ins().iconst(it, x & ((1i64 << it.bits()) - 1)),
-                            Const::Int(x) => self.b.ins().iconst(it, x),
-                            Const::Float(x) if *ty == Ty::F32 => self.b.ins().f32const(x as f32),
-                            Const::Float(x) => self.b.ins().f64const(x),
-                            Const::Bool(b) => self.b.ins().iconst(it, b as i64),
-                        };
+                        let v = self.const_value(ty, *value);
                         return Ok(Some(Place::Val(V::one(ty.clone(), v))));
                     }
                     if let Some(f) = fns.get(name) {
@@ -2198,6 +2254,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let s = &self.types.structs[*si];
         match s.fields.iter().find(|f| f.name == fname) {
             Some(f) => Ok((f.ty.clone(), f.offset, f.leaf_start)),
+            None if s.opaque => err(pos, format!("the fields of `{}` are not known (`struct {0};`)", s.name)),
             None => err(pos, format!("struct `{}` has no field `{fname}`", s.name)),
         }
     }
@@ -2256,7 +2313,36 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Ok(v)
     }
 
+    fn const_value(&mut self, ty: &Ty, value: Const) -> Value {
+        let it = Types::scalar_ir(ty).unwrap();
+        match value {
+            // iconst wants the bits zero-extended
+            Const::Int(x) if it.bits() < 64 => self.b.ins().iconst(it, x & ((1i64 << it.bits()) - 1)),
+            Const::Int(x) => self.b.ins().iconst(it, x),
+            Const::Float(x) if *ty == Ty::F32 => self.b.ins().f32const(x as f32),
+            Const::Float(x) => self.b.ins().f64const(x),
+            Const::Bool(b) => self.b.ins().iconst(it, b as i64),
+        }
+    }
+
+    // does this name mean a `const` without a type here?
+    fn is_untyped(&self, name: &str) -> bool {
+        self.types.untyped.contains_key(name) && self.lookup(name).is_none()
+    }
+
     fn expr_as_written(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
+        if let ExprKind::Var(n) = &e.kind {
+            if self.is_untyped(n) {
+                // like a literal: in all lanes where a vector is wanted
+                let lane = exp.and_then(|t| t.lane_ty());
+                let (ty, c) = self.types.const_expr(e, lane.as_ref().or(exp))?;
+                let v = self.const_value(&ty, c);
+                return Ok(match exp {
+                    Some(vt) if lane == Some(ty.clone()) => self.splat(vt.clone(), v),
+                    _ => V::one(ty, v),
+                });
+            }
+        }
         if Self::is_place(e) {
             let p = self.place(e)?;
             if self.term {
@@ -2396,7 +2482,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.cast(v, to, e.pos)
             }
             ExprKind::StructLit { name, fields, rest } => {
-                let Some(&si) = self.types.by_name.get(name) else {
+                let Some(si) = self.types.struct_named(name).filter(|i| !self.types.opaque.contains(i)) else {
                     return err(e.pos, format!("unknown struct `{name}`"));
                 };
                 let types = self.types;
@@ -2441,6 +2527,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn sized(&self, elem: &Ty, pos: Pos) -> R<()> {
         if *elem == Ty::Void {
             return err(pos, "a `*void` has no elements: convert it first (`p as *T`)");
+        }
+        if let Ty::Struct(i) = elem {
+            if self.types.opaque.contains(i) {
+                return err(pos, format!("the size of `{}` is not known (`struct {0};`)", self.show(elem)));
+            }
         }
         Ok(())
     }
@@ -2558,7 +2649,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn flexible(&self, e: &Expr) -> bool {
-        is_flexible(e, &|n| self.is_builtin(n))
+        is_flexible(e, &|n| self.is_builtin(n), &|n| self.is_untyped(n))
     }
 
     // The type for `e` when it is flexible and the operand `other`, which must have the same
@@ -2578,6 +2669,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Bool(_) => Some(Ty::Bool),
             ExprKind::Str(_) => Some(Ty::Ptr(Box::new(Ty::U8))),
             ExprKind::Null => None,
+            ExprKind::Var(n) if self.is_untyped(n) => None,
             ExprKind::Var(n) => {
                 if let Some(l) = self.lookup(n) {
                     return Some(l.ty.clone());
@@ -2621,7 +2713,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
             }
             ExprKind::Cast(_, t) => types.resolve(t).ok(),
-            ExprKind::StructLit { name, .. } => types.by_name.get(name).map(|&i| Ty::Struct(i)),
+            ExprKind::StructLit { name, .. } => types.struct_named(name).map(Ty::Struct),
             ExprKind::ArrayLit(xs) => {
                 let t = self.type_of(xs.iter().find(|x| !self.flexible(x))?)?;
                 Some(Ty::Array(Box::new(t), xs.len() as u32))
@@ -3714,12 +3806,14 @@ fn int_literal(v: i64, bits: u32, signed: bool, hex: bool) -> Option<i64> {
 // ---------------------------------------------------------------- AST queries
 
 // Is `e` made only of literals without a suffix, so that it takes whatever type its context
-// needs? `builtin(name)`: does this name mean the builtin function here?
-fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool) -> bool {
-    let flex = |x: &Expr| is_flexible(x, builtin);
+// needs? `builtin(name)`: does this name mean the builtin function here? `untyped(name)`: is
+// it a `const` without a type?
+fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) -> bool) -> bool {
+    let flex = |x: &Expr| is_flexible(x, builtin, untyped);
     match &e.kind {
         ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => suf.is_none(),
         ExprKind::Null => true,
+        ExprKind::Var(n) => untyped(n),
         ExprKind::Unary(_, x) => flex(x),
         ExprKind::Binary(op, l, r) => {
             let own_type = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or);

@@ -1,5 +1,9 @@
 mod ast;
+mod bind;
+mod bind_libs;
+mod bind_names;
 mod codegen;
+mod cparse;
 mod debug;
 mod format;
 mod lexer;
@@ -10,7 +14,7 @@ pub mod rt {
     include!("../rt/koto_rt.rs");
 }
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "usage:
@@ -18,7 +22,49 @@ const USAGE: &str = "usage:
         compile in memory (JIT) and run
   koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
         write a Windows executable (--gui: Windows subsystem, no console window)
+  koto bind <file.k>
+        write the declarations that a line like  use \"decls.k\" from \"windows.h\";  in file.k asks for:
+        those of the C functions, types and constants that file.k uses
   --debug: check every index of an array or an alloc block, and stop at the first bad one";
+
+// the path of a file that `program` names in a `use`
+fn beside(program: &str, file: &str) -> PathBuf {
+    Path::new(program).with_file_name("").join(file)
+}
+
+// Add the declarations of the files that the program uses. They come first, so that a name
+// defined twice is reported in the program. `binding`: without those that `koto bind` writes.
+fn load_uses(path: &str, prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
+    let mut all = ast::Program::default();
+    for (k, u) in prog.uses.iter().enumerate() {
+        if binding && !u.headers.is_empty() {
+            continue;
+        }
+        let file = beside(path, &u.path);
+        let src = std::fs::read_to_string(&file).or_else(|e| {
+            let hint = if u.headers.is_empty() { String::new() } else { format!(" (`koto bind {path}` writes it)") };
+            lexer::err(u.pos, format!("cannot read {}: {e}{hint}", file.display()))
+        })?;
+        let mut p = parser::Parser::new(lexer::lex(&src, k as u32 + 1)?).program()?;
+        if let Some(pos) = p.fns.first().map(|f| f.pos).or(p.uses.first().map(|u| u.pos)) {
+            return lexer::err(pos, "a file that is used can only hold `struct`, `type`, `const`, `static` and `extern .. ;`");
+        }
+        all.types.append(&mut p.types);
+        all.consts.append(&mut p.consts);
+        all.statics.append(&mut p.statics);
+        all.structs.append(&mut p.structs);
+        all.externs.append(&mut p.externs);
+    }
+    all.types.append(&mut prog.types);
+    all.consts.append(&mut prog.consts);
+    all.statics.append(&mut prog.statics);
+    all.structs.append(&mut prog.structs);
+    all.externs.append(&mut prog.externs);
+    all.fns = std::mem::take(&mut prog.fns);
+    all.uses = std::mem::take(&mut prog.uses);
+    *prog = all;
+    Ok(())
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,7 +79,7 @@ fn main() {
         }
     }
     let (cmd, path) = match pos.as_slice() {
-        [c, p] if c.as_str() == "build" || c.as_str() == "run" => (c.as_str(), p.as_str()),
+        [c, p] if matches!(c.as_str(), "build" | "run" | "bind") => (c.as_str(), p.as_str()),
         [p] => ("run", p.as_str()),
         _ => {
             eprintln!("{USAGE}");
@@ -59,15 +105,33 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let fail = |e: lexer::CompileError| -> ! {
-        eprintln!("{path}:{}:{}: error: {}", e.pos.line, e.pos.col, e.msg);
+    let fail = |e: lexer::CompileError, used: &[String]| -> ! {
+        let file = match e.pos.file {
+            0 => path.to_string(),
+            n => beside(path, &used[n as usize - 1]).display().to_string(),
+        };
+        eprintln!("{file}:{}:{}: error: {}", e.pos.line, e.pos.col, e.msg);
         std::process::exit(1);
     };
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
 
     let t0 = Instant::now();
-    let toks = lexer::lex(&src).unwrap_or_else(|e| fail(e));
-    let prog = parser::Parser::new(toks).program().unwrap_or_else(|e| fail(e));
+    let toks = lexer::lex(&src, 0).unwrap_or_else(|e| fail(e, &[]));
+    let mut prog = parser::Parser::new(toks).program().unwrap_or_else(|e| fail(e, &[]));
+    let names: Vec<String> = prog.uses.iter().map(|u| u.path.clone()).collect();
+    if cmd == "bind" {
+        bind::run(path, &mut prog).unwrap_or_else(|e| fail(e, &names));
+        return;
+    }
+    load_uses(path, &mut prog, false).unwrap_or_else(|e| fail(e, &names));
+    // a name that is not there may only be missing from what `koto bind` wrote
+    let bound = prog.uses.iter().any(|u| !u.headers.is_empty());
+    let fail = |mut e: lexer::CompileError| -> ! {
+        if bound && e.msg.starts_with("unknown ") {
+            e.msg += &format!(" (if a C header declares it, run `koto bind {path}`)");
+        }
+        fail(e, &names)
+    };
     let t1 = Instant::now();
 
     if cmd == "build" {
