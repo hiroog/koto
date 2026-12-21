@@ -1495,6 +1495,111 @@ fn struct_type_errors() {
     }
 }
 
+// koto functions given to an `inline fn`: plain ones, inline ones, ones for any type, and C ones
+const GIVEN: &str = r#"
+// call, pass on, a parameter of the same name as a function
+inline fn apply<A, B>(f: fn(A) -> B, x: A) -> B { f(x) }
+inline fn twice<T>(f: fn(T) -> T, x: T) -> T { apply(f, apply(f, x)) }
+inline fn plain(f: fn(i32, i32) -> i32, a: i32) -> i32 { f(a, 10) + f(1, a) }
+fn inc(x: i32) -> i32 { x + 1 }
+inline fn half(x: f64) -> f64 { if x < 1.0 { return 0.0; } x / 2.0 }
+fn sub(a: i32, b: i32) -> i32 { a - b }
+inline fn mul<T>(a: T, b: T) -> T { a * b }
+fn wrap<T>(x: T) -> Option<T> { Some(x) }
+extern fn c_inc(x: i32) -> i32 { x + 100 }
+extern fn c_use(f: fn(i32) -> i32) -> i32 { f(1) }
+inline fn unused(f: fn([u8]) -> bool, g: fn(i32) -> i32, s: [u8]) -> i32 { if f(s) { g(3) } else { c_use(g) } }
+
+// the largest first stays below its parent: heap sort, no recursion and no memory
+inline fn sift<T>(v: [T], from: i64, n: i64, less: fn(T, T) -> bool) {
+    let x = v[from];
+    let mut at = from;
+    loop {
+        let mut c = at * 2 + 1;
+        if c >= n { break; }
+        if c + 1 < n && less(v[c], v[c + 1]) { c += 1; }
+        if !less(x, v[c]) { break; }
+        v[at] = v[c];
+        at = c;
+    }
+    v[at] = x;
+}
+inline fn sort<T>(v: [T], less: fn(T, T) -> bool) {
+    let mut k = v.len / 2;
+    while k > 0 { k -= 1; sift(v, k, v.len, less); }
+    k = v.len;
+    while k > 1 {
+        k -= 1;
+        let top = v[0];
+        v[0] = v[k];
+        v[k] = top;
+        sift(v, 0, k, less);
+    }
+}
+struct P { name: [u8], n: i32 }
+inline fn by_n(a: P, b: P) -> bool { a.n < b.n }
+fn by_name(a: P, b: P) -> bool { a.name[0] < b.name[0] }
+inline fn less<T>(a: T, b: T) -> bool { a < b }
+fn greater<T>(a: T, b: T) -> bool { a > b }
+
+fn main() {
+    print("{} {} {}", apply(inc, 4), twice(half, 9.0), twice(half, 1.5));   // 5 2.25 0
+    print("{} {} {}", plain(sub, 3), plain(mul, 3), apply(c_inc, 1));       // -9 33 101
+    let w = apply(wrap, 2.5);
+    if let Some(x) = w { print(x); }                                       // 2.5
+    let mut a = [5, 3, 9, -1, 3, 0, 12];
+    sort(a[..], less);
+    for x in a { print(x); }                                               // -1 0 3 3 5 9 12
+    sort(a[..], greater);
+    print("{} {}", a[0], a[6]);                                            // 12 -1
+    let mut p = [P { name: "c", n: 2 }, P { name: "a", n: 3 }, P { name: "b", n: 1 }];
+    sort(p[..], by_n);
+    for x in p { print(x.name); }                                          // b c a
+    sort(p[..], by_name);
+    for x in p { print(x.n); }                                             // 3 1 2
+}
+"#;
+
+#[test]
+fn functions_as_arguments() {
+    expected_output("functions.k", &[]);
+    expected_output("functions.k", &["--debug", "--verify"]);
+    let d = dir("functions_as_arguments");
+    let src = source(&d, "given.k", GIVEN);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            let got = text(&o.stdout).replace(['\r', '\n'], " ");
+            assert_eq!((got.trim(), text(&o.stderr)), ("5 2.25 0 -9 33 101 2.5 -1 0 3 3 5 9 12 12 -1 b c a 3 1 2", String::new()));
+        }
+    }
+    // the same machine code as with the call written there
+    let code = |f: &str, call: &str, less: &str| {
+        format!("{less} fn less(a: i32, b: i32) -> bool {{ a < b }}
+            inline fn best<T>(v: [T]{f}) -> T {{ let mut b = v[0]; for x in v {{ if {call} {{ b = x; }} }} b }}
+            fn main() {{ let a = [3i32, 9, 4]; print(best(a[..]{})); }}", if f.is_empty() { "" } else { ", less" })
+    };
+    let given = ", less: fn(T, T) -> bool";
+    assert_eq!(machine_code(&d, "a.k", &code(given, "less(b, x)", "inline")), machine_code(&d, "b.k", &code("", "b < x", "inline")));
+    assert_eq!(machine_code(&d, "c.k", &code(given, "less(b, x)", "")), machine_code(&d, "d.k", &code("", "less(b, x)", "")));
+
+    let ap = "inline fn ap<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn inc(x: i32) -> i32 { x + 1 }";
+    for (code, want) in [
+        ("fn main() { ap(inc, 1.5); }", "argument of `ap`: expected `i32`, found `f64`"),
+        ("fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { g(inc); }", "(an `inline fn` can take any function as an argument)"),
+        ("inline fn g(f: fn(i32) -> i32) { let h = f; } fn main() { g(inc); }", "`f` is a koto function here, not a value"),
+        ("inline fn g(f: fn(i32) -> i32) { f(1, 2); } fn main() { g(inc); }", "`f` takes 1 argument(s), 2 given"),
+        ("inline fn g(f: fn(i32) -> i32) { f(true); } fn main() { }", "argument of `f`: expected `i32`, found `bool`"),
+        ("inline fn g(f: fn(i64) -> i32) { f(1); } fn main() { g(inc); }", "argument of `g`: expected `fn(i64) -> i32`, found `fn(i32) -> i32`"),
+        ("inline fn g(f: fn(i32) -> i32) -> i32 { ap(f, 1) } inline fn k(x: i32) -> i32 { g(k) } fn main() { g(k); }", "`inline fn g` calls itself"),
+        ("fn add<T>(x: T) -> T { x + 1 } fn main() { ap(add, true); }", "in `add<bool>`, used at "),
+        ("fn z<T>(x: i32) -> i32 { x } fn main() { ap(z, 1); }", "the type `T` in `z<T>` is not known here"),
+        ("fn main() { let inc = 3; ap(inc, 1); }", "expected `fn(i64) -> i64`, found `i64`"),
+    ] {
+        let e = compile_error(&d, &format!("{ap}\n{code}\n"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
 // a statement that starts with `if`, `match` or `{` ends after its `}`, as in Rust
 #[test]
 fn statement_after_block() {

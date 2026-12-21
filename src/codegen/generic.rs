@@ -359,7 +359,7 @@ fn written(t: &TypeAst) -> String {
     }
 }
 
-impl FnCx<'_, '_> {
+impl<'a> FnCx<'a, '_> {
     // ---- functions
 
     // What the types stand for in a call of `f`, as far as that can be told without emitting
@@ -408,7 +408,7 @@ impl FnCx<'_, '_> {
 
     // The function that a call of `f`, which has types as parameters, means, and the values of
     // the arguments, in written order. None: the code there does not go on.
-    pub(super) fn instance_of_fn(&mut self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Option<(&'static FnInfo, Vec<V>)>> {
+    pub(super) fn instance_of_fn(&mut self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Option<(&'static FnInfo, Vec<Arg<'a>>)>> {
         let types = self.types;
         let def = &self.prog.fns[f.idx];
         let name = &def.name;
@@ -421,7 +421,12 @@ impl FnCx<'_, '_> {
         let mut values = Vec::new();
         for (p, a) in def.params.iter().zip(args) {
             let want = types.resolve_in(&p.ty, &known).ok();
-            let v = self.expr(a, want.as_ref())?;
+            let given = if f.inline { self.function_arg(a, &p.ty, &known, want.as_ref())? } else { None };
+            let arg = match given {
+                Some(g) => g,
+                None => Arg { v: self.expr(a, want.as_ref())?, func: None },
+            };
+            let v = &arg.v;
             if self.term {
                 return Ok(None);
             }
@@ -437,13 +442,48 @@ impl FnCx<'_, '_> {
                 }
             };
             self.expect_ty(a.pos, &want, &v.ty, &what)?;
-            values.push(v);
+            values.push(arg);
         }
         if let Some((p, _)) = known.iter().find(|k| k.1.is_none()) {
             let holes = vec![".."; def.types.len()].join(", ");
             return err(pos, format!("the type `{p}` in `{name}<{}>` is not known here: write it, `{name}::<{holes}>(..)`", def.types.join(", ")));
         }
         Ok(Some((self.make_fn(f, def, known, pos)?, values)))
+    }
+
+    // An argument of an `inline fn` that is the name of a koto function: which one it is. `t` is
+    // the type of the parameter as it is written, and `want` what that is, if it is known.
+    pub(super) fn function_arg(&mut self, a: &Expr, t: &TypeAst, known: &Args, want: Option<&Ty>) -> R<Option<Arg<'a>>> {
+        let ExprKind::Var(name) = &a.kind else { return Ok(None) };
+        if !matches!((t, want), (TypeAst::Fn(..), _) | (_, Some(Ty::FnPtr(..)))) {
+            return Ok(None);
+        }
+        let func = match self.lookup(name) {
+            Some(l) => l.func,
+            None => self.fns.get(name).filter(|f| f.cabi.is_none()),
+        };
+        let Some(mut func) = func else { return Ok(None) };
+        if func.open {
+            // `less<T>`: the types come from what it has to take and to give
+            let (types, def) = (self.types, &self.prog.fns[func.idx]);
+            let (ps, r): (Vec<Option<Ty>>, Option<Ty>) = match (t, want) {
+                (_, Some(Ty::FnPtr(ps, r))) => (ps.iter().cloned().map(Some).collect(), Some((**r).clone())),
+                (TypeAst::Fn(ps, r), _) => (ps.iter().map(|p| types.resolve_in(p, known).ok()).collect(), r.as_ref().and_then(|r| types.resolve_in(r, known).ok())),
+                _ => unreachable!("see above"),
+            };
+            let mut args = unknown(&def.types);
+            for (p, got) in def.params.iter().map(|p| &p.ty).zip(&ps).chain(def.ret.iter().zip([&r])) {
+                if let Some(got) = got {
+                    types.learn(p, got, &mut args);
+                }
+            }
+            if let Some((p, _)) = args.iter().find(|x| x.1.is_none()) {
+                return err(a.pos, format!("the type `{p}` in `{name}<{}>` is not known here", def.types.join(", ")));
+            }
+            func = self.make_fn(func, def, args, a.pos)?;
+        }
+        let ty = Ty::FnPtr(func.params.clone(), Box::new(func.ret.clone()));
+        Ok(Some(Arg { v: V { ty, vals: Vec::new() }, func: Some(func) }))
     }
 
     // `def` with these types; made by the first call that needs it

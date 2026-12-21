@@ -1011,6 +1011,17 @@ struct FnInfo {
     cabi: Option<CAbi>,
 }
 
+impl FnInfo {
+    // of one that has no code of its own
+    fn no_id() -> FuncId {
+        FuncId::from_u32(u32::MAX)
+    }
+
+    fn no_code(name: &str, idx: usize) -> FnInfo {
+        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
+    }
+}
+
 // ---------------------------------------------------------------- driver
 
 pub struct Options {
@@ -1238,8 +1249,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             if f.name == "main" {
                 return err(f.pos, "`main` cannot have types as parameters");
             }
-            let (idx, id) = (fns.len(), FuncId::from_u32(u32::MAX));
-            fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: true, type_args: Vec::new(), used: String::new(), inline: f.inline, has_return: false, id, params: Vec::new(), ret: Ty::Unit, cabi: None });
+            fns.insert(f.name.clone(), FnInfo { open: true, inline: f.inline, ..FnInfo::no_code(&f.name, fns.len()) });
             sigs.push(module.make_signature());
             continue;
         }
@@ -1266,7 +1276,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         };
         // an inline fn is never called, so it gets no symbol (an undefined one would fail to link)
         let id = if f.inline {
-            FuncId::from_u32(u32::MAX)
+            FnInfo::no_id()
         } else {
             declare_fn(module, &f.name, &sig)
         };
@@ -1635,7 +1645,7 @@ impl V {
     }
 }
 
-struct Local {
+struct Local<'a> {
     ty: Ty,
     vars: Vec<Variable>,
     mutable: bool,
@@ -1644,6 +1654,15 @@ struct Local {
     // The name of an element in a `for` is kept there as well: at the address of the element.
     mem: Option<Value>,
     element: bool,
+    // A koto function that was given to the `inline fn` that is being expanded. It is known here,
+    // so there is no value for it: a call is a call of that function.
+    func: Option<&'a FnInfo>,
+}
+
+// An argument of an `inline fn`: a value, or a koto function (then `v` has only its type).
+struct Arg<'a> {
+    v: V,
+    func: Option<&'a FnInfo>,
 }
 
 // What `x[..]` and `for _ in x` go over: `n` or `len` elements at addr + off (neither is
@@ -1700,7 +1719,7 @@ struct FnCx<'a, 'f> {
     host: &'a Host,
     module: &'a mut dyn Module,
     refs: HashMap<FuncId, ir::FuncRef>,
-    scopes: Vec<HashMap<String, Local>>,
+    scopes: Vec<HashMap<String, Local<'a>>>,
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
     ret: Ty,
@@ -1755,7 +1774,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // A new local holding `vals`. It lives in registers (one SSA variable per leaf) unless
     // the function takes its address or indexes an array in it by a variable: then it gets
     // a stack slot, decided per name before the function is compiled (see mem_uses).
-    fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local {
+    fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local<'a> {
         let in_mem = self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
             let (size, align) = self.types.size_align(ty);
@@ -1763,16 +1782,16 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let addr = self.b.ins().stack_addr(types::I64, ss, 0);
             let place = Place::Mem { ty: ty.clone(), addr, off: 0, ro: None };
             self.write(&place, &V { ty: ty.clone(), vals: vals.to_vec() });
-            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false };
+            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None };
         }
         let vars = self.new_vars(ty);
         for (var, val) in vars.iter().zip(vals) {
             self.b.def_var(*var, *val);
         }
-        Local { ty: ty.clone(), vars, mutable, mem: None, element: false }
+        Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None }
     }
 
-    fn lookup(&self, name: &str) -> Option<&Local> {
+    fn lookup(&self, name: &str) -> Option<&Local<'a>> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
@@ -1790,7 +1809,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let mut k = 0;
         for (p, ty) in f.params.iter().zip(&info.params) {
             let n = self.types.nleaves(ty);
-            let local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
+            let mut local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
+            if let (true, Ty::FnPtr(ps, r)) = (f.inline, ty) {
+                // only the types are checked here: any function of this type
+                let any = FnInfo { params: ps.clone(), ret: (**r).clone(), ..FnInfo::no_code(&p.name, usize::MAX) };
+                local.func = Some(Box::leak(Box::new(any)));
+            }
             k += n;
             scope.insert(p.name.clone(), local);
         }
@@ -2021,7 +2045,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.def_var(iv, s.vals[0]);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
                 self.count(&[iv], cc, e.vals[0], body, |_| {
-                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false })])
+                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None })])
                 })?;
             }
             Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
@@ -2056,7 +2080,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // while counters[0] < end { names(); body; add 1 to all counters }
-    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local>) -> R<()> {
+    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local<'a>>) -> R<()> {
         let header = self.b.create_block();
         let body_b = self.b.create_block();
         let inc = self.b.create_block();
@@ -2149,7 +2173,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                             let i = if t == types::I64 { k } else { s.b.ins().ireduce(t, k) };
                             s.b.def_var(var, i);
                         }
-                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false }
+                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None }
                     }
                     Ok(e) => {
                         let (size, _) = s.types.size_align(&e.elem);
@@ -2158,7 +2182,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         if e.off != 0 {
                             addr = s.b.ins().iadd_imm_s(addr, e.off as i64);
                         }
-                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true }
+                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None }
                     }
                 };
                 names.insert(it.name.clone(), local);
@@ -2216,6 +2240,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn place(&mut self, e: &Expr) -> R<Option<Place>> {
         Ok(Some(match &e.kind {
             ExprKind::Var(name) => match self.lookup(name) {
+                Some(l) if l.func.is_some() && l.vars.is_empty() && l.mem.is_none() => {
+                    return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to another `inline fn`"));
+                }
                 // a local kept in memory (its address is taken somewhere)
                 Some(Local { ty, mem: Some(addr), mutable, .. }) => {
                     Place::Mem { ty: ty.clone(), addr: *addr, off: 0, ro: (!*mutable).then(|| name.clone()) }
@@ -2235,7 +2262,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     if let Some(f) = fns.get(name) {
                         // a function used as a value: its address
                         if f.cabi.is_none() {
-                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer"));
+                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer (an `inline fn` can take any function as an argument)"));
                         }
                         let fr = self.func_ref(f.id);
                         let a = self.b.ins().func_addr(types::I64, fr);
@@ -3057,7 +3084,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 let global = self.statics.get(n).map(|s| &s.ty).or_else(|| types.consts.get(n).map(|c| &c.0));
                 global.cloned().or_else(|| {
-                    self.fns.get(n).filter(|f| f.cabi.is_some()).map(|f| Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone())))
+                    self.fns.get(n).filter(|f| !f.open).map(|f| Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone())))
                 })
             }
             ExprKind::Field(b, f) => {
@@ -3504,8 +3531,16 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn koto_call(&mut self, f: &FnInfo, args: &[Value]) -> V {
-        let fr = self.func_ref(f.id);
-        let c = self.b.ins().call(fr, args);
+        let c = if f.id == FnInfo::no_id() {
+            // the unknown function in an `inline fn` that is only checked: this code is not kept
+            let sig = self.types.koto_sig(self.module, &f.params, &f.ret);
+            let sig = self.b.import_signature(sig);
+            let to = self.b.ins().iconst(types::I64, 0);
+            self.b.ins().call_indirect(sig, to, args)
+        } else {
+            let fr = self.func_ref(f.id);
+            self.b.ins().call(fr, args)
+        };
         if f.ret == Ty::Never {
             return self.no_return();
         }
@@ -3522,7 +3557,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn call(&mut self, name: &str, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
         // call through a function pointer held in a variable (local or static)
         let statics = self.statics;
+        let given = self.lookup(name).and_then(|l| l.func);
         let ptr_ty = match self.lookup(name) {
+            _ if given.is_some() => None,
             Some(l) => Some(&l.ty),
             None => statics.get(name).map(|s| &s.ty),
         };
@@ -3538,13 +3575,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let addr = self.read(&var).vals[0];
             return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
         }
-        if let Some(f) = self.fns.get(name) {
+        if let Some(f) = given.or_else(|| self.fns.get(name)) {
             if f.open {
                 let Some((f, argv)) = self.instance_of_fn(f, type_args, args, exp, pos)? else { return Ok(V::never()) };
                 if f.inline {
                     return self.expand_inline(f, argv, pos);
                 }
-                let flat: Vec<Value> = argv.into_iter().flat_map(|v| v.vals).collect();
+                let flat: Vec<Value> = argv.into_iter().flat_map(|a| a.v.vals).collect();
                 return Ok(self.koto_call(f, &flat));
             }
             if !type_args.is_empty() {
@@ -3560,10 +3597,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             if f.inline {
                 let mut argv = Vec::new();
-                for (a, pty) in args.iter().zip(&f.params) {
-                    let v = val!(self, a, Some(pty));
-                    self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
-                    argv.push(v);
+                for ((a, pty), decl) in args.iter().zip(&f.params).zip(&self.prog.fns[f.idx].params) {
+                    let arg = match self.function_arg(a, &decl.ty, &[], Some(pty))? {
+                        Some(f) => f,
+                        None => Arg { v: val!(self, a, Some(pty)), func: None },
+                    };
+                    self.expect_ty(a.pos, pty, &arg.v.ty, &format!("argument of `{name}`"))?;
+                    argv.push(arg);
                 }
                 return self.expand_inline(f, argv, pos);
             }
@@ -4087,7 +4127,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // Expand the body of an `inline fn` at the call site. The callee sees only its own
     // parameters (fresh variables bound to the evaluated arguments), exactly as in a call.
-    fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<V>, pos: Pos) -> R<V> {
+    fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<Arg<'a>>, pos: Pos) -> R<V> {
         let def = &self.prog.fns[f.idx];
         if self.inline_stack.iter().any(|x| x.0.idx == f.idx) {
             return err(pos, format!("`inline fn {}` calls itself; recursive functions cannot be inline", def.name));
@@ -4102,7 +4142,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, &self.types.consts));
         let mut scope = HashMap::new();
         for (p, a) in def.params.iter().zip(args) {
-            let local = self.bind(&p.name, &a.ty, &a.vals, p.mutable);
+            let local = match a.func {
+                Some(_) => Local { ty: a.v.ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: a.func },
+                None => self.bind(&p.name, &a.v.ty, &a.v.vals, p.mutable),
+            };
             scope.insert(p.name.clone(), local);
         }
         self.scopes.push(scope);

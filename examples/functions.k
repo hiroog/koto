@@ -1,0 +1,111 @@
+// Functions as arguments: an `inline fn` can take the name of any function. It is expanded for the
+// function that is given, so nothing is called through a pointer, and an `inline fn` given leaves no call at all.
+// What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
+
+// ---- sort
+
+// the largest first stays below its parent: heap sort, no recursion and no memory
+inline fn sift<T>(v: [T], from: i64, n: i64, less: fn(T, T) -> bool) {
+    let x = v[from];
+    let mut at = from;
+    loop {
+        let mut c = at * 2 + 1;
+        if c >= n { break; }
+        if c + 1 < n && less(v[c], v[c + 1]) { c += 1; }
+        if !less(x, v[c]) { break; }
+        v[at] = v[c];
+        at = c;
+    }
+    v[at] = x;
+}
+inline fn sort<T>(v: [T], less: fn(T, T) -> bool) {
+    let mut k = v.len / 2;
+    while k > 0 { k -= 1; sift(v, k, v.len, less); }
+    k = v.len;
+    while k > 1 {
+        k -= 1;
+        let top = v[0];
+        v[0] = v[k];
+        v[k] = top;
+        sift(v, 0, k, less);
+    }
+}
+
+inline fn less<T>(a: T, b: T) -> bool { a < b }
+
+struct Word { text: [u8], n: i64 }
+inline fn more_often(a: Word, b: Word) -> bool { a.n > b.n }
+
+// All that is expanded for one use is here once, however often it is called.
+fn sort_words(v: [Word]) { sort(v, more_often); }
+
+// ---- a hash table for keys of any type: `hash` and `same` say how to find them (names.k is one for names)
+
+struct Entry<K, V> { key: K, hash: u64, value: V }
+struct Map<K, V> { slots: [u32], all: Vec<Entry<K, V>> }
+fn grow<K, V>(m: *Map<K, V>) {
+    let n = max(m.slots.len * 2, 8);
+    free(m.slots.ptr);
+    m.slots = alloc::<u32>(n)[0..n];
+    for e in m.all, number in 1u32.. {
+        let mut at = e.hash as i64 & (n - 1);
+        while m.slots[at] != 0 { at = (at + 1) & (n - 1); }
+        m.slots[at] = number;
+    }
+}
+// The value of a key; a new one gets `value`. The pointer is good until the next one is added.
+inline fn get_or_add<K, V>(m: *Map<K, V>, key: K, value: V, hash: fn(K) -> u64, same: fn(K, K) -> bool) -> *V {
+    if m.all.len * 4 >= m.slots.len * 3 { grow(m); }
+    let h = hash(key);
+    let last = m.slots.len - 1;
+    let mut at = h as i64 & last;
+    while m.slots[at] != 0 {
+        let k = m.slots[at] as i64 - 1;
+        if m.all[k].hash == h && same(m.all[k].key, key) { return &m.all[k].value; }
+        at = (at + 1) & last;
+    }
+    m.all.push(Entry { key: key, hash: h, value: value });
+    m.slots[at] = m.all.len as u32;
+    &m.all[m.all.len - 1].value
+}
+
+struct Cell { x: i32, y: i32 }
+fn cell_hash(c: Cell) -> u64 {
+    let h = (((c.x as u32) as u64) << 32 | ((c.y as u32) as u64)) * 0x9E37_79B9_7F4A_7C15u64;
+    h ^ (h >> 32)
+}
+inline fn same_cell(a: Cell, b: Cell) -> bool { a.x == b.x && a.y == b.y }
+fn visits(m: *Map<Cell, i64>, c: Cell) -> *i64 { get_or_add(m, c, 0, cell_hash, same_cell) }
+
+// ---- given on, and with the types found from the function
+
+inline fn map<A, B>(x: Option<A>, f: fn(A) -> B) -> Option<B> { if let Some(a) = x { Some(f(a)) } else { None } }
+inline fn twice<T>(f: fn(T) -> T, x: T) -> T { f(f(x)) }
+inline fn twice_in<T>(x: Option<T>, f: fn(T) -> T) -> Option<T> { map(map(x, f), f) }
+fn half(x: i32) -> f64 { x as f64 / 2.0 }
+fn next(x: i32) -> i32 { x + 1 }
+
+fn main() {
+    let mut a = [5, 3, 9, -1, 3];
+    sort(a[..], less);
+    print("{} {} {} {} {}", a[0], a[1], a[2], a[3], a[4]);          //= -1 3 3 5 9
+    let mut words = [Word { text: "fn", n: 4 }, Word { text: "let", n: 9 }, Word { text: "if", n: 7 }];
+    sort_words(words[..]);
+    for w in words { print("{:3} {}", w.n, w.text); }
+    //=   9 let
+    //=   7 if
+    //=   4 fn
+
+    // a walk on a grid: how often is each cell visited?
+    let mut m: Map<Cell, i64> = Map { .. };
+    let mut c = Cell { x: 0, y: 0 };
+    for i in 0..1000 {
+        visits(&m, c)[0] += 1;
+        if i % 3 == 0 { c.x = (c.x + 1) % 5; } else { c.y = (c.y + 3) % 4; }
+    }
+    print("{} cells, {} times at the start", m.all.len, visits(&m, Cell { x: 0, y: 0 })[0]);        //= 20 cells, 67 times at the start
+
+    if let Some(x) = map(Some(5), half) { print(x); }               //= 2.5
+    if let Some(x) = twice_in(Some(5), next) { print(x); }          //= 7
+    print(twice(next, 1));                                          //= 3
+}
