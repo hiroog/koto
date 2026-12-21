@@ -1782,6 +1782,21 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
             ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
+            ExprKind::CallPtr(callee, args) => {
+                // the pointer is evaluated first, then the arguments: `let f = callee; f(args)`
+                let f = val!(self, callee, None);
+                let name = match &callee.kind {
+                    ExprKind::Field(_, m) => m.as_str(),
+                    _ => "function pointer",
+                };
+                let Ty::FnPtr(ps, r) = &f.ty else {
+                    return err(e.pos, format!("only function pointers can be called, found `{}`", self.show(&f.ty)));
+                };
+                let (sig, abi) = self.types.c_sig(&*self.module, ps, r, true, e.pos, &format!("call through `{name}`"))?;
+                let Some(argv) = self.args(name, ps, args, e.pos)? else { return Ok(V::never()) };
+                let sig = self.b.import_signature(sig);
+                Ok(self.c_call(Callee::Indirect(sig, f.vals[0]), &abi, argv, r))
+            }
         }
     }
 
@@ -2749,6 +2764,10 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, f),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().for_each(|a| walk_expr(a, f)),
+        ExprKind::CallPtr(callee, args) => {
+            walk_expr(callee, f);
+            args.iter().for_each(|a| walk_expr(a, f));
+        }
         ExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, x)| walk_expr(x, f)),
         ExprKind::If { cond, then, els } => {
             walk_expr(cond, f);
@@ -2798,6 +2817,7 @@ fn expr_has_return(e: &Expr) -> bool {
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().any(expr_has_return),
+        ExprKind::CallPtr(callee, args) => expr_has_return(callee) || args.iter().any(expr_has_return),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, x)| expr_has_return(x)),
         ExprKind::If { cond, then, els } => expr_has_return(cond) || block_has_return(then) || els.as_deref().is_some_and(expr_has_return),
         ExprKind::Block(b) => block_has_return(b),

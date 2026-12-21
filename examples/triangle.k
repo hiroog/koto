@@ -6,7 +6,7 @@
 // of functions (the vtable). koto needs nothing special for that. An interface is a struct
 // with one pointer, its vtable a struct of `fn(..)` pointers in the order of d3d11.h (the
 // slots this program does not use are filled with `[i64; N]`), and a method call is
-//   let f = obj.v.Method;  f(obj, ...);
+//   obj.v.Method(obj, ...)
 // The shaders are HLSL, compiled when the program starts by d3dcompiler_47.dll, which is
 // part of Windows. The exit code is 0, or the number of the step that failed (see `check`).
 
@@ -166,8 +166,7 @@ fn check(hr: i32, step: u32) {
 
 fn release(p: *Unknown) {
     if p as i64 != 0 {
-        let f = p.v.Release;
-        f(p);
+        p.v.Release(p);
     }
 }
 
@@ -180,8 +179,7 @@ fn compile(source: *u8, model: *u8, step: u32) -> *Blob {
     let mut errors = 0 as *Blob;
     let hr = D3DCompile(source, strlen(source) as u64, 0 as *u8, 0, 0, "main", model, 0, 0, &code, &errors);
     if errors as i64 != 0 {
-        let text = errors.v.GetBufferPointer;
-        OutputDebugStringA(text(errors));
+        OutputDebugStringA(errors.v.GetBufferPointer(errors));
         release(errors as *Unknown);
     }
     check(hr, step);
@@ -191,10 +189,8 @@ fn compile(source: *u8, model: *u8, step: u32) -> *Blob {
 // the view of the swap chain's back buffer; made again whenever the buffers change size
 fn create_target() {
     let mut buffer = 0 as *Unknown;
-    let get_buffer = swap.v.GetBuffer;
-    check(get_buffer(swap, 0, &IID_ID3D11Texture2D, &buffer), 20);
-    let create_view = device.v.CreateRenderTargetView;
-    check(create_view(device, buffer, 0, &target), 21);
+    check(swap.v.GetBuffer(swap, 0, &IID_ID3D11Texture2D, &buffer), 20);
+    check(device.v.CreateRenderTargetView(device, buffer, 0, &target), 21);
     release(buffer);
 }
 
@@ -216,62 +212,45 @@ fn init(hwnd: i64) {
 
     let vs = compile("struct V { float4 pos : SV_Position; float3 color : COLOR; }; V main(float2 p : POSITION, float3 c : COLOR) { V v; v.pos = float4(p, 0, 1); v.color = c; return v; }", "vs_4_0", 11);
     let ps = compile("float4 main(float4 pos : SV_Position, float3 color : COLOR) : SV_Target { return float4(color, 1); }", "ps_4_0", 12);
-    let ptr = vs.v.GetBufferPointer;                // both blobs share one vtable type
-    let size = vs.v.GetBufferSize;
-    let create_vs = device.v.CreateVertexShader;
-    check(create_vs(device, ptr(vs), size(vs), 0, &vertex_shader), 13);
-    let create_ps = device.v.CreatePixelShader;
-    check(create_ps(device, ptr(ps), size(ps), 0, &pixel_shader), 14);
-    let create_layout = device.v.CreateInputLayout;
-    check(create_layout(device, &layout_desc[0], 2, ptr(vs), size(vs), &layout), 15);
+    check(device.v.CreateVertexShader(device, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), 0, &vertex_shader), 13);
+    check(device.v.CreatePixelShader(device, ps.v.GetBufferPointer(ps), ps.v.GetBufferSize(ps), 0, &pixel_shader), 14);
+    check(device.v.CreateInputLayout(device, &layout_desc[0], 2, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), &layout), 15);
     release(vs as *Unknown);
     release(ps as *Unknown);
 
     let bd = D3D11_BUFFER_DESC { ByteWidth: size_of::<[Vertex; 3]>(), Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_VERTEX_BUFFER, .. };
     let data = D3D11_SUBRESOURCE_DATA { pSysMem: &vertices[0], .. };
-    let create_buffer = device.v.CreateBuffer;
-    check(create_buffer(device, &bd, &data, &vertex_buffer), 16);
+    check(device.v.CreateBuffer(device, &bd, &data, &vertex_buffer), 16);
 }
 
 fn draw() {
     let c = context;
-    let vt = c.v;
     let viewport = D3D11_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, .. };
-    let set_viewports = vt.RSSetViewports;
-    set_viewports(c, 1, &viewport);
-    let set_targets = vt.OMSetRenderTargets;        // every frame: Present unbinds a flip-model buffer
-    set_targets(c, 1, &target, 0);
-    let clear = vt.ClearRenderTargetView;
-    clear(c, target, &background[0]);
+    c.v.RSSetViewports(c, 1, &viewport);
+    // every frame: Present unbinds a flip-model buffer
+    c.v.OMSetRenderTargets(c, 1, &target, 0);
+    c.v.ClearRenderTargetView(c, target, &background[0]);
 
     let stride: u32 = size_of::<Vertex>();
     let offset: u32 = 0;
-    let set_buffers = vt.IASetVertexBuffers;
-    set_buffers(c, 0, 1, &vertex_buffer, &stride, &offset);
-    let set_layout = vt.IASetInputLayout;
-    set_layout(c, layout);
-    let set_topology = vt.IASetPrimitiveTopology;
-    set_topology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    let set_vs = vt.VSSetShader;
-    set_vs(c, vertex_shader, 0, 0);
-    let set_ps = vt.PSSetShader;
-    set_ps(c, pixel_shader, 0, 0);
-    let draw_vertices = vt.Draw;
-    draw_vertices(c, 3, 0);
+    c.v.IASetVertexBuffers(c, 0, 1, &vertex_buffer, &stride, &offset);
+    c.v.IASetInputLayout(c, layout);
+    c.v.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.v.VSSetShader(c, vertex_shader, 0, 0);
+    c.v.PSSetShader(c, pixel_shader, 0, 0);
+    c.v.Draw(c, 3, 0);
 
-    let present = swap.v.Present;
-    check(present(swap, 1, 0), 30);
+    check(swap.v.Present(swap, 1, 0), 30);
 }
 
 fn resize(w: i32, h: i32) {
     width = w;
     height = h;
-    let set_targets = context.v.OMSetRenderTargets; // nothing may refer to the old buffers
-    set_targets(context, 0, 0 as **Unknown, 0);
+    // nothing may refer to the old buffers
+    context.v.OMSetRenderTargets(context, 0, 0 as **Unknown, 0);
     release(target);
     target = 0 as *Unknown;
-    let resize_buffers = swap.v.ResizeBuffers;
-    check(resize_buffers(swap, 0, w as u32, h as u32, 0, 0), 22);
+    check(swap.v.ResizeBuffers(swap, 0, w as u32, h as u32, 0, 0), 22);
     create_target();
 }
 

@@ -125,6 +125,7 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Call { name: String, type_arg: Option<TypeAst>, args: Vec<Expr> },
+    CallPtr(Box<Expr>, Vec<Expr>), // `expr(args)`: call the function pointer an expression gives
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     StructLit { name: String, fields: Vec<(String, Expr)>, rest: bool }, // rest: ends with `..` (other fields are zero)

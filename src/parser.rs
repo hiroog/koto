@@ -395,10 +395,34 @@ impl Parser {
                     self.expect(Tok::RBracket)?;
                     e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(idx)), pos };
                 }
+                // `obj.v.Method(..)`, `table[i](..)`, `get()(..)`; not after `if {}` / `{}`,
+                // where `(` starts the next statement
+                Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Block(_)) => {
+                    self.bump();
+                    let args = self.call_args()?;
+                    let kind = match e.kind {
+                        ExprKind::Var(name) => ExprKind::Call { name, type_arg: None, args }, // `(f)(..)`
+                        _ => ExprKind::CallPtr(Box::new(e), args),
+                    };
+                    e = Expr { kind, pos };
+                }
                 _ => break,
             }
         }
         Ok(e)
+    }
+
+    // call arguments, after the `(`
+    fn call_args(&mut self) -> R<Vec<Expr>> {
+        let mut args = Vec::new();
+        while self.peek() != &Tok::RParen {
+            args.push(self.expr(false)?);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RParen)?;
+        Ok(args)
     }
 
     fn primary(&mut self, ns: bool) -> R<Expr> {
@@ -465,14 +489,7 @@ impl Parser {
                     }
                 }
                 if self.eat(&Tok::LParen) {
-                    let mut args = Vec::new();
-                    while self.peek() != &Tok::RParen {
-                        args.push(self.expr(false)?);
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Tok::RParen)?;
+                    let args = self.call_args()?;
                     ExprKind::Call { name, type_arg, args }
                 } else if !ns && self.peek() == &Tok::LBrace && (matches!(self.peek_at(1), Tok::RBrace | Tok::DotDot) || matches!((self.peek_at(1), self.peek_at(2)), (Tok::Ident(_), Tok::Colon))) {
                     self.bump();
