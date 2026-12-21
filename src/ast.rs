@@ -7,6 +7,8 @@ pub enum TypeAst {
     Ptr(Box<TypeAst>),
     // `fn(i64, i32) -> i64`: address of a function with the platform C calling convention
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
+    // `[T; N]`: N elements of T, back to back (as in C)
+    Array(Box<TypeAst>, u32),
 }
 
 #[derive(Debug)]
@@ -118,4 +120,7 @@ pub enum ExprKind {
     Cast(Box<Expr>, TypeAst),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
     Block(Block),
+    AddrOf(Box<Expr>),             // &place
+    ArrayLit(Vec<Expr>),           // [a, b, c]
+    ArrayRepeat(Box<Expr>, u32),   // [x; N]
 }

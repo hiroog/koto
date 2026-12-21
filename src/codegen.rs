@@ -30,9 +30,14 @@ pub enum Ty {
     Unit,
     Never, // type of an expression that does not finish (return/break inside)
     Bool,
-    U8,
+    I8,
+    I16,
     I32,
     I64,
+    U8,
+    U16,
+    U32,
+    U64,
     F32,
     F64,
     Ptr(Box<Ty>),
@@ -43,6 +48,9 @@ pub enum Ty {
     Vec(Lane, u8),
     // address of a function with the platform C calling convention: fn(params) -> ret
     FnPtr(Vec<Ty>, Box<Ty>),
+    // [T; N]: N elements back to back. As a value it is N groups of leaves (registers);
+    // in memory it has C layout
+    Array(Box<Ty>, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,7 +62,24 @@ pub enum Lane {
 
 impl Ty {
     fn is_int(&self) -> bool {
-        matches!(self, Ty::U8 | Ty::I32 | Ty::I64)
+        self.int_bits().is_some()
+    }
+    fn is_unsigned(&self) -> bool {
+        matches!(self, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)
+    }
+    // (bits, signed) of an integer type
+    fn int_bits(&self) -> Option<(u32, bool)> {
+        Some(match self {
+            Ty::I8 => (8, true),
+            Ty::I16 => (16, true),
+            Ty::I32 => (32, true),
+            Ty::I64 => (64, true),
+            Ty::U8 => (8, false),
+            Ty::U16 => (16, false),
+            Ty::U32 => (32, false),
+            Ty::U64 => (64, false),
+            _ => return None,
+        })
     }
     fn is_float(&self) -> bool {
         matches!(self, Ty::F32 | Ty::F64)
@@ -130,19 +155,15 @@ impl Types {
                 return err(defs[i].pos, format!("field `{fname}` defined twice"));
             }
             let ty = self.resolve(fty)?;
-            if let Ty::Struct(j) = ty {
-                self.layout(j, defs, done, state)?;
+            // a struct held by value (directly or as array elements) is laid out first
+            let mut inner = &ty;
+            while let Ty::Array(e, _) = inner {
+                inner = e;
             }
-            let (fs, fa, nl) = match &ty {
-                Ty::Struct(j) => {
-                    let s = done[*j].as_ref().unwrap();
-                    (s.size, s.align, s.nleaves)
-                }
-                t => {
-                    let (s, a) = self.size_align(t);
-                    (s, a, self.nleaves(t))
-                }
-            };
+            if let Ty::Struct(j) = inner {
+                self.layout(*j, defs, done, state)?;
+            }
+            let (fs, fa, nl) = Self::measure(&ty, done, self);
             off = off.next_multiple_of(fa);
             fields.push(FieldInfo { name: fname.clone(), ty, offset: off, leaf_start: leaves });
             off += fs;
@@ -154,9 +175,46 @@ impl Types {
         Ok(())
     }
 
+    // Does this access path from a value of type `t` stay inside the value (so the value
+    // itself must be in memory), rather than go through a pointer?
+    fn path_in_value(&self, t: &Ty, path: &[Step]) -> bool {
+        let mut t = t.clone();
+        for step in path {
+            t = match (step, &t) {
+                (Step::Field(f), Ty::Struct(i)) => match self.structs[*i].fields.iter().find(|x| &x.name == f) {
+                    Some(x) => x.ty.clone(),
+                    None => return false,
+                },
+                (_, Ty::Vec(..)) => t.lane_ty().unwrap(),
+                (Step::Index, Ty::Array(e, _)) => (**e).clone(),
+                _ => return false, // through a pointer (or a type error, reported later)
+            };
+        }
+        true
+    }
+
+    // (size, align, leaves) while structs are still being laid out
+    fn measure(t: &Ty, done: &[Option<StructInfo>], types: &Types) -> (u32, u32, usize) {
+        match t {
+            Ty::Struct(j) => {
+                let s = done[*j].as_ref().unwrap();
+                (s.size, s.align, s.nleaves)
+            }
+            Ty::Array(e, n) => {
+                let (s, a, l) = Self::measure(e, done, types);
+                (s * n, a, l * *n as usize)
+            }
+            t => {
+                let (s, a) = types.size_align(t);
+                (s, a, types.nleaves(t))
+            }
+        }
+    }
+
     fn resolve(&self, t: &TypeAst) -> R<Ty> {
         Ok(match t {
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
+            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), *n),
             TypeAst::Fn(ps, r) => {
                 let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
                 let r = match r {
@@ -166,7 +224,12 @@ impl Types {
                 Ty::FnPtr(ps, Box::new(r))
             }
             TypeAst::Named(n, pos) => match n.as_str() {
+                "i8" => Ty::I8,
+                "i16" => Ty::I16,
                 "u8" => Ty::U8,
+                "u16" => Ty::U16,
+                "u32" => Ty::U32,
+                "u64" => Ty::U64,
                 "i32" => Ty::I32,
                 "i64" => Ty::I64,
                 "f32" => Ty::F32,
@@ -189,19 +252,25 @@ impl Types {
     fn size_align(&self, t: &Ty) -> (u32, u32) {
         match t {
             Ty::Unit | Ty::Never => (0, 1),
-            Ty::Bool | Ty::U8 => (1, 1),
-            Ty::I32 | Ty::F32 => (4, 4),
-            Ty::I64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
+            Ty::Bool | Ty::U8 | Ty::I8 => (1, 1),
+            Ty::I16 | Ty::U16 => (2, 2),
+            Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
+            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
             Ty::Struct(i) => (self.structs[*i].size, self.structs[*i].align),
             Ty::Vec(_, n) => (*n as u32 * 4, *n as u32 * 4),
+            Ty::Array(e, n) => {
+                let (s, a) = self.size_align(e);
+                (s * n, a)
+            }
         }
     }
 
     fn scalar_ir(t: &Ty) -> Option<ir::Type> {
         Some(match t {
-            Ty::Bool | Ty::U8 => types::I8,
-            Ty::I32 => types::I32,
-            Ty::I64 | Ty::Ptr(_) | Ty::FnPtr(..) => types::I64,
+            Ty::Bool | Ty::U8 | Ty::I8 => types::I8,
+            Ty::I16 | Ty::U16 => types::I16,
+            Ty::I32 | Ty::U32 => types::I32,
+            Ty::I64 | Ty::U64 | Ty::Ptr(_) | Ty::FnPtr(..) => types::I64,
             Ty::F32 => types::F32,
             Ty::F64 => types::F64,
             _ => return None,
@@ -220,6 +289,11 @@ impl Types {
             for k in 0..(*n as u32 / 4) {
                 out.push((base + 16 * k, chunk_ir(*l)));
             }
+        } else if let Ty::Array(e, n) = t {
+            let (es, _) = self.size_align(e);
+            for k in 0..*n {
+                self.leaves(e, base + k * es, out);
+            }
         }
     }
 
@@ -234,6 +308,7 @@ impl Types {
             Ty::Struct(i) => self.structs[*i].nleaves,
             Ty::Unit | Ty::Never => 0,
             Ty::Vec(_, n) => *n as usize / 4,
+            Ty::Array(e, n) => self.nleaves(e) * *n as usize,
             _ => 1,
         }
     }
@@ -243,7 +318,12 @@ impl Types {
             Ty::Unit => "()".into(),
             Ty::Never => "!".into(),
             Ty::Bool => "bool".into(),
+            Ty::I8 => "i8".into(),
+            Ty::I16 => "i16".into(),
             Ty::U8 => "u8".into(),
+            Ty::U16 => "u16".into(),
+            Ty::U32 => "u32".into(),
+            Ty::U64 => "u64".into(),
             Ty::I32 => "i32".into(),
             Ty::I64 => "i64".into(),
             Ty::F32 => "f32".into(),
@@ -251,6 +331,7 @@ impl Types {
             Ty::Ptr(t) => format!("*{}", self.show(t)),
             Ty::Struct(i) => self.structs[*i].name.clone(),
             Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
+            Ty::Array(e, n) => format!("[{}; {n}]", self.show(e)),
             Ty::FnPtr(ps, r) => {
                 let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
                 match **r {
@@ -282,8 +363,8 @@ impl Types {
                 return err(pos, format!("{what}: `{}` cannot cross the C calling convention (numbers, pointers and structs only)", self.show(t)));
             };
             Ok(match t {
-                Ty::Bool | Ty::U8 => AbiParam::new(it).uext(),
-                Ty::I32 => AbiParam::new(it).sext(),
+                Ty::Bool | Ty::U8 | Ty::U16 | Ty::U32 => AbiParam::new(it).uext(),
+                Ty::I8 | Ty::I16 | Ty::I32 => AbiParam::new(it).sext(),
                 _ => AbiParam::new(it),
             })
         };
@@ -409,6 +490,7 @@ pub struct Object {
 
 struct Host {
     print_i64: FuncId,
+    print_u64: FuncId,
     print_f64: FuncId,
     alloc: FuncId,
     free: FuncId,
@@ -462,6 +544,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     let mut jb = JITBuilder::with_isa(make_isa(opts), default_libcall_names());
     // the runtime is linked into the compiler itself (same source as koto_rt.lib)
     jb.symbol("koto_print_i64", crate::rt::koto_print_i64 as *const u8);
+    jb.symbol("koto_print_u64", crate::rt::koto_print_u64 as *const u8);
     jb.symbol("koto_print_f64", crate::rt::koto_print_f64 as *const u8);
     jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
@@ -512,6 +595,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     };
     let host = Host {
         print_i64: import(module, "koto_print_i64", &[types::I64], &[]),
+        print_u64: import(module, "koto_print_u64", &[types::I64], &[]),
         print_f64: import(module, "koto_print_f64", &[types::F64], &[]),
         alloc: import(module, "koto_alloc", &[types::I64], &[ptr_ty]),
         free: import(module, "koto_free", &[ptr_ty], &[]),
@@ -646,6 +730,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 module: &mut *module,
                 refs: HashMap::new(),
                 scopes: Vec::new(),
+                mem_uses: HashMap::new(),
                 loops: Vec::new(),
                 ret: info.ret.clone(),
                 term: false,
@@ -733,11 +818,15 @@ struct Local {
     ty: Ty,
     vars: Vec<Variable>,
     mutable: bool,
+    // Some(address of its stack slot) for a local kept in memory: one whose address is
+    // taken, or an array indexed by a variable (see mem_uses). Otherwise it is registers.
+    mem: Option<Value>,
 }
 
 enum Place {
     Vars { ty: Ty, vars: Vec<Variable>, mutable: bool, name: String },
-    Mem { ty: Ty, addr: Value, off: u32 },
+    // memory at addr + off; `ro` names an immutable local kept in memory (not assignable)
+    Mem { ty: Ty, addr: Value, off: u32, ro: Option<String> },
     // one lane of a vector held in a variable (read = extractlane, write = insertlane)
     Lane { ty: Ty, var: Variable, lane: u8, mutable: bool, name: String },
     // a temporary value (read-only), e.g. `f(x).y`
@@ -772,6 +861,7 @@ struct FnCx<'a, 'f> {
     module: &'a mut dyn Module,
     refs: HashMap<FuncId, ir::FuncRef>,
     scopes: Vec<HashMap<String, Local>>,
+    mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
     ret: Ty,
     term: bool, // current block already ended (return/break/continue)
@@ -818,6 +908,26 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.types.leaf_list(ty).into_iter().map(|(_, t)| self.b.declare_var(t)).collect()
     }
 
+    // A new local holding `vals`. It lives in registers (one SSA variable per leaf) unless
+    // the function takes its address or indexes an array in it by a variable: then it gets
+    // a stack slot, decided per name before the function is compiled (see mem_uses).
+    fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local {
+        let in_mem = self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
+        if in_mem {
+            let (size, align) = self.types.size_align(ty);
+            let ss = self.slot(size, align);
+            let addr = self.b.ins().stack_addr(types::I64, ss, 0);
+            let place = Place::Mem { ty: ty.clone(), addr, off: 0, ro: None };
+            self.write(&place, &V { ty: ty.clone(), vals: vals.to_vec() });
+            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr) };
+        }
+        let vars = self.new_vars(ty);
+        for (var, val) in vars.iter().zip(vals) {
+            self.b.def_var(*var, *val);
+        }
+        Local { ty: ty.clone(), vars, mutable, mem: None }
+    }
+
     fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
@@ -827,15 +937,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
         let args = self.b.block_params(entry).to_vec();
+        self.mem_uses = mem_uses(&f.body, self.consts);
         let mut scope = HashMap::new();
         let mut k = 0;
         for (p, ty) in f.params.iter().zip(params) {
-            let vars = self.new_vars(ty);
-            for &v in &vars {
-                self.b.def_var(v, args[k]);
-                k += 1;
-            }
-            scope.insert(p.name.clone(), Local { ty: ty.clone(), vars, mutable: p.mutable });
+            let n = self.types.nleaves(ty);
+            let local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
+            k += n;
+            scope.insert(p.name.clone(), local);
         }
         self.scopes.push(scope);
         let ret = self.ret.clone();
@@ -893,11 +1002,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if v.ty == Ty::Unit {
                     return err(*pos, format!("`{name}` would have type `()`"));
                 }
-                let vars = self.new_vars(&v.ty);
-                for (var, val) in vars.iter().zip(&v.vals) {
-                    self.b.def_var(*var, *val);
-                }
-                self.scopes.last_mut().unwrap().insert(name.clone(), Local { ty: v.ty, vars, mutable: *mutable });
+                let local = self.bind(name, &v.ty, &v.vals, *mutable);
+                self.scopes.last_mut().unwrap().insert(name.clone(), local);
             }
             Stmt::Assign { target, op, value, pos } => {
                 let place = match self.place(target)? {
@@ -912,6 +1018,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         return err(*pos, format!("cannot assign to `{name}`: declare it with `let mut`"));
                     }
                     Place::Val(_) => return err(target.pos, "cannot assign to a temporary value"),
+                    Place::Mem { ro: Some(name), .. } => {
+                        return err(*pos, format!("cannot assign to `{name}`: declare it with `let mut`"));
+                    }
                     _ => {}
                 }
                 let pty = place.ty().clone();
@@ -1006,11 +1115,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.ins().jump(header, &[]);
                 self.enter(header);
                 let i = self.b.use_var(iv);
-                let c = self.b.ins().icmp(IntCC::SignedLessThan, i, e.vals[0]);
+                let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
+                let c = self.b.ins().icmp(cc, i, e.vals[0]);
                 self.b.ins().brif(c, body_b, &[], exit, &[]);
                 self.enter(body_b);
                 let mut scope = HashMap::new();
-                scope.insert(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false });
+                scope.insert(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None });
                 self.scopes.push(scope);
                 self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
                 self.block(body, None)?;
@@ -1078,6 +1188,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn place(&mut self, e: &Expr) -> R<Option<Place>> {
         Ok(Some(match &e.kind {
             ExprKind::Var(name) => match self.lookup(name) {
+                // a local kept in memory (its address is taken somewhere)
+                Some(Local { ty, mem: Some(addr), mutable, .. }) => {
+                    Place::Mem { ty: ty.clone(), addr: *addr, off: 0, ro: (!*mutable).then(|| name.clone()) }
+                }
                 Some(l) => Place::Vars { ty: l.ty.clone(), vars: l.vars.clone(), mutable: l.mutable, name: name.clone() },
                 None => {
                     let (consts, fns) = (self.consts, self.fns);
@@ -1100,25 +1214,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             },
             ExprKind::Field(base, fname) => {
                 let Some(bp) = self.place(base)? else { return Ok(None) };
-                if let Ty::Vec(_, n) = bp.ty() {
-                    let Some(k) = ["x", "y", "z", "w"].iter().position(|l| l == fname).filter(|&k| k < *n as usize) else {
-                        return err(e.pos, format!("vector `{}` has no lane `{fname}` (lanes: x y z w or [k])", self.show(bp.ty())));
-                    };
-                    return Ok(Some(self.lane_place(bp, k as u32)));
-                }
-                let (fty, foff, lstart) = self.field_of(bp.ty(), fname, e.pos)?;
-                match bp {
-                    Place::Vars { vars, mutable, name, .. } => {
-                        let n = self.types.nleaves(&fty);
-                        Place::Vars { ty: fty, vars: vars[lstart..lstart + n].to_vec(), mutable, name }
-                    }
-                    Place::Mem { addr, off, .. } => Place::Mem { ty: fty, addr, off: off + foff },
-                    Place::Val(v) => {
-                        let n = self.types.nleaves(&fty);
-                        Place::Val(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() })
-                    }
-                    Place::Lane { .. } => unreachable!("lanes are scalars"),
-                }
+                self.field_place(bp, fname, e.pos)?
             }
             ExprKind::Index(base, idx) => {
                 let bp = if Self::is_place(base) {
@@ -1141,34 +1237,96 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     };
                     return Ok(Some(self.lane_place(bp, k as u32)));
                 }
+                if let Ty::Array(elem, n) = bp.ty().clone() {
+                    return self.array_index(bp, *elem, n, idx);
+                }
                 let p = self.read(&bp);
                 let Ty::Ptr(elem) = &p.ty else {
-                    return err(base.pos, format!("only pointers can be indexed, found `{}`", self.show(&p.ty)));
+                    return err(base.pos, format!("only pointers and arrays can be indexed, found `{}`", self.show(&p.ty)));
                 };
                 let elem = (**elem).clone();
                 let i = self.expr(idx, Some(&Ty::I64))?;
                 if self.term {
                     return Ok(None);
                 }
-                let iv = match i.ty {
-                    Ty::I64 => i.vals[0],
-                    Ty::I32 => self.b.ins().sextend(types::I64, i.vals[0]),
-                    _ => return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty))),
-                };
+                if !i.ty.is_int() {
+                    return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty)));
+                }
+                let iv = self.widen(&i.ty, i.vals[0]);
                 let (size, _) = self.types.size_align(&elem);
                 let byte = self.b.ins().imul_imm_s(iv, size as i64);
                 let addr = self.b.ins().iadd(p.vals[0], byte);
-                Place::Mem { ty: elem, addr, off: 0 }
+                Place::Mem { ty: elem, addr, off: 0, ro: None }
             }
             _ => return Ok(None),
         }))
+    }
+
+    // `base.name`: a struct field or a vector lane; through a pointer, `p.x` means `p[0].x`
+    fn field_place(&mut self, bp: Place, fname: &str, pos: Pos) -> R<Place> {
+        let bp = match bp.ty() {
+            Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..)) => {
+                let t = (**t).clone();
+                let p = self.read(&bp);
+                Place::Mem { ty: t, addr: p.vals[0], off: 0, ro: None }
+            }
+            _ => bp,
+        };
+        if let Ty::Vec(_, n) = bp.ty() {
+            let Some(k) = ["x", "y", "z", "w"].iter().position(|l| *l == fname).filter(|&k| k < *n as usize) else {
+                return err(pos, format!("vector `{}` has no lane `{fname}` (lanes: x y z w or [k])", self.show(bp.ty())));
+            };
+            return Ok(self.lane_place(bp, k as u32));
+        }
+        let (fty, foff, lstart) = self.field_of(bp.ty(), fname, pos)?;
+        let n = self.types.nleaves(&fty);
+        Ok(match bp {
+            Place::Vars { vars, mutable, name, .. } => Place::Vars { ty: fty, vars: vars[lstart..lstart + n].to_vec(), mutable, name },
+            Place::Mem { addr, off, ro, .. } => Place::Mem { ty: fty, addr, off: off + foff, ro },
+            Place::Val(v) => Place::Val(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() }),
+            Place::Lane { .. } => unreachable!("lanes are scalars"),
+        })
+    }
+
+    // `a[i]` on an array value. A constant index selects registers or a fixed offset;
+    // a variable index needs the array in memory (address + i * element size, unchecked
+    // like pointer indexing).
+    fn array_index(&mut self, bp: Place, elem: Ty, n: u32, idx: &Expr) -> R<Option<Place>> {
+        let (es, _) = self.types.size_align(&elem);
+        let nl = self.types.nleaves(&elem);
+        if let Some(k) = const_index(idx, self.consts) {
+            if k < 0 || k >= n as i64 {
+                return err(idx.pos, format!("index {k} is out of bounds for `[{}; {n}]`", self.show(&elem)));
+            }
+            let (k, r) = (k as usize, k as usize * nl..(k as usize + 1) * nl);
+            return Ok(Some(match bp {
+                Place::Vars { vars, mutable, name, .. } => Place::Vars { ty: elem, vars: vars[r].to_vec(), mutable, name },
+                Place::Mem { addr, off, ro, .. } => Place::Mem { ty: elem, addr, off: off + k as u32 * es, ro },
+                Place::Val(v) => Place::Val(V { ty: elem, vals: v.vals[r].to_vec() }),
+                Place::Lane { .. } => unreachable!("lanes are scalars"),
+            }));
+        }
+        let Place::Mem { addr, off, ro, .. } = bp else {
+            return err(idx.pos, "a temporary array can only be indexed by a constant (store it in a variable first)");
+        };
+        let i = self.expr(idx, Some(&Ty::I64))?;
+        if self.term {
+            return Ok(None);
+        }
+        if !i.ty.is_int() {
+            return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty)));
+        }
+        let iv = self.widen(&i.ty, i.vals[0]);
+        let byte = self.b.ins().imul_imm_s(iv, es as i64);
+        let addr = self.b.ins().iadd(addr, byte);
+        Ok(Some(Place::Mem { ty: elem, addr, off, ro }))
     }
 
     fn lane_place(&mut self, bp: Place, k: u32) -> Place {
         let lty = bp.ty().lane_ty().unwrap();
         match bp {
             Place::Vars { vars, mutable, name, .. } => Place::Lane { ty: lty, var: vars[(k / 4) as usize], lane: (k % 4) as u8, mutable, name },
-            Place::Mem { addr, off, .. } => Place::Mem { ty: lty, addr, off: off + 4 * k },
+            Place::Mem { addr, off, ro, .. } => Place::Mem { ty: lty, addr, off: off + 4 * k, ro },
             Place::Val(v) => Place::Val(V::one(lty, self.b.ins().extractlane(v.vals[(k / 4) as usize], (k % 4) as u8))),
             Place::Lane { .. } => unreachable!("lanes are scalars"),
         }
@@ -1188,7 +1346,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn read(&mut self, p: &Place) -> V {
         match p {
             Place::Vars { ty, vars, .. } => V { ty: ty.clone(), vals: vars.iter().map(|v| self.b.use_var(*v)).collect() },
-            Place::Mem { ty, addr, off } => {
+            Place::Mem { ty, addr, off, .. } => {
                 let vals = self.types.leaf_list(ty).into_iter().map(|(o, t)| self.b.ins().load(t, mem(), *addr, (off + o) as i32)).collect();
                 V { ty: ty.clone(), vals }
             }
@@ -1207,7 +1365,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     self.b.def_var(*var, *val);
                 }
             }
-            Place::Mem { ty, addr, off } => {
+            Place::Mem { ty, addr, off, .. } => {
                 for ((o, _), val) in self.types.leaf_list(ty).into_iter().zip(&v.vals) {
                     self.b.ins().store(mem(), *val, *addr, (off + o) as i32);
                 }
@@ -1232,45 +1390,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(self.read(&p.unwrap()));
         }
         match &e.kind {
-            ExprKind::Int(v, suf, hex) => {
-                // i32 range; a hex literal is a bit pattern, so 0xFFFF_FFFF is -1 as an i32 (C flags, handles)
-                let as_i32 = |v: i64| -> Option<i64> {
-                    if let Ok(x) = i32::try_from(v) {
-                        Some(x as i64)
-                    } else if *hex {
-                        u32::try_from(v).ok().map(|x| x as i32 as i64)
-                    } else {
-                        None
-                    }
-                };
-                if let (None, Some(vt @ Ty::Vec(Lane::I32, _))) = (suf, exp) {
-                    let Some(x) = as_i32(*v) else {
-                        return err(e.pos, format!("{v} does not fit in i32"));
-                    };
-                    let x = self.b.ins().iconst(types::I32, x);
-                    return Ok(self.splat(vt.clone(), x));
-                }
-                let ty = match suf.as_deref() {
-                    Some("i32") => Ty::I32,
-                    Some("i64") => Ty::I64,
-                    _ => match exp {
-                        Some(t) if t.is_int() => t.clone(),
-                        _ => Ty::I64,
-                    },
-                };
-                let mut v = *v;
-                if ty == Ty::I32 {
-                    match as_i32(v) {
-                        Some(x) => v = x,
-                        None => return err(e.pos, format!("{v} does not fit in i32")),
-                    }
-                }
-                if ty == Ty::U8 && u8::try_from(v).is_err() {
-                    return err(e.pos, format!("{v} does not fit in u8"));
-                }
-                let it = Types::scalar_ir(&ty).unwrap();
-                Ok(V::one(ty, self.b.ins().iconst(it, v)))
-            }
+            ExprKind::Int(v, suf, hex) => self.int_lit(*v, suf.as_deref(), *hex, exp, e.pos),
             ExprKind::Float(v, suf) => {
                 if let (None, Some(vt @ Ty::Vec(Lane::F32, _))) = (suf, exp) {
                     let x = self.b.ins().f32const(*v as f32);
@@ -1302,20 +1422,69 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Bool(bv) => Ok(V::one(Ty::Bool, self.b.ins().iconst(types::I8, *bv as i64))),
             ExprKind::Var(_) | ExprKind::Index(..) => unreachable!(),
             ExprKind::Field(base, fname) => {
-                // field of a non-place value, e.g. `make_vec().x`
+                // field of a non-place value, e.g. `make_vec().x` or `(lp as *CREATESTRUCT).x`
                 let v = val!(self, base, None);
-                if matches!(v.ty, Ty::Vec(..)) {
-                    let Some(k) = ["x", "y", "z", "w"].iter().position(|l| l == fname) else {
-                        return err(e.pos, format!("vector has no lane `{fname}`"));
-                    };
-                    let lp = self.lane_place(Place::Val(v), k as u32);
-                    return Ok(self.read(&lp));
+                let p = self.field_place(Place::Val(v), fname, e.pos)?;
+                Ok(self.read(&p))
+            }
+            ExprKind::AddrOf(inner) => {
+                if !Self::is_place(inner) {
+                    return err(e.pos, "`&` needs a variable, a field or an element");
                 }
-                let (fty, _, lstart) = self.field_of(&v.ty, fname, e.pos)?;
-                let n = self.types.nleaves(&fty);
-                Ok(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() })
+                let p = self.place(inner)?;
+                if self.term {
+                    return Ok(V::never());
+                }
+                match p.unwrap() {
+                    Place::Mem { ty, addr, off, .. } => {
+                        let a = if off == 0 { addr } else { self.b.ins().iadd_imm_s(addr, off as i64) };
+                        Ok(V::one(Ty::Ptr(Box::new(ty)), a))
+                    }
+                    Place::Vars { name, .. } | Place::Lane { name, .. } => {
+                        err(e.pos, format!("cannot take the address of `{name}` (a `for` loop variable lives in a register)"))
+                    }
+                    Place::Val(_) => err(e.pos, "cannot take the address of a temporary value (a constant or a call result)"),
+                }
+            }
+            ExprKind::ArrayLit(elems) => {
+                let want = match exp {
+                    Some(Ty::Array(t, n)) => {
+                        if *n as usize != elems.len() {
+                            return err(e.pos, format!("expected {n} elements, found {}", elems.len()));
+                        }
+                        Some((**t).clone())
+                    }
+                    _ => None,
+                };
+                let mut et = want;
+                let mut vals = Vec::new();
+                for x in elems {
+                    let v = val!(self, x, et.as_ref());
+                    match &et {
+                        Some(t) => self.expect_ty(x.pos, t, &v.ty, "array element")?,
+                        None => et = Some(v.ty.clone()),
+                    }
+                    vals.extend(v.vals);
+                }
+                Ok(V { ty: Ty::Array(Box::new(et.unwrap()), elems.len() as u32), vals })
+            }
+            ExprKind::ArrayRepeat(x, n) => {
+                let want = match exp {
+                    Some(Ty::Array(t, _)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let v = val!(self, x, want.as_ref());
+                if let Some(t) = &want {
+                    self.expect_ty(x.pos, t, &v.ty, "array element")?;
+                }
+                let vals = (0..*n).flat_map(|_| v.vals.iter().copied()).collect();
+                Ok(V { ty: Ty::Array(Box::new(v.ty), *n), vals })
             }
             ExprKind::Unary(op, inner) => {
+                // `-128` is one literal (so it fits in i8), not the negation of 128
+                if let (UnOp::Neg, ExprKind::Int(v, suf, false)) = (op, &inner.kind) {
+                    return self.int_lit(v.wrapping_neg(), suf.as_deref(), false, exp, e.pos);
+                }
                 let v = val!(self, inner, exp);
                 if let Ty::Vec(l, _) = v.ty {
                     let vals = v.vals.iter().map(|&x| match (op, l) {
@@ -1373,6 +1542,27 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
             ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
         }
+    }
+
+    fn int_lit(&mut self, v: i64, suf: Option<&str>, hex: bool, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let ty = match suf {
+            Some(sf) => self.types.resolve(&TypeAst::Named(sf.to_string(), pos))?,
+            None => match exp {
+                Some(t) if t.is_int() => t.clone(),
+                Some(Ty::Vec(Lane::I32, _)) => Ty::I32, // splat below
+                _ => Ty::I64,
+            },
+        };
+        let (bits, signed) = ty.int_bits().unwrap();
+        let Some(x) = int_literal(v, bits, signed, hex) else {
+            return err(pos, format!("{v} does not fit in {}", self.show(&ty)));
+        };
+        let it = Types::scalar_ir(&ty).unwrap();
+        let c = self.b.ins().iconst(it, x);
+        if let (None, Some(vt @ Ty::Vec(Lane::I32, _))) = (suf, exp) {
+            return Ok(self.splat(vt.clone(), c));
+        }
+        Ok(V::one(ty, c))
     }
 
     fn if_expr(&mut self, cond: &Expr, then: &Block, els: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
@@ -1478,8 +1668,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     fn binop_values(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
         // pointer offset: `p + i` is the address of p[i] (i scaled by the element size)
-        if let (Ty::Ptr(elem), BinOp::Add | BinOp::Sub, Ty::I64 | Ty::I32) = (&lv.ty, op, &rv.ty) {
-            let i = if rv.ty == Ty::I32 { self.b.ins().sextend(types::I64, rv.vals[0]) } else { rv.vals[0] };
+        if let (Ty::Ptr(elem), BinOp::Add | BinOp::Sub, true) = (&lv.ty, op, rv.ty.is_int()) {
+            let i = self.widen(&rv.ty, rv.vals[0]);
             let (size, _) = self.types.size_align(elem);
             let bytes = self.b.ins().imul_imm_s(i, size as i64);
             let r = if op == BinOp::Add { self.b.ins().iadd(lv.vals[0], bytes) } else { self.b.ins().isub(lv.vals[0], bytes) };
@@ -1495,14 +1685,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let (Some(&a), Some(&b)) = (lv.vals.first(), rv.vals.first()) else {
             return err(pos, format!("{:?} is not defined for `{}`", op, self.show(&ty)));
         };
-        if matches!(ty, Ty::Struct(_)) {
-            return err(pos, format!("{:?} is not defined for struct `{}` (write a function)", op, self.show(&ty)));
+        if matches!(ty, Ty::Struct(_) | Ty::Array(..)) {
+            return err(pos, format!("{:?} is not defined for `{}` (write a function)", op, self.show(&ty)));
         }
         let ins = self.b.ins();
         use BinOp::*;
         let int_like = ty.is_int() || ty == Ty::Bool || matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..));
         // u8 and pointers compare unsigned; i32/i64 signed
-        let unsigned = matches!(ty, Ty::U8 | Ty::Ptr(_) | Ty::FnPtr(..));
+        let unsigned = ty.is_unsigned() || matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..));
         let cmp_int = |op| match (op, unsigned) {
             (Eq, _) => IntCC::Equal,
             (Ne, _) => IntCC::NotEqual,
@@ -1602,14 +1792,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     x
                 } else if tw < fw {
                     ins.ireduce(ti.unwrap(), x)
-                } else if matches!(f, Ty::U8 | Ty::Bool) {
+                } else if f.is_unsigned() || *f == Ty::Bool {
                     ins.uextend(ti.unwrap(), x)
                 } else {
                     ins.sextend(ti.unwrap(), x)
                 }
             }
-            (Ty::U8, t) if t.is_float() => ins.fcvt_from_uint(ti.unwrap(), x),
-            (f, Ty::U8) if f.is_float() => ins.fcvt_to_uint_sat(types::I8, x),
+            (f, t) if f.is_unsigned() && t.is_float() => ins.fcvt_from_uint(ti.unwrap(), x),
+            (f, t) if f.is_float() && t.is_unsigned() => ins.fcvt_to_uint_sat(ti.unwrap(), x),
             (f, t) if f.is_int() && t.is_float() => ins.fcvt_from_sint(ti.unwrap(), x),
             (f, t) if f.is_float() && t.is_int() => ins.fcvt_to_sint_sat(ti.unwrap(), x),
             (Ty::F32, Ty::F64) => ins.fpromote(types::F64, x),
@@ -1620,6 +1810,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
             _ => return err(pos, format!("cannot cast `{}` to `{}`", self.show(&from), self.show(&to))),
         };
         Ok(V::one(to, r))
+    }
+
+    // an integer as an i64 (sign- or zero-extended by its type)
+    fn widen(&mut self, t: &Ty, x: Value) -> Value {
+        match t.int_bits() {
+            Some((64, _)) => x,
+            Some((_, true)) => self.b.ins().sextend(types::I64, x),
+            _ => self.b.ins().uextend(types::I64, x),
+        }
     }
 
     fn call_host(&mut self, id: FuncId, args: &[Value]) -> Option<Value> {
@@ -1709,15 +1908,18 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     fn call(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
         // call through a function pointer held in a variable
-        if let Some(Local { ty: Ty::FnPtr(ps, r), vars, .. }) = self.lookup(name) {
-            let (ps, r, var) = (ps.clone(), (**r).clone(), vars[0]);
+        if let Some(Local { ty: Ty::FnPtr(ps, r), vars, mem: m, .. }) = self.lookup(name) {
+            let (ps, r, var, slot) = (ps.clone(), (**r).clone(), vars.first().copied(), *m);
             if type_arg.is_some() {
                 return err(pos, format!("`{name}` takes no type argument"));
             }
             let (sig, abi) = self.types.c_sig(&*self.module, &ps, &r, true, pos, &format!("call through `{name}`"))?;
             let Some(argv) = self.args(name, &ps, args, pos)? else { return Ok(V::never()) };
             let sig = self.b.import_signature(sig);
-            let addr = self.b.use_var(var);
+            let addr = match slot {
+                Some(m) => self.b.ins().load(types::I64, mem(), m, 0),
+                None => self.b.use_var(var.unwrap()),
+            };
             return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
         }
         if let Some(f) = self.fns.get(name) {
@@ -1797,7 +1999,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let t = self.types.resolve(t)?;
             let (size, _) = self.types.size_align(&t);
             let it = match exp {
-                Some(Ty::I32) => Ty::I32,
+                Some(t) if t.is_int() => t.clone(),
                 _ => Ty::I64,
             };
             return Ok(V::one(it.clone(), self.b.ins().iconst(Types::scalar_ir(&it).unwrap(), size as i64)));
@@ -1842,15 +2044,20 @@ impl<'a, 'f> FnCx<'a, 'f> {
         match name {
             "print" => {
                 let x = match &ty {
-                    Ty::I64 => x.unwrap(),
-                    Ty::I32 => self.b.ins().sextend(types::I64, x.unwrap()),
-                    Ty::U8 => self.b.ins().uextend(types::I64, x.unwrap()),
+                    Ty::I64 | Ty::U64 => x.unwrap(),
+                    t if t.is_int() => self.widen(t, x.unwrap()),
                     Ty::Bool => self.b.ins().uextend(types::I64, x.unwrap()),
                     Ty::F64 => x.unwrap(),
                     Ty::F32 => self.b.ins().fpromote(types::F64, x.unwrap()),
                     t => return err(args[0].pos, format!("cannot print `{}`", self.show(t))),
                 };
-                let id = if ty.is_float() { self.host.print_f64 } else { self.host.print_i64 };
+                let id = if ty.is_float() {
+                    self.host.print_f64
+                } else if ty == Ty::U64 {
+                    self.host.print_u64
+                } else {
+                    self.host.print_i64
+                };
                 self.call_host(id, &[x]);
                 Ok(V::unit())
             }
@@ -1867,7 +2074,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     ("sqrt", t) if t.is_float() => self.b.ins().sqrt(x),
                     ("floor", t) if t.is_float() => self.b.ins().floor(x),
                     ("abs", t) if t.is_float() => self.b.ins().fabs(x),
-                    ("abs", t) if t.is_int() => self.b.ins().iabs(x),
+                    ("abs", t) if t.is_int() && !t.is_unsigned() => self.b.ins().iabs(x),
                     _ => return err(args[0].pos, format!("`{name}` is not defined for `{}`", self.show(&ty))),
                 };
                 Ok(V::one(ty, r))
@@ -1883,6 +2090,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let r = match (name, &ty) {
                     ("min", t) if t.is_float() => self.b.ins().fmin(x, y),
                     ("max", t) if t.is_float() => self.b.ins().fmax(x, y),
+                    ("min", t) if t.is_unsigned() => self.b.ins().umin(x, y),
+                    ("max", t) if t.is_unsigned() => self.b.ins().umax(x, y),
                     ("min", t) if t.is_int() => self.b.ins().smin(x, y),
                     ("max", t) if t.is_int() => self.b.ins().smax(x, y),
                     _ => return err(pos, format!("`{name}` is not defined for `{}`", self.show(&ty))),
@@ -2126,13 +2335,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
 
+        let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, self.consts));
         let mut scope = HashMap::new();
         for (p, a) in def.params.iter().zip(args) {
-            let vars = self.new_vars(&a.ty);
-            for (var, val) in vars.iter().zip(&a.vals) {
-                self.b.def_var(*var, *val);
-            }
-            scope.insert(p.name.clone(), Local { ty: a.ty, vars, mutable: p.mutable });
+            let local = self.bind(&p.name, &a.ty, &a.vals, p.mutable);
+            scope.insert(p.name.clone(), local);
         }
         self.scopes.push(scope);
         // only bodies with `return` need a join block; others just yield their tail value
@@ -2168,12 +2375,133 @@ impl<'a, 'f> FnCx<'a, 'f> {
         });
 
         self.inline_ret = saved_iret;
+        self.mem_uses = saved_mem;
         self.ret = saved_ret;
         self.loops = saved_loops;
         self.scopes = saved_scopes;
         self.inline_stack.pop();
         result
     }
+}
+
+// ---------------------------------------------------------------- locals kept in memory
+
+// One step of an access path from a local: `.field` or `[i]`.
+#[derive(Clone, Debug)]
+enum Step {
+    Field(String),
+    Index,
+}
+
+// For each local name, the access paths that need it in memory: `&x...` and `x...[i]` with
+// a non-constant i. Whether a path stays inside the value (and not behind a pointer)
+// is decided when the local's type is known (Types::path_in_value).
+type MemUses = HashMap<String, Vec<Vec<Step>>>;
+
+fn mem_uses(body: &Block, consts: &HashMap<String, (Ty, &Expr)>) -> MemUses {
+    let mut out = MemUses::new();
+    walk_block(body, &mut |e| match &e.kind {
+        ExprKind::AddrOf(x) => {
+            if let Some((n, p)) = root_path(x) {
+                out.entry(n).or_default().push(p);
+            }
+        }
+        ExprKind::Index(b, i) if const_index(i, consts).is_none() => {
+            if let Some((n, mut p)) = root_path(b) {
+                p.push(Step::Index);
+                out.entry(n).or_default().push(p);
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+fn root_path(e: &Expr) -> Option<(String, Vec<Step>)> {
+    match &e.kind {
+        ExprKind::Var(n) => Some((n.clone(), Vec::new())),
+        ExprKind::Field(b, f) => root_path(b).map(|(n, mut p)| {
+            p.push(Step::Field(f.clone()));
+            (n, p)
+        }),
+        ExprKind::Index(b, _) => root_path(b).map(|(n, mut p)| {
+            p.push(Step::Index);
+            (n, p)
+        }),
+        _ => None,
+    }
+}
+
+// an index known at compile time: a literal or a constant
+fn const_index(e: &Expr, consts: &HashMap<String, (Ty, &Expr)>) -> Option<i64> {
+    match &e.kind {
+        ExprKind::Int(k, ..) => Some(*k),
+        ExprKind::Var(n) => consts.get(n).and_then(|(_, v)| const_index(v, consts)),
+        _ => None,
+    }
+}
+
+// visit every expression in a block (pre-order)
+fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init, .. } => walk_expr(init, f),
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, f);
+                walk_expr(value, f);
+            }
+            Stmt::Expr(e) => walk_expr(e, f),
+            Stmt::While { cond, body } => {
+                walk_expr(cond, f);
+                walk_block(body, f);
+            }
+            Stmt::Loop { body } => walk_block(body, f),
+            Stmt::For { start, end, body, .. } => {
+                walk_expr(start, f);
+                walk_expr(end, f);
+                walk_block(body, f);
+            }
+            Stmt::Return(Some(e), _) => walk_expr(e, f),
+            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        walk_expr(t, f);
+    }
+}
+
+fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
+        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
+            walk_expr(l, f);
+            walk_expr(r, f);
+        }
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, f),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().for_each(|a| walk_expr(a, f)),
+        ExprKind::StructLit { fields, .. } => fields.iter().for_each(|(_, x)| walk_expr(x, f)),
+        ExprKind::If { cond, then, els } => {
+            walk_expr(cond, f);
+            walk_block(then, f);
+            if let Some(x) = els {
+                walk_expr(x, f);
+            }
+        }
+        ExprKind::Block(b) => walk_block(b, f),
+    }
+}
+
+// The bits of an integer literal for a `bits`-wide type (zero-extended, as Cranelift's
+// iconst wants), or None if it does not fit. A hex literal is a bit pattern, so
+// 0xFFFF_FFFF is -1 as an i32 (C flags and handles); a decimal one must be in range.
+fn int_literal(v: i64, bits: u32, signed: bool, hex: bool) -> Option<i64> {
+    if bits == 64 {
+        return (signed || hex || v >= 0).then_some(v);
+    }
+    let (lo, hi) = if signed { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
+    let ok = (lo..=hi).contains(&v) || (hex && (0..1i64 << bits).contains(&v));
+    ok.then_some(v & ((1i64 << bits) - 1))
 }
 
 // ---------------------------------------------------------------- AST queries
@@ -2199,8 +2527,8 @@ fn expr_has_return(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => false,
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
-        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) => expr_has_return(x),
-        ExprKind::Call { args, .. } => args.iter().any(expr_has_return),
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().any(expr_has_return),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, x)| expr_has_return(x)),
         ExprKind::If { cond, then, els } => expr_has_return(cond) || block_has_return(then) || els.as_deref().is_some_and(expr_has_return),
         ExprKind::Block(b) => block_has_return(b),

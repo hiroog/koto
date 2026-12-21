@@ -59,6 +59,11 @@ pub extern "C" fn koto_print_i64(v: i64) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn koto_print_u64(v: u64) {
+    print_line(format_args!("{v}"));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn koto_print_f64(v: f64) {
     print_line(format_args!("{v}"));
 }

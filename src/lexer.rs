@@ -9,7 +9,7 @@ pub struct Pos {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     Ident(String),
-    Int(i64, Option<String>, bool), // value, optional suffix (i32, i64, f32...), written in hex
+    Int(i64, Option<String>, bool), // value, optional suffix (u8, i32, f32...), written in hex
     Float(f64, Option<String>), // value, optional suffix (f32, f64)
     Str(Vec<u8>),               // "..." with escapes resolved
     // keywords
@@ -33,6 +33,8 @@ pub struct CompileError {
 pub fn err<T>(pos: Pos, msg: impl Into<String>) -> Result<T, CompileError> {
     Err(CompileError { pos, msg: msg.into() })
 }
+
+const INT_SUFFIXES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
 
 pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
     let b = src.as_bytes();
@@ -101,10 +103,11 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
             }
             let digits: String = src[start + 2..i].chars().filter(|&ch| ch != '_').collect();
             let mut suffix = None;
-            for s in ["i32", "i64"] {
-                if src[i..].starts_with(s) && !src[i + 3..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+            for s in INT_SUFFIXES {
+                if src[i..].starts_with(s) && !src[i + s.len()..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
                     suffix = Some(s.to_string());
-                    i += 3;
+                    i += s.len();
+                    break;
                 }
             }
             col += (i - start) as u32;
@@ -144,13 +147,13 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
             // optional type suffix: 1i32, 1.0f32, 1_f32
             let mut suffix = None;
             let sstart = i;
-            if i < b.len() && (b[i] == b'i' || b[i] == b'f') {
+            if i < b.len() && (b[i] == b'i' || b[i] == b'u' || b[i] == b'f') {
                 let mut j = i + 1;
                 while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
                 let s = &src[sstart..j];
-                if matches!(s, "i32" | "i64" | "f32" | "f64") {
+                if INT_SUFFIXES.contains(&s) || matches!(s, "f32" | "f64") {
                     suffix = Some(s.to_string());
                     i = j;
                 }

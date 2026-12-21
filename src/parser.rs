@@ -78,6 +78,14 @@ impl Parser {
         if self.eat(&Tok::Star) {
             return Ok(TypeAst::Ptr(Box::new(self.ty()?)));
         }
+        if self.eat(&Tok::LBracket) {
+            // [T; N]
+            let elem = self.ty()?;
+            self.expect(Tok::Semi)?;
+            let n = self.array_len()?;
+            self.expect(Tok::RBracket)?;
+            return Ok(TypeAst::Array(Box::new(elem), n));
+        }
         if self.eat(&Tok::Fn) {
             // fn(T1, T2) -> R
             self.expect(Tok::LParen)?;
@@ -112,6 +120,15 @@ impl Parser {
         }
         self.expect(Tok::RBrace)?;
         Ok(StructDef { name, fields, pos })
+    }
+
+    // the N of `[T; N]` / `[x; N]`: an integer literal
+    fn array_len(&mut self) -> R<u32> {
+        let pos = self.pos();
+        match self.bump() {
+            Tok::Int(n, None, _) if (1..=1 << 24).contains(&n) => Ok(n as u32),
+            t => err(pos, format!("array length must be an integer literal from 1 to 16777216, found {:?}", t)),
+        }
     }
 
     fn const_def(&mut self) -> R<ConstDef> {
@@ -334,6 +351,10 @@ impl Parser {
 
     fn unary(&mut self, ns: bool) -> R<Expr> {
         let pos = self.pos();
+        if self.eat(&Tok::Amp) {
+            let e = self.unary(ns)?;
+            return Ok(Expr { kind: ExprKind::AddrOf(Box::new(e)), pos });
+        }
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
@@ -382,6 +403,25 @@ impl Parser {
             Tok::LBrace => {
                 self.i -= 1;
                 ExprKind::Block(self.block()?)
+            }
+            Tok::LBracket => {
+                // [a, b, c] or [x; N]
+                let first = self.expr(false)?;
+                if self.eat(&Tok::Semi) {
+                    let n = self.array_len()?;
+                    self.expect(Tok::RBracket)?;
+                    ExprKind::ArrayRepeat(Box::new(first), n)
+                } else {
+                    let mut elems = vec![first];
+                    while self.eat(&Tok::Comma) {
+                        if self.peek() == &Tok::RBracket {
+                            break;
+                        }
+                        elems.push(self.expr(false)?);
+                    }
+                    self.expect(Tok::RBracket)?;
+                    ExprKind::ArrayLit(elems)
+                }
             }
             Tok::If => {
                 let cond = self.expr(true)?;
