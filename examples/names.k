@@ -29,6 +29,13 @@ fn hash(s: [u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+// `defer release(&m);` after the `let` of a map: its memory is given back when the block ends.
+// (Not that of the names: a map does not own them.)
+fn release<V>(m: *Map<V>) {
+    free(m.slots.ptr);
+    free(m.all.ptr);
+}
+
 // twice as many slots; the entries stay where they are
 fn grow<V>(m: *Map<V>) {
     let n = max(m.slots.len * 2, 64);

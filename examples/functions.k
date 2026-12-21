@@ -43,6 +43,7 @@ fn sort_words(v: [Word]) { sort(v, more_often); }
 
 struct Entry<K, V> { key: K, hash: u64, value: V }
 struct Map<K, V> { slots: [u32], all: Vec<Entry<K, V>> }
+fn release<K, V>(m: *Map<K, V>) { free(m.slots.ptr); free(m.all.ptr); }
 fn grow<K, V>(m: *Map<K, V>) {
     let n = max(m.slots.len * 2, 8);
     free(m.slots.ptr);
@@ -98,6 +99,7 @@ fn main() {
 
     // a walk on a grid: how often is each cell visited?
     let mut m: Map<Cell, i64> = Map { .. };
+    defer release(&m);
     let mut c = Cell { x: 0, y: 0 };
     for i in 0..1000 {
         visits(&m, c)[0] += 1;

@@ -135,15 +135,15 @@ fn pairs(tokens: [Token], open: *Vec<Open>) -> Result<(), Fault> {
 
 fn check(source: *u8) {
     let tokens = tokens_of(source);
+    defer free(tokens.ptr);
     let mut open: Vec<Open> = Vec::new();
+    defer free(open.ptr);               // where it is when the function ends: `push` may move it
     match pairs(tokens[..], &open) {
         Ok(()) => print("the brackets match"),
         Err(Fault::NotOpen(i)) => print("token {} closes nothing", i),
         Err(Fault::NotClosed(i)) => print("token {} is not closed", i),
         Err(Fault::Differ(i, k)) => print("token {} is closed by token {}, another bracket", i, k),
     }
-    free(open.ptr);
-    free(tokens.ptr);
 }
 
 static program: *u8 = """
@@ -160,6 +160,7 @@ static program: *u8 = """
 
 fn main() {
     let tokens = tokens_of(program);
+    defer free(tokens.ptr);
     print("{} tokens", tokens.len);                                                 //= 59 tokens
     let n = count(tokens[..]);
     print("{} names, {} keywords ({} return)", n.names, n.keys, n.returns);         //= 17 names, 6 keywords (2 return)
@@ -171,7 +172,6 @@ fn main() {
     //= fn main
     //=   calls gcd
     //=   calls print
-    free(tokens.ptr);
 
     check(program);                         //= the brackets match
     check("f(a[1], { b)");                  //= token 7 is closed by token 9, another bracket

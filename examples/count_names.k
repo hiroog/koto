@@ -17,13 +17,12 @@ extern fn _ftelli64(f: *void) -> i64;
 fn read_file(path: *u8) -> Option<[u8]> {
     let f = fopen(path, "rb");
     if f == null { return None; }
+    defer fclose(f);
     _fseeki64(f, 0, 2);
     let size = max(_ftelli64(f), 0);
     _fseeki64(f, 0, 0);
     let text = alloc::<u8>(size + 1);
-    let got = fread(text, 1, size, f);
-    fclose(f);
-    Some(text[0..got])
+    Some(text[0..fread(text, 1, size, f)])
 }
 
 struct Counts { tokens: i64, names: Map<i64> }      // how often each name occurs
@@ -53,15 +52,21 @@ fn show(n: *Counts, lines: i64) {
 
 fn main() -> i64 {
     setlocale(0, ".UTF8");          // file names are UTF-8, also for `fopen`
+    // each `defer` stands next to what it gives back; they run at every `return`, the last one first
+    let mut texts: Vec<[u8]> = Vec::new();      // the names point into them
+    defer { for t in texts { free(t.ptr); } free(texts.ptr); }
     let mut n = Counts { .. };
+    defer release(&n.names);
     let mut paths: Vec<*u8> = Vec::new();
+    defer free(paths.ptr);
     for a in args() { paths.push(a.ptr); }
     if paths.len == 0 { paths.push("examples/tokens.k"); }
     for path in paths {
         let Some(s) = read_file(path) else { print("cannot read {}", path); return 1; };
-        count(&n, s);                   // the names point into the text, so it is not freed
+        texts.push(s);
+        count(&n, s);
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1349 tokens, 74 different names
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1352 tokens, 75 different names
     if let Some(c) = get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 10 times
     show(&n, 5);
     //=    33 Token
