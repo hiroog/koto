@@ -12,15 +12,7 @@
 
 use "scene_win32.k" from "windows.h", "d3d11.h", "math.h", "string.h";
 
-const KEYS: i32 = 256;                              // virtual key codes
-const KEY_A = 0x41;                                 // letter keys are the ASCII capitals
-const KEY_D = 0x44;
-const KEY_E = 0x45;
-const KEY_Q = 0x51;
-const KEY_R = 0x52;
-const KEY_S = 0x53;
-const KEY_V = 0x56;
-const KEY_W = 0x57;
+const KEYS: i32 = 256;                              // virtual key codes; those of the letters are 'A' to 'Z'
 
 // ---------------------------------------------------------------- vectors and matrices
 // Left-handed: x right, y up, z forward. Row vectors: v * World * View * Projection.
@@ -518,9 +510,9 @@ fn axis(plus: i32, minus: i32) -> f32 {
 fn move_camera(dt: f32) {
     look(axis(VK_RIGHT, VK_LEFT) * dt * 1.5, axis(VK_UP, VK_DOWN) * dt * 1.5);
     let speed = if keys[VK_SHIFT] { 15.0 } else { 5.0 } * dt;
-    let step = add(scale(camera_forward(), axis(KEY_W, KEY_S)), scale(camera_right(), axis(KEY_D, KEY_A)));
+    let step = add(scale(camera_forward(), axis('W', 'S')), scale(camera_right(), axis('D', 'A')));
     camera.at = add(camera.at, scale(step, speed));
-    camera.at.y = max(camera.at.y + axis(KEY_E, KEY_Q) * speed, 0.3);     // stay above the floor
+    camera.at.y = max(camera.at.y + axis('E', 'Q') * speed, 0.3);     // stay above the floor
 }
 
 fn show_stats(hwnd: HWND, now: f64) {
@@ -572,8 +564,8 @@ extern fn wndproc(hwnd: HWND, msg: u32, wp: u64, lp: i64) -> i64 {
         }
         WM_KEYDOWN => {
             if wp == VK_ESCAPE { DestroyWindow(hwnd); }
-            if wp == KEY_V && !keys[wp] { vsync = !vsync; }
-            if wp == KEY_R { camera = start_camera; }
+            if wp == 'V' && !keys[wp] { vsync = !vsync; }
+            if wp == 'R' { camera = start_camera; }
             keys[wp & 255] = true;
             0
         }

@@ -30,17 +30,17 @@ fn word(s: [u8]) -> Token {
     else { Token::Name(s) }
 }
 
-fn in_name(c: u8) -> bool { match c { 48..=57 | 65..=90 | 95 | 97..=122 => true, _ => false } }
+fn in_name(c: u8) -> bool { match c { '0'..='9' | 'A'..='Z' | '_' | 'a'..='z' => true, _ => false } }
 
 fn next(l: *Lexer) -> Token {
     let t = l.text;
     // spaces and comments
     loop {
         match t[l.at] {
-            32 | 9 | 10 | 13 => l.at += 1,
-            47 => {
-                if t[l.at + 1] != 47 { break; }
-                while t[l.at] != 0 && t[l.at] != 10 { l.at += 1; }
+            ' ' | '\t' | '\n' | '\r' => l.at += 1,
+            '/' => {
+                if t[l.at + 1] != '/' { break; }
+                while t[l.at] != 0 && t[l.at] != '\n' { l.at += 1; }
             }
             _ => break,
         }
@@ -49,25 +49,25 @@ fn next(l: *Lexer) -> Token {
     let c = t[start];
     match c {
         0 => Token::End,
-        48..=57 => {
+        '0'..='9' => {
             let mut n = 0;
-            while t[l.at] >= 48 && t[l.at] <= 57 { n = n * 10 + ((t[l.at] - 48) as i64); l.at += 1; }
+            while t[l.at] >= '0' && t[l.at] <= '9' { n = n * 10 + ((t[l.at] - '0') as i64); l.at += 1; }
             Token::Number(n)
         }
-        65..=90 | 95 | 97..=122 => {
+        'A'..='Z' | '_' | 'a'..='z' => {
             while in_name(t[l.at]) { l.at += 1; }
             word(t[start..l.at])
         }
-        34 => {
+        '"' => {
             l.at += 1;
-            while t[l.at] != 34 && t[l.at] != 0 { l.at += 1; }
+            while t[l.at] != '"' && t[l.at] != 0 { l.at += 1; }
             let s = t[start + 1..l.at];
-            if t[l.at] == 34 { l.at += 1; }
+            if t[l.at] == '"' { l.at += 1; }
             Token::Text(s)
         }
         _ => {
             l.at += 1;
-            if c == 45 && t[l.at] == 62 { l.at += 1; return Token::Arrow; }
+            if c == '-' && t[l.at] == '>' { l.at += 1; return Token::Arrow; }
             Token::Sign(c)
         }
     }
@@ -82,10 +82,8 @@ fn count(source: *u8) -> Count {
         match next(&l) {
             Token::End => return n,
             Token::Name(_) => n.names += 1,
-            Token::Key(k) => {
-                n.keys += 1;
-                if k == Word::Return { n.returns += 1; }
-            }
+            Token::Key(Word::Return) => { n.keys += 1; n.returns += 1; }
+            Token::Key(_) => n.keys += 1,
             Token::Number(x) => { n.numbers += 1; n.total += x; }
             Token::Text(s) => n.text += s.len,
             Token::Sign(_) => n.signs += 1,
