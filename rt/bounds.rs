@@ -10,7 +10,8 @@
 // block an address belongs to. The generated code looks up the pointer that is indexed
 // (codegen.rs, check_pointer) and calls koto_check_pointer if the element is not inside.
 // Pointers to anything else (locals, statics, memory from C) are not in the range and are
-// not checked.
+// not checked. A slice has a length: its range is checked when it is made (`p[a..b]` by
+// koto_check_range), and then its indices like those of an array.
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -185,6 +186,33 @@ pub extern "C" fn koto_index_failed(i: i64, len: i64, unsigned: i64) -> ! {
 // be the address just after the last element.
 #[unsafe(no_mangle)]
 pub extern "C" fn koto_check_pointer(p: usize, i: i64, size: i64, address_only: i64) {
+    check_block(p, i, (address_only == 0) as usize, size, format_args!("index {i}"));
+}
+
+// a[from..to] of an array or a slice, unless 0 <= from <= to <= len
+#[unsafe(no_mangle)]
+pub extern "C" fn koto_range_failed(from: i64, to: i64, len: i64) -> ! {
+    report_here(format_args!("range {from}..{to} is out of bounds: the length is {len}"));
+    unsafe { ExitProcess(3) }
+}
+
+// p[from..to] of a pointer to anything
+#[unsafe(no_mangle)]
+pub extern "C" fn koto_check_range(p: usize, from: i64, to: i64, size: i64) {
+    if from > to {
+        report_here(format_args!("range {from}..{to} ends before it starts"));
+        unsafe { ExitProcess(3) };
+    }
+    let at = |i: i64| p.wrapping_add((i as usize).wrapping_mul(size as usize));
+    // all of it in the block that p is in, as nearly always
+    match block_at(p) {
+        Some(b) if !b.freed && p >= b.start && p <= b.end && at(from) >= b.start && at(to) <= b.end && (to.wrapping_sub(from) as u64) <= (b.end - b.start) as u64 && at(from) <= at(to) => {}
+        _ => check_block(p, from, to.wrapping_sub(from) as usize, size, format_args!("range {from}..{to}")),
+    }
+}
+
+// `n` elements from p[i] on must be in one block: the one p is in, if it is in one
+fn check_block(p: usize, i: i64, n: usize, size: i64, what: core::fmt::Arguments) {
     let Some(b) = block_at(p) else {
         return; // no block was ever here: the access itself crashes
     };
@@ -193,8 +221,7 @@ pub extern "C" fn koto_check_pointer(p: usize, i: i64, size: i64, address_only: 
         // The pointer was moved out of its block, and the index leads back into one:
         // `let q = p - 100; q[100]`
         let a = p.wrapping_add((i as usize).wrapping_mul(size));
-        let need = if address_only != 0 { 0 } else { size };
-        if block_at(a).is_some_and(|t| !t.freed && a >= t.start && a + need <= t.end) {
+        if block_at(a).is_some_and(|t| !t.freed && a >= t.start && a <= t.end && n <= (t.end - a) / size) {
             return;
         }
     }
@@ -202,9 +229,9 @@ pub extern "C" fn koto_check_pointer(p: usize, i: i64, size: i64, address_only: 
     let elements = len % size == 0 && at % size as isize == 0;
     let (len, at, unit) = if elements { (len / size, at / size as isize, "element") } else { (len, at, "byte") };
     match (b.freed, elements && at == 0) {
-        (true, _) => report_here(format_args!("index {i} of memory that was freed (it had {len} {unit}s)")),
-        (_, true) => report_here(format_args!("index {i} is out of bounds: the length is {len}")),
-        _ => report_here(format_args!("index {i} is out of bounds: the pointer is at {unit} {at} of {len}")),
+        (true, _) => report_here(format_args!("{what} of memory that was freed (it had {len} {unit}s)")),
+        (_, true) => report_here(format_args!("{what} is out of bounds: the length is {len}")),
+        _ => report_here(format_args!("{what} is out of bounds: the pointer is at {unit} {at} of {len}")),
     }
     unsafe { ExitProcess(3) }
 }

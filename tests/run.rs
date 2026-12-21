@@ -60,10 +60,21 @@ fn compile_error(dir: &Path, code: &str) -> String {
 
 #[test]
 fn print_and_format() {
-    let src = example("print.k");
+    expected_output("print.k", &[]);
+}
+
+#[test]
+fn slices() {
+    expected_output("slices.k", &[]);
+    expected_output("slices.k", &["--debug", "--verify"]);
+}
+
+// runs an example that has its output in `//=` comments
+fn expected_output(name: &str, flags: &[&str]) {
+    let src = example(name);
     let code = text(&std::fs::read(&src).unwrap());
     let want: String = code.lines().filter(|l| !l.starts_with("//")).filter_map(|l| l.split_once("//=")).map(|(_, t)| format!("{}\n", t.strip_prefix(' ').unwrap_or(t))).collect();
-    for o in both(&src, &dir("print")) {
+    for o in both_with(&src, &dir(name), flags) {
         assert_eq!(text(&o.stdout), want);
         assert_eq!(text(&o.stderr), "");
         assert_eq!(o.status.code(), Some(0));
@@ -85,7 +96,7 @@ fn format_string_errors() {
         (r#"print("{:x}", 1.5)"#, "cannot print `f64` in hexadecimal"),
         (r#"print("{}", P { x: 1 })"#, "cannot print `P`"),
         (r#"print(1, 2)"#, "start with a format string"),
-        (r#"format("x", 1, 2)"#, "the third argument is a string literal"),
+        (r#"format("x", 1, 2)"#, "the text is a string literal"),
     ] {
         let e = compile_error(&d, &format!("struct P {{ x: i32 }}\nfn main() {{\n    {call};\n}}\n"));
         assert!(e.contains("error.k:3:") && e.contains(want), "{call}: {e}");
@@ -337,6 +348,78 @@ fn debug_arrays() {
         // only the first of two is reported
         ("let a = [0; 5]; print(a[i] + a[i + 1]);", "index 10 is out of bounds: the length is 5"),
     ]);
+}
+
+#[test]
+fn slice_errors() {
+    let d = dir("slice_errors");
+    for (line, message) in [
+        ("take(a);", "argument of `take`: expected `[i32]`, found `[i32; 4]` (`x[..]` is a slice of the whole array `x`)"),
+        ("take(&a[0]);", "argument of `take`: expected `[i32]`, found `*i32` (`p[0..n]` is a slice of `n` elements)"),
+        ("let p: *i32 = a[..];", "initializer of `p`: expected `*i32`, found `[i32]` (`s.ptr` is the pointer in a slice `s`)"),
+        ("take(&a[..]);", "a slice is written without `&`: `x[..]`"),
+        ("take(a[1..5]);", "range 1..5 is out of bounds for `[i32; 4]`"),
+        ("take(a[FIVE..]);", "range 5..4 is out of bounds for `[i32; 4]`"),
+        ("take(a[..][3..2]);", "range 3..2 is out of bounds"),
+        ("take((&a[0])[1..]);", "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)"),
+        ("take([1i32, 2][..]);", "cannot take a slice of a temporary array (store it in a variable first)"),
+        ("take(7[..]);", "only arrays, slices and pointers have slices, found `i64`"),
+        ("take(a[0.5..]);", "the ends of a slice must be integers, found `f64`"),
+        ("let mut s = a[..]; s.len = 9;", "cannot assign to a temporary value"),
+        ("print(a[..].size);", "a slice has `.ptr` and `.len`, no `size`"),
+        ("print(a[..] == a[..]);", "Eq is not defined for `[i32]` (write a function)"),
+        ("print(a[..]);", "cannot print `[i32]`"),
+        ("abs_c(a[..]);", "argument of `abs_c`: expected `*i32`, found `[i32]` (`s.ptr` is the pointer in a slice `s`)"),
+    ] {
+        let e = compile_error(&d, &format!("const FIVE: i64 = 5;\nextern fn abs_c(p: *i32) -> i32;\nfn take(s: [i32]) {{}}\nfn main() {{ let a = [1i32, 2, 3, 4]; {line} }}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+    let e = compile_error(&d, "extern fn puts(s: [u8]) -> i32;\nfn main() {}");
+    assert!(e.contains("`[u8]` cannot cross the C calling convention"), "{e}");
+}
+
+#[test]
+fn debug_slices() {
+    stops("debug_slices", &[
+        ("let a = [0; 10]; let s = a[..]; print(s[i]);", "index 10 is out of bounds: the length is 10"),
+        ("let a = [0; 10]; let s = a[2..5]; s[i - 7] = 1;", "index 3 is out of bounds: the length is 3"),
+        ("print(table[1..][i - 11]);", "index -1 is out of bounds: the length is 2"),
+        ("let s = table[1..1]; print(s[0]);", "index 0 is out of bounds: the length is 0"),
+        ("let a = [0; 10]; let s = a[..i + 1];", "range 0..11 is out of bounds: the length is 10"),
+        ("let a = [0; 10]; let s = a[i..5];", "range 10..5 is out of bounds: the length is 10"),
+        ("let a = [0; 10]; let s = a[2..5][..4];", "range 0..4 is out of bounds: the length is 3"),
+        ("let a = [0; 10]; let s = a[2..5][i - 11..];", "range -1..3 is out of bounds: the length is 3"),
+        ("let a = [0; 10]; let s = a[..]; let p = &s[i + 1];", "index 11 is out of bounds: the length is 10"),
+        ("let s = alloc::<f32>(10)[0..i + 1];", "range 0..11 is out of bounds: the length is 10"),
+        ("let s = (alloc::<f32>(10) + 7)[0..4];", "range 0..4 is out of bounds: the pointer is at element 7 of 10"),
+        ("let s = alloc::<f32>(10)[-1..4];", "range -1..4 is out of bounds: the length is 10"),
+        ("let s = alloc::<f32>(10)[i..4];", "range 10..4 ends before it starts"),
+        ("let p = alloc::<f32>(10); free(p); let s = p[0..4];", "range 0..4 of memory that was freed (it had 10 elements)"),
+        ("let s = alloc::<f32>(1)[0..1 << 62];", "range 0..4611686018427387904 is out of bounds: the length is 1"),
+        ("let s = alloc::<f32>(10)[2..6]; s[4] = 1.0;", "index 4 is out of bounds: the length is 4"),
+        // memory that --debug knows nothing about has the length that the slice was given
+        ("let p = &table[0]; let s = p[0..3]; print(s[i]);", "index 10 is out of bounds: the length is 3"),
+        ("let m = S { .. }; let l = &m; print(l.a[1..][i - 7]);", "index 3 is out of bounds: the length is 3"),
+        ("print(format(grid[0][..].ptr as *u8, i - 20, \"x\") + table[..][3] as i64);", "index 3 is out of bounds: the length is 3"),
+    ]);
+}
+
+// an array passed to a function: the reason that slices exist
+#[test]
+fn debug_slice_in_function() {
+    crash_with("debug_slice_fn", "\
+fn sum(s: [i32]) -> i32 {
+    let mut t = 0i32;
+    for i in 0..s.len + 1 {
+        t += s[i];
+    }
+    t
+}
+fn main() {
+    let a = [1i32, 2, 3, 4];
+    print(sum(a[..3]));
+}
+", &["--debug"], 3, "koto: index 3 is out of bounds: the length is 3\n  at sum (t.k:4)\n  at main (t.k:10)\n");
 }
 
 #[test]

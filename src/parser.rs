@@ -80,8 +80,11 @@ impl Parser {
             return Ok(TypeAst::Ptr(Box::new(self.ty()?)));
         }
         if self.eat(&Tok::LBracket) {
-            // [T; N]
+            // [T; N], or the slice [T]
             let elem = self.ty()?;
+            if self.eat(&Tok::RBracket) {
+                return Ok(TypeAst::Slice(Box::new(elem)));
+            }
             self.expect(Tok::Semi)?;
             let n = Box::new(self.expr(false)?);
             self.expect(Tok::RBracket)?;
@@ -382,9 +385,15 @@ impl Parser {
                 }
                 Tok::LBracket => {
                     self.bump();
-                    let idx = self.expr(false)?;
+                    let from = if self.peek() == &Tok::DotDot { None } else { Some(Box::new(self.expr(false)?)) };
+                    let kind = if self.eat(&Tok::DotDot) {
+                        let to = if self.peek() == &Tok::RBracket { None } else { Some(Box::new(self.expr(false)?)) };
+                        ExprKind::SliceOf(Box::new(e), from, to)
+                    } else {
+                        ExprKind::Index(Box::new(e), from.unwrap())
+                    };
                     self.expect(Tok::RBracket)?;
-                    e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(idx)), pos };
+                    e = Expr { kind, pos };
                 }
                 // `obj.v.Method(..)`, `table[i](..)`, `get()(..)`; not after `if {}` / `{}`,
                 // where `(` starts the next statement

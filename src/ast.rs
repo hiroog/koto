@@ -9,6 +9,7 @@ pub enum TypeAst {
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
     // `[T; N]`: N elements of T, back to back (as in C); N is a constant expression
     Array(Box<TypeAst>, Box<Expr>),
+    Slice(Box<TypeAst>), // `[T]`: the address of some T back to back, and how many
 }
 
 #[derive(Debug)]
@@ -129,6 +130,7 @@ pub enum ExprKind {
     CallPtr(Box<Expr>, Vec<Expr>), // `expr(args)`: call the function pointer an expression gives
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
+    SliceOf(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>), // x[a..b]; without a: from 0, without b: to the end
     StructLit { name: String, fields: Vec<(String, Expr)>, rest: bool }, // rest: ends with `..` (other fields are zero)
     Cast(Box<Expr>, TypeAst),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },

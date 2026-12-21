@@ -54,6 +54,8 @@ pub enum Ty {
     // [T; N]: N elements back to back. As a value it is N groups of leaves (registers);
     // in memory it has C layout
     Array(Box<Ty>, u32),
+    // [T]: two leaves, the address of the first element (`.ptr`) and their number (`.len`, i64)
+    Slice(Box<Ty>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -485,6 +487,7 @@ impl Types {
             TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
             TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), self.array_len(n)?),
+            TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve(e)?)),
             TypeAst::Fn(ps, r) => {
                 let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
                 let r = match r {
@@ -527,6 +530,7 @@ impl Types {
             Ty::I16 | Ty::U16 => (2, 2),
             Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
             Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
+            Ty::Slice(_) => (16, 8),
             Ty::Struct(i) => (self.structs[*i].size, self.structs[*i].align),
             Ty::Vec(_, n) => (*n as u32 * 4, *n as u32 * 4),
             Ty::Array(e, n) => {
@@ -565,6 +569,8 @@ impl Types {
             for k in 0..*n {
                 self.leaves(e, base + k * es, out);
             }
+        } else if let Ty::Slice(_) = t {
+            out.extend([(base, types::I64), (base + 8, types::I64)]);
         }
     }
 
@@ -579,6 +585,7 @@ impl Types {
             Ty::Struct(i) => self.structs[*i].nleaves,
             Ty::Unit | Ty::Never | Ty::Void => 0,
             Ty::Vec(_, n) => *n as usize / 4,
+            Ty::Slice(_) => 2,
             Ty::Array(e, n) => self.nleaves(e) * *n as usize,
             _ => 1,
         }
@@ -604,6 +611,7 @@ impl Types {
             Ty::Struct(i) => self.structs[*i].name.clone(),
             Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
             Ty::Array(e, n) => format!("[{}; {n}]", self.show(e)),
+            Ty::Slice(e) => format!("[{}]", self.show(e)),
             Ty::FnPtr(ps, r) => {
                 let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
                 match **r {
@@ -779,6 +787,8 @@ struct Host {
 struct Checks {
     index_failed: FuncId,
     check_pointer: FuncId,
+    range_failed: FuncId,
+    check_range: FuncId,
     heap: DataId,
 }
 
@@ -845,6 +855,8 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
+        jb.symbol("koto_range_failed", crate::rt::koto_range_failed as *const u8);
+        jb.symbol("koto_check_range", crate::rt::koto_check_range as *const u8);
         jb.symbol("koto_heap", &raw const crate::rt::koto_heap as *const u8);
     }
     // C functions: look in the DLLs the program names, then the C runtime and kernel32
@@ -903,6 +915,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let checks = opts.debug.then(|| Checks {
         index_failed: import(module, "koto_index_failed", &[types::I64; 3], &[]),
         check_pointer: import(module, "koto_check_pointer", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
+        range_failed: import(module, "koto_range_failed", &[types::I64; 3], &[]),
+        check_range: import(module, "koto_check_range", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
         heap: module.declare_data("koto_heap", Linkage::Import, false, false).unwrap(),
     });
     let (alloc, free) = if opts.debug { ("koto_debug_alloc", "koto_debug_free") } else { ("koto_alloc", "koto_free") };
@@ -1354,7 +1368,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if want == got || *got == Ty::Never {
             Ok(())
         } else {
-            err(pos, format!("{what}: expected `{}`, found `{}`", self.show(want), self.show(got)))
+            let hint = match (want, got) {
+                (Ty::Slice(w), Ty::Array(g, _)) if w == g => " (`x[..]` is a slice of the whole array `x`)",
+                (Ty::Slice(w), Ty::Ptr(g)) if w == g => " (`p[0..n]` is a slice of `n` elements)",
+                (Ty::Ptr(w), Ty::Slice(g)) if w == g => " (`s.ptr` is the pointer in a slice `s`)",
+                _ => "",
+            };
+            err(pos, format!("{what}: expected `{}`, found `{}`{hint}", self.show(want), self.show(got)))
         }
     }
 
@@ -1729,8 +1749,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return self.array_index(bp, *elem, n, idx);
                 }
                 let p = self.read(&bp);
-                let Ty::Ptr(elem) = &p.ty else {
-                    return err(base.pos, format!("only pointers and arrays can be indexed, found `{}`", self.show(&p.ty)));
+                let (Ty::Ptr(elem) | Ty::Slice(elem)) = &p.ty else {
+                    return err(base.pos, format!("only pointers, arrays and slices can be indexed, found `{}`", self.show(&p.ty)));
                 };
                 let elem = (**elem).clone();
                 self.sized(&elem, base.pos)?;
@@ -1743,20 +1763,25 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 let iv = self.widen(&i.ty, i.vals[0]);
                 let (size, _) = self.types.size_align(&elem);
+                if let Ty::Slice(_) = p.ty {
+                    self.check_index(iv, p.vals[1], i.ty.is_unsigned(), idx.pos);
+                }
                 let byte = self.b.ins().imul_imm_s(iv, size as i64);
                 let addr = self.b.ins().iadd(p.vals[0], byte);
-                self.check_pointer(p.vals[0], iv, addr, size, idx.pos);
+                if let Ty::Ptr(_) = p.ty {
+                    self.check_pointer(p.vals[0], iv, addr, size, idx.pos);
+                }
                 Place::Mem { ty: elem, addr, off: 0, ro: None }
             }
             _ => return Ok(None),
         }))
     }
 
-    // The place that a field or an element is taken of. If it holds a pointer to follow, the
-    // pointer is read, even in `&base.x` and `&base[i]`.
+    // The place that a field or an element is taken of. If it holds a pointer or slice to follow, that
+    // is read, even in `&base.x` and `&base[i]`.
     fn base_place(&mut self, base: &Expr) -> R<Option<Place>> {
         let outer = self.address_only;
-        if outer && matches!(self.type_of(base), Some(Ty::Ptr(_))) {
+        if outer && matches!(self.type_of(base), Some(Ty::Ptr(_) | Ty::Slice(_))) {
             self.address_only = false;
         }
         let p = self.place(base);
@@ -1766,21 +1791,119 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // With --debug: stop the program here unless 0 <= i < n (`&a[n]` is allowed as well,
     // the address just after the last element).
-    fn check_index(&mut self, i: Value, n: u32, unsigned: bool, pos: Pos) {
+    fn check_index(&mut self, i: Value, n: Value, unsigned: bool, pos: Pos) {
         let Some(c) = &self.host.checks else { return };
         let failed = c.index_failed;
         let outer = self.at_line(pos);
         let within = if self.address_only { IntCC::UnsignedLessThanOrEqual } else { IntCC::UnsignedLessThan };
-        let ok = self.b.ins().icmp_imm_u(within, i, n as i64);
+        let ok = self.b.ins().icmp(within, i, n);
         let (fail, go_on) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(fail);
         self.b.ins().brif(ok, go_on, &[], fail, &[]);
         self.b.switch_to_block(fail);
-        let n = self.b.ins().iconst(types::I64, n as i64);
         let unsigned = self.b.ins().iconst(types::I64, unsigned as i64);
         self.call_host(failed, &[i, n, unsigned]);
         self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
         self.b.switch_to_block(go_on);
+        self.b.set_srcloc(outer);
+    }
+
+    // `x[from..to]`: a slice of an array in memory, of another slice, or of what a pointer
+    // points to (which has no end of its own, so `to` must be given).
+    fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, pos: Pos) -> R<V> {
+        let bp = if Self::is_place(base) {
+            match self.base_place(base)? {
+                Some(p) => p,
+                None => return Ok(V::never()),
+            }
+        } else {
+            Place::Val(val!(self, base, None))
+        };
+        // the address, the elements, and how many there are: a constant or a value
+        let (elem, ptr, n, len) = match bp.ty().clone() {
+            Ty::Array(elem, n) => {
+                let Place::Mem { addr, off, .. } = bp else {
+                    return err(base.pos, "cannot take a slice of a temporary array (store it in a variable first)");
+                };
+                let ptr = if off == 0 { addr } else { self.b.ins().iadd_imm_s(addr, off as i64) };
+                (*elem, ptr, Some(n as i64), None)
+            }
+            Ty::Slice(elem) => {
+                let s = self.read(&bp);
+                (*elem, s.vals[0], None, Some(s.vals[1]))
+            }
+            Ty::Ptr(elem) => {
+                self.sized(&elem, base.pos)?;
+                if to.is_none() {
+                    return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
+                }
+                (*elem, self.read(&bp).vals[0], None, None)
+            }
+            t => return err(base.pos, format!("only arrays, slices and pointers have slices, found `{}`", self.show(&t))),
+        };
+        // both ends, as a value and, if known at compile time, as a number
+        let mut ends = [None; 2];
+        for (end, e) in ends.iter_mut().zip([from, to]) {
+            let Some(e) = e else { continue };
+            let v = val!(self, e, Some(&Ty::I64));
+            if !v.ty.is_int() {
+                return err(e.pos, format!("the ends of a slice must be integers, found `{}`", self.show(&v.ty)));
+            }
+            let known = const_index(e, &self.types.consts).filter(|_| self.no_hidden_const(e).is_ok());
+            *end = Some((self.widen(&v.ty, v.vals[0]), known));
+        }
+        let [a, b] = ends;
+        let ka = a.map_or(Some(0), |x| x.1);
+        let kb = b.map_or(n, |x| x.1);
+        let known = ka.zip(kb);
+        if let Some((ka, kb)) = known {
+            if ka < 0 || ka > kb || n.is_some_and(|n| kb > n) {
+                let of = n.map_or(String::new(), |n| format!(" for `[{}; {n}]`", self.show(&elem)));
+                return err(pos, format!("range {ka}..{kb} is out of bounds{of}"));
+            }
+        }
+        let (size, _) = self.types.size_align(&elem);
+        if self.host.checks.is_some() && (a.is_some() || b.is_some()) && !(known.is_some() && n.is_some()) {
+            let a = a.map_or_else(|| self.b.ins().iconst(types::I64, 0), |x| x.0);
+            let len = len.or_else(|| n.map(|n| self.b.ins().iconst(types::I64, n)));
+            self.check_range(ptr, a, b.map(|x| x.0), len, size, pos);
+        }
+        let end = match (b, len) {
+            (Some((v, _)), _) | (None, Some(v)) => v,
+            (None, None) => self.b.ins().iconst(types::I64, n.unwrap()),
+        };
+        let vals = match a {
+            Some((a, k)) if k != Some(0) => {
+                let byte = self.b.ins().imul_imm_s(a, size as i64);
+                vec![self.b.ins().iadd(ptr, byte), self.b.ins().isub(end, a)]
+            }
+            _ => vec![ptr, end],
+        };
+        Ok(V { ty: Ty::Slice(Box::new(elem)), vals })
+    }
+
+    // With --debug: stop unless 0 <= from <= to <= len, or for a pointer (no `len`), unless
+    // the range is inside the block that it points into.
+    fn check_range(&mut self, ptr: Value, from: Value, to: Option<Value>, len: Option<Value>, size: u32, pos: Pos) {
+        let Some(c) = &self.host.checks else { return };
+        let (failed, check) = (c.range_failed, c.check_range);
+        let outer = self.at_line(pos);
+        if let Some(len) = len {
+            let to = to.unwrap_or(len);
+            let ok1 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, from, to);
+            let ok2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, to, len);
+            let ok = self.b.ins().band(ok1, ok2);
+            let (fail, go_on) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(fail);
+            self.b.ins().brif(ok, go_on, &[], fail, &[]);
+            self.b.switch_to_block(fail);
+            self.call_host(failed, &[from, to, len]);
+            self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
+            self.b.switch_to_block(go_on);
+        } else {
+            let size = self.b.ins().iconst(types::I64, size as i64);
+            self.call_host(check, &[ptr, from, to.unwrap(), size]);
+        }
         self.b.set_srcloc(outer);
     }
 
@@ -1828,7 +1951,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `base.name`: a struct field or a vector lane; through a pointer, `p.x` means `p[0].x`
     fn field_place(&mut self, bp: Place, fname: &str, pos: Pos) -> R<Place> {
         let bp = match bp.ty() {
-            Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..)) => {
+            Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..) | Ty::Slice(_)) => {
                 let t = (**t).clone();
                 let p = self.read(&bp).vals[0];
                 if self.host.checks.is_some() {
@@ -1845,6 +1968,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 return err(pos, format!("vector `{}` has no lane `{fname}` (lanes: x y z w or [k])", self.show(bp.ty())));
             };
             return Ok(self.lane_place(bp, k as u32));
+        }
+        if let Ty::Slice(elem) = bp.ty() {
+            // read-only: a different slice is made with `s[a..b]`
+            let (k, ty) = match fname {
+                "ptr" => (0, Ty::Ptr(elem.clone())),
+                "len" => (1, Ty::I64),
+                _ => return err(pos, format!("a slice has `.ptr` and `.len`, no `{fname}`")),
+            };
+            return Ok(Place::Val(V::one(ty, self.read(&bp).vals[k])));
         }
         let (fty, foff, lstart) = self.field_of(bp.ty(), fname, pos)?;
         let n = self.types.nleaves(&fty);
@@ -1900,7 +2032,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty)));
         }
         let iv = self.widen(&i.ty, i.vals[0]);
-        self.check_index(iv, n, i.ty.is_unsigned(), idx.pos);
+        if self.host.checks.is_some() {
+            let n = self.b.ins().iconst(types::I64, n as i64);
+            self.check_index(iv, n, i.ty.is_unsigned(), idx.pos);
+        }
         let byte = self.b.ins().imul_imm_s(iv, es as i64);
         let addr = self.b.ins().iadd(addr, byte);
         Ok(Some(Place::Mem { ty: elem, addr, off, ro }))
@@ -2021,6 +2156,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 None => err(e.pos, "the pointer type of `null` is not known here (write `null as *T`, or give the variable a type)"),
             },
             ExprKind::Var(_) | ExprKind::Index(..) => unreachable!(),
+            ExprKind::SliceOf(base, from, to) => self.slice_of(base, from.as_deref(), to.as_deref(), e.pos),
             ExprKind::Field(base, fname) => {
                 // field of a non-place value, e.g. `make_vec().x` or `(lp as *CREATESTRUCT).x`
                 let v = val!(self, base, None);
@@ -2028,6 +2164,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(self.read(&p))
             }
             ExprKind::AddrOf(inner) => {
+                if let ExprKind::SliceOf(..) = inner.kind {
+                    return err(e.pos, "a slice is written without `&`: `x[..]`");
+                }
                 if !Self::is_place(inner) {
                     return err(e.pos, "`&` needs a variable, a field or an element");
                 }
@@ -2315,12 +2454,18 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 };
                 match &t {
                     Ty::Struct(i) => types.structs[*i].fields.iter().find(|x| x.name == *f).map(|x| x.ty.clone()),
+                    Ty::Slice(e) if f == "ptr" => Some(Ty::Ptr(e.clone())),
+                    Ty::Slice(_) => Some(Ty::I64),
                     t => t.lane_ty(),
                 }
             }
             ExprKind::Index(b, _) => match self.type_of(b)? {
-                Ty::Ptr(t) | Ty::Array(t, _) => Some(*t),
+                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => Some(*t),
                 t => t.lane_ty(),
+            },
+            ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
+                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => Some(Ty::Slice(t)),
+                _ => None,
             },
             ExprKind::AddrOf(x) => Some(Ty::Ptr(Box::new(self.type_of(x)?))),
             ExprKind::Unary(_, x) => self.type_of(x),
@@ -2455,7 +2600,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let (Some(&a), Some(&b)) = (lv.vals.first(), rv.vals.first()) else {
             return err(pos, format!("{:?} is not defined for `{}`", op, self.show(&ty)));
         };
-        if matches!(ty, Ty::Struct(_) | Ty::Array(..)) {
+        if matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::Slice(_)) {
             return err(pos, format!("{:?} is not defined for `{}` (write a function)", op, self.show(&ty)));
         }
         let ins = self.b.ins();
@@ -2790,9 +2935,18 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
         }
         if name == "format" && type_arg.is_none() {
-            // format(buf, size, "text {} ..", values..): the same into memory
+            // format(buf, size, "text {} ..", values..): the same into memory;
+            // format(slice, "text {} ..", values..): into a `[u8]`, which has its size with it
+            if let Some(ExprKind::Str(_)) = args.get(1).map(|a| &a.kind) {
+                let bytes = Ty::Slice(Box::new(Ty::U8));
+                let buf = val!(self, &args[0], Some(&bytes));
+                self.expect_ty(args[0].pos, &bytes, &buf.ty, "buffer of `format`")?;
+                let Some((desc, vals)) = self.formatted(&args[1..], pos)? else { return Ok(V::never()) };
+                let n = self.call_host(self.host.format, &[buf.vals[0], buf.vals[1], desc, vals]).unwrap();
+                return Ok(V::one(Ty::I64, n));
+            }
             if !matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) {
-                return err(pos, "write `format(buffer, size, \"text {}\", values..)`: the third argument is a string literal");
+                return err(pos, "write `format(buffer, size, \"text {}\", values..)`, or `format(slice, \"text {}\", values..)`: the text is a string literal");
             }
             let bytes = Ty::Ptr(Box::new(Ty::U8));
             let buf = val!(self, &args[0], Some(&bytes));
@@ -3303,6 +3457,13 @@ fn mem_uses(body: &Block, consts: &Consts) -> MemUses {
                 out.entry(n).or_default().push(p);
             }
         }
+        // like `&x[0]`: x is in memory if it is an array (not if it is a pointer or a slice)
+        ExprKind::SliceOf(b, ..) => {
+            if let Some((n, mut p)) = root_path(b) {
+                p.push(Step::Index);
+                out.entry(n).or_default().push(p);
+            }
+        }
         _ => {}
     });
     out
@@ -3371,6 +3532,10 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
             walk_expr(l, f);
             walk_expr(r, f);
+        }
+        ExprKind::SliceOf(x, a, b) => {
+            walk_expr(x, f);
+            a.iter().chain(b).for_each(|e| walk_expr(e, f));
         }
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, f),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().for_each(|a| walk_expr(a, f)),
@@ -3452,6 +3617,7 @@ fn expr_has_return(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => false,
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
+        ExprKind::SliceOf(x, a, b) => expr_has_return(x) || a.iter().chain(b).any(|e| expr_has_return(e)),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().any(expr_has_return),
         ExprKind::CallPtr(callee, args) => expr_has_return(callee) || args.iter().any(expr_has_return),
