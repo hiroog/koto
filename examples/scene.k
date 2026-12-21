@@ -56,7 +56,6 @@ const KEY_W: i32 = 0x57;
 extern "kernel32" fn GetModuleHandleA(name: *u8) -> i64;
 extern "kernel32" fn LoadLibraryA(name: *u8) -> i64;
 extern "kernel32" fn GetProcAddress(module: i64, name: *u8) -> i64;
-extern "kernel32" fn OutputDebugStringA(s: *u8);
 extern "kernel32" fn ExitProcess(code: u32);
 extern "kernel32" fn Sleep(ms: u32);
 extern "user32" fn RegisterClassExA(wc: *WNDCLASSEXA) -> u16;
@@ -73,9 +72,6 @@ extern "user32" fn LoadCursorA(inst: i64, name: i64) -> i64;
 extern "user32" fn SetCapture(hwnd: i64) -> i64;
 extern "user32" fn ReleaseCapture() -> i32;
 extern "user32" fn SetWindowTextA(hwnd: i64, s: *u8) -> i32;
-// C varargs, declared with the arguments of its only call (integers only)
-extern "user32" fn wsprintfA(buf: *u8, fmt: *u8, ms: i32, ms_frac: i32, fps: i32, max_ms: i32, max_frac: i32,
-                             n: i32, update_us: i32, submit_us: i32, vsync: *u8) -> i32;
 extern fn strlen(s: *u8) -> i64;
 extern fn sinf(x: f32) -> f32;
 extern fn cosf(x: f32) -> f32;
@@ -464,7 +460,10 @@ fn update_particles(dt: f32) {
 // ---------------------------------------------------------------- Direct3D
 // stop with exit code `step` if a D3D call failed
 fn check(hr: i32, step: u32) {
-    if hr < 0 { ExitProcess(step); }
+    if hr < 0 {
+        print("step {} failed: HRESULT 0x{:08x}", step, hr);
+        ExitProcess(step);
+    }
 }
 
 fn release(object: *void) {                         // any COM object starts like an Unknown
@@ -481,7 +480,7 @@ fn compile(source: *u8, entry: *u8, model: *u8, step: u32) -> *Blob {
     let mut errors: *Blob = null;
     let hr = D3DCompile(source, strlen(source) as u64, null, 0, 0, entry, model, 0, 0, &code, &errors);
     if errors != null {
-        OutputDebugStringA(errors.v.GetBufferPointer(errors));
+        print("{}", errors.v.GetBufferPointer(errors) as *u8);
         release(errors);
     }
     check(hr, step);
@@ -708,12 +707,12 @@ fn move_camera(dt: f32) {
 
 fn show_stats(hwnd: i64, now: f64) {
     let n = stats.frames as f64;
-    let mean = ((now - stats.since) / n * 100000.0) as i32;     // in 1/100 ms
-    let longest = (stats.longest * 100000.0) as i32;
+    let seconds = now - stats.since;
     let mut text: [u8; 200] = [0; 200];
-    wsprintfA(&text[0], "koto scene - %d.%02d ms (%d fps, longest %d.%02d ms) - %d particles: update %d us - draw calls %d us - vsync %s",
-              mean / 100, mean % 100, (n / (now - stats.since) + 0.5) as i32, longest / 100, longest % 100,
-              PARTICLES, (stats.update / n * 1000000.0) as i32, (stats.submit / n * 1000000.0) as i32, if vsync { "on" } else { "off" });
+    format(&text[0], 200, "koto scene - {:.2} ms ({:.0} fps, longest {:.2} ms) - {} particles: update {:.1} us - draw calls {:.1} us - vsync {}",
+           seconds / n * 1000.0, n / seconds, stats.longest * 1000.0, PARTICLES,
+           stats.update / n * 1000000.0, stats.submit / n * 1000000.0, if vsync { "on" } else { "off" });
+    print(&text[0]);
     SetWindowTextA(hwnd, &text[0]);
     stats = Stats { since: now, .. };
 }
