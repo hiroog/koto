@@ -108,7 +108,24 @@ impl Parser {
             return Ok(TypeAst::Fn(ps, ret));
         }
         let pos = self.pos();
-        Ok(TypeAst::Named(self.ident()?, pos))
+        let name = self.ident()?;
+        if name == "Vec" && self.eat(&Tok::Lt) {
+            let elem = self.ty()?;
+            self.close_angle()?;
+            return Ok(TypeAst::List(Box::new(elem)));
+        }
+        Ok(TypeAst::Named(name, pos))
+    }
+
+    // the `>` after a type; the first half of `>>` and `>=` is one too
+    fn close_angle(&mut self) -> R<()> {
+        let rest = match self.peek() {
+            Tok::Shr => Tok::Gt,
+            Tok::Ge => Tok::Eq,
+            _ => return self.expect(Tok::Gt),
+        };
+        self.toks[self.i].0 = rest;
+        Ok(())
     }
 
     fn type_def(&mut self) -> R<TypeDef> {
@@ -775,7 +792,7 @@ impl Parser {
                     self.bump();
                     self.bump();
                     type_arg = Some(self.ty()?);
-                    self.expect(Tok::Gt)?;
+                    self.close_angle()?;
                     if self.peek() != &Tok::LParen {
                         return err(self.pos(), "expected `(` after type argument");
                     }

@@ -9,6 +9,7 @@ pub enum TypeAst {
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
     // `[T; N]`: N elements of T, back to back (as in C); N is a constant expression
     Array(Box<TypeAst>, Box<Expr>),
+    List(Box<TypeAst>),  // `Vec<T>`: an array that grows
     Slice(Box<TypeAst>), // `[T]`: the address of some T back to back, and how many
 }
 

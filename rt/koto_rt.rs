@@ -272,6 +272,16 @@ unsafe fn write_desc(o: &mut Out, mut desc: *const u8, mut args: *const u64) {
                         (b'f', true) if p == 255 => write!(o, "{:0w$}", f64::from_bits(v)),
                         (b'f', false) => write!(o, "{:w$.p$}", f64::from_bits(v)),
                         (b'f', true) => write!(o, "{:0w$.p$}", f64::from_bits(v)),
+                        (b't', _) => {
+                            // a `[u8]`: the address of its address and length
+                            let s = v as *const usize;
+                            let s = core::slice::from_raw_parts((*s).max(1) as *const u8, *s.add(1));
+                            o.bytes(s);
+                            for _ in s.iter().filter(|&c| c & 0xC0 != 0x80).count()..w {
+                                o.bytes(b" ");
+                            }
+                            Ok(())
+                        }
                         _ => {
                             // a NUL-terminated string, padded on the right
                             let s = if v == 0 { c"null".as_ptr() as *const u8 } else { v as *const u8 };
@@ -320,9 +330,13 @@ pub unsafe extern "C" fn koto_format(buf: *mut u8, size: i64, desc: *const u8, a
 // zeroed, 64-byte aligned; the pointer HeapAlloc returned is kept just below the block
 #[unsafe(no_mangle)]
 pub extern "C" fn koto_alloc(bytes: i64) -> *mut u8 {
+    koto_alloc_as(bytes, HEAP_ZERO_MEMORY)
+}
+
+fn koto_alloc_as(bytes: i64, flags: u32) -> *mut u8 {
     let size = (bytes.max(0) as usize).saturating_add(ALLOC_ALIGN);
     unsafe {
-        let raw = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+        let raw = HeapAlloc(GetProcessHeap(), flags, size);
         if raw.is_null() {
             report_here(format_args!("out of memory (alloc of {bytes} bytes)"));
             ExitProcess(3);
@@ -341,6 +355,41 @@ pub extern "C" fn koto_free(p: *mut u8) {
     unsafe {
         let raw = (p as *mut *mut u8).sub(1).read();
         HeapFree(GetProcessHeap(), 0, raw);
+    }
+}
+
+// Memory for a `Vec` that is full: `bytes` bytes that start with the first `used` at p, and p
+// is freed. What is after them is not zeroed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_grow(p: *mut u8, used: i64, bytes: i64) -> *mut u8 {
+    unsafe { moved(p, used, koto_alloc_as(bytes, 0), koto_free) }
+}
+
+unsafe fn moved(p: *mut u8, used: i64, new: *mut u8, free: extern "C" fn(*mut u8)) -> *mut u8 {
+    if !p.is_null() {
+        unsafe { core::ptr::copy_nonoverlapping(p, new, used as usize) };
+        free(p);
+    }
+    new
+}
+
+// Do these bytes have the same values?
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_same(a: *const u8, b: *const u8, n: i64) -> bool {
+    let n = n as usize;
+    unsafe {
+        let word = |p: *const u8, k: usize| p.add(k).cast::<u64>().read_unaligned();
+        if n < 8 {
+            return (0..n).all(|k| *a.add(k) == *b.add(k));
+        }
+        let mut k = 0;
+        while k + 8 <= n {
+            if word(a, k) != word(b, k) {
+                return false;
+            }
+            k += 8;
+        }
+        word(a, n - 8) == word(b, n - 8)
     }
 }
 

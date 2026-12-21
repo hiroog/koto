@@ -74,7 +74,7 @@ impl Names {
     fn ty(&mut self, t: &TypeAst) {
         match t {
             TypeAst::Named(n, pos) => self.want(n, *pos),
-            TypeAst::Ptr(t) | TypeAst::Slice(t) => self.ty(t),
+            TypeAst::Ptr(t) | TypeAst::Slice(t) | TypeAst::List(t) => self.ty(t),
             TypeAst::Array(t, n) => {
                 self.ty(t);
                 self.expr(n);

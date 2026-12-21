@@ -38,6 +38,7 @@ macro_rules! val {
     }};
 }
 
+mod list;
 mod matching;
 use matching::{EnumInfo, EnumTag};
 
@@ -70,6 +71,8 @@ pub enum Ty {
     Array(Box<Ty>, u32),
     // [T]: two leaves, the address of the first element (`.ptr`) and their number (`.len`, i64)
     Slice(Box<Ty>),
+    // Vec<T>: three leaves, `.ptr`, `.len` and `.cap` (see list.rs)
+    List(Box<Ty>),
     // an enum (see matching.rs); one without values in any variant is a single integer of
     // this machine type
     Enum(usize, Option<ir::Type>),
@@ -558,6 +561,7 @@ impl Types {
         let mut t = t.clone();
         for step in path {
             t = match (step, &t) {
+                (Step::Field(f), Ty::List(_)) if f == "len" => Ty::I64,
                 (Step::Field(f), Ty::Struct(i)) => match self.structs[*i].fields.iter().find(|x| &x.name == f) {
                     Some(x) => x.ty.clone(),
                     None => return false,
@@ -577,7 +581,7 @@ impl Types {
             TypeAst::Named(n, _) => {
                 n == name || depth > 0 && self.aliases.get(n).is_some_and(|t| self.names_itself(t, name, depth - 1))
             }
-            TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) => self.names_itself(t, name, depth),
+            TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.names_itself(t, name, depth),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(|t| self.names_itself(t, name, depth)),
         }
     }
@@ -608,6 +612,7 @@ impl Types {
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve_any(inner)?)),
             TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), self.array_len(n)?),
             TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve(e)?)),
+            TypeAst::List(e) => Ty::List(Box::new(self.resolve(e)?)),
             TypeAst::Fn(ps, r) => {
                 let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
                 let r = match r {
@@ -653,6 +658,7 @@ impl Types {
             Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
             Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
             Ty::Slice(_) => (16, 8),
+            Ty::List(_) => (24, 8),
             Ty::Struct(i) => (self.structs[*i].size, self.structs[*i].align),
             Ty::Enum(i, _) => (self.enums[*i].size, self.enums[*i].align),
             Ty::Vec(_, n) => (*n as u32 * 4, *n as u32 * 4),
@@ -695,6 +701,8 @@ impl Types {
             }
         } else if let Ty::Slice(_) = t {
             out.extend([(base, types::I64), (base + 8, types::I64)]);
+        } else if let Ty::List(_) = t {
+            out.extend([(base, types::I64), (base + 8, types::I64), (base + 16, types::I64)]);
         } else if let Ty::Enum(i, _) = t {
             out.push((base, Self::scalar_ir(&self.tags[*i].ty).unwrap()));
             out.extend(self.enums[*i].slots.iter().map(|&(off, t)| (base + off, t)));
@@ -713,6 +721,7 @@ impl Types {
             Ty::Unit | Ty::Never | Ty::Void => 0,
             Ty::Vec(_, n) => *n as usize / 4,
             Ty::Slice(_) => 2,
+            Ty::List(_) => 3,
             Ty::Enum(i, None) => 1 + self.enums[*i].slots.len(),
             Ty::Array(e, n) => self.nleaves(e) * *n as usize,
             _ => 1,
@@ -741,6 +750,7 @@ impl Types {
             Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
             Ty::Array(e, n) => format!("[{}; {n}]", self.show(e)),
             Ty::Slice(e) => format!("[{}]", self.show(e)),
+            Ty::List(e) => format!("Vec<{}>", self.show(e)),
             Ty::FnPtr(ps, r) => {
                 let ps: Vec<String> = ps.iter().map(|p| self.show(p)).collect();
                 match **r {
@@ -909,6 +919,8 @@ struct Host {
     format: FuncId,
     alloc: FuncId,
     free: FuncId,
+    grow: FuncId,
+    same: FuncId,
     clock: FuncId,
     checks: Option<Checks>,
 }
@@ -981,10 +993,13 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_format", crate::rt::koto_format as *const u8);
     jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
+    jb.symbol("koto_grow", crate::rt::koto_grow as *const u8);
+    jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
     if opts.debug {
         jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
+        jb.symbol("koto_debug_grow", crate::rt::koto_debug_grow as *const u8);
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
         jb.symbol("koto_range_failed", crate::rt::koto_range_failed as *const u8);
@@ -1055,7 +1070,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         check_range: import(module, "koto_check_range", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
         heap: module.declare_data("koto_heap", Linkage::Import, false, false).unwrap(),
     });
-    let (alloc, free) = if opts.debug { ("koto_debug_alloc", "koto_debug_free") } else { ("koto_alloc", "koto_free") };
+    let (alloc, free, grow) = if opts.debug { ("koto_debug_alloc", "koto_debug_free", "koto_debug_grow") } else { ("koto_alloc", "koto_free", "koto_grow") };
     let host = Host {
         print_i64: import(module, "koto_print_i64", &[types::I64], &[]),
         print_u64: import(module, "koto_print_u64", &[types::I64], &[]),
@@ -1065,6 +1080,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         alloc: import(module, alloc, &[types::I64], &[ptr_ty]),
         free: import(module, free, &[ptr_ty], &[]),
         clock: import(module, "koto_clock", &[], &[types::F64]),
+        grow: import(module, grow, &[ptr_ty, types::I64, types::I64], &[ptr_ty]),
+        same: import(module, "koto_same", &[ptr_ty, ptr_ty, types::I64], &[types::I8]),
         checks,
     };
 
@@ -1356,6 +1373,11 @@ impl StaticImage<'_> {
                 self.relocs = true;
                 Ok(())
             }
+            (ExprKind::Str(s), Ty::Slice(t)) if **t == Ty::U8 => {
+                self.put(off + 8, &(s.len() as i64).to_le_bytes());
+                self.value(e, &Ty::Ptr(t.clone()), off)
+            }
+            (ExprKind::Variant(x), Ty::List(_)) if x.ty == "Vec" && x.name == "new" && x.fields.is_empty() => Ok(()),
             (ExprKind::Variant(x), _) => self.variant(x, ty, off, e.pos),
             (_, t) if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Enum(_, Some(_))) => {
                 match self.types.constant(e, ty)? {
@@ -1511,6 +1533,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let hint = match (want, got) {
                 (Ty::Slice(w), Ty::Array(g, _)) if w == g => " (`x[..]` is a slice of the whole array `x`)",
                 (Ty::Slice(w), Ty::Ptr(g)) if w == g => " (`p[0..n]` is a slice of `n` elements)",
+                (Ty::Slice(w), Ty::List(g)) if w == g => " (`v[..]` is a slice of the elements of a `Vec`)",
                 (Ty::Ptr(w), Ty::Slice(g)) if w == g => " (`s.ptr` is the pointer in a slice `s`)",
                 _ => "",
             };
@@ -1647,16 +1670,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if self.term {
                     return Ok(());
                 }
-                match &place {
-                    Place::Vars { mutable: false, name, .. } | Place::Lane { mutable: false, name, .. } => {
-                        return err(*pos, format!("cannot assign to `{name}`: declare it with `let mut`"));
-                    }
-                    Place::Val(_) => return err(target.pos, "cannot assign to a temporary value"),
-                    Place::Mem { ro: Some(name), .. } => {
-                        return err(*pos, format!("cannot assign to `{name}`: declare it with `{}`", self.how_mutable(name)));
-                    }
-                    _ => {}
-                }
+                self.assignable(&place, target.pos, *pos)?;
                 let pty = place.ty().clone();
                 let rhs = self.expr(value, Some(&pty))?;
                 if self.term {
@@ -1916,6 +1930,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.set_srcloc(outer);
     }
 
+    fn assignable(&self, place: &Place, at: Pos, pos: Pos) -> R<()> {
+        match place {
+            Place::Vars { mutable: false, name, .. } | Place::Lane { mutable: false, name, .. } => {
+                err(pos, format!("cannot assign to `{name}`: declare it with `let mut`"))
+            }
+            Place::Val(_) => err(at, "cannot assign to a temporary value"),
+            Place::Mem { ro: Some(name), .. } => err(pos, format!("cannot assign to `{name}`: declare it with `{}`", self.how_mutable(name))),
+            _ => Ok(()),
+        }
+    }
+
     // how to declare the immutable `name` to make it assignable
     fn how_mutable(&self, name: &str) -> &'static str {
         match self.lookup(name) {
@@ -1995,7 +2020,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return self.array_index(bp, *elem, n, idx);
                 }
                 let p = self.read(&bp);
-                let (Ty::Ptr(elem) | Ty::Slice(elem)) = &p.ty else {
+                let (Ty::Ptr(elem) | Ty::Slice(elem) | Ty::List(elem)) = &p.ty else {
                     return err(base.pos, format!("only pointers, arrays and slices can be indexed, found `{}`", self.show(&p.ty)));
                 };
                 let elem = (**elem).clone();
@@ -2009,7 +2034,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 let iv = self.widen(&i.ty, i.vals[0]);
                 let (size, _) = self.types.size_align(&elem);
-                if let Ty::Slice(_) = p.ty {
+                if let Ty::Slice(_) | Ty::List(_) = p.ty {
                     self.check_index(iv, p.vals[1], i.ty.is_unsigned(), idx.pos);
                 }
                 let byte = self.b.ins().imul_imm_s(iv, size as i64);
@@ -2027,7 +2052,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // is read, even in `&base.x` and `&base[i]`.
     fn base_place(&mut self, base: &Expr) -> R<Option<Place>> {
         let outer = self.address_only;
-        if outer && matches!(self.type_of(base), Some(Ty::Ptr(_) | Ty::Slice(_))) {
+        if outer && matches!(self.type_of(base), Some(Ty::Ptr(_) | Ty::Slice(_) | Ty::List(_))) {
             self.address_only = false;
         }
         let p = self.place(base);
@@ -2076,7 +2101,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 };
                 Elements { elem: *elem, addr, off, n: Some(n as i64), len: None, ro }
             }
-            Ty::Slice(elem) => {
+            Ty::Slice(elem) | Ty::List(elem) => {
                 let s = self.read(&bp);
                 Elements { elem: *elem, addr: s.vals[0], off: 0, n: None, len: Some(s.vals[1]), ro: None }
             }
@@ -2219,7 +2244,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `base.name`: a struct field or a vector lane; through a pointer, `p.x` means `p[0].x`
     fn field_place(&mut self, bp: Place, fname: &str, pos: Pos) -> R<Place> {
         let bp = match bp.ty() {
-            Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..) | Ty::Slice(_)) => self.follow(bp, pos),
+            Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..) | Ty::Slice(_) | Ty::List(_)) => self.follow(bp, pos),
             _ => bp,
         };
         if let Ty::Vec(_, n) = bp.ty() {
@@ -2227,6 +2252,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 return err(pos, format!("vector `{}` has no lane `{fname}` (lanes: x y z w or [k])", self.show(bp.ty())));
             };
             return Ok(self.lane_place(bp, k as u32));
+        }
+        if let Ty::List(_) = bp.ty() {
+            return self.list_field(bp, fname, pos);
         }
         if let Ty::Slice(elem) = bp.ty() {
             // read-only: a different slice is made with `s[a..b]`
@@ -2439,6 +2467,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let id = string_data(self.module, bytes);
                 let gv = self.module.declare_data_in_func(id, self.b.func);
                 let p = self.b.ins().symbol_value(types::I64, gv);
+                // where a `[u8]` is wanted: that address and the length
+                if let Some(t @ Ty::Slice(e)) = exp {
+                    if **e == Ty::U8 {
+                        let n = self.b.ins().iconst(types::I64, bytes.len() as i64);
+                        return Ok(V { ty: t.clone(), vals: vec![p, n] });
+                    }
+                }
                 Ok(V::one(Ty::Ptr(Box::new(Ty::U8)), p))
             }
             ExprKind::Bool(bv) => Ok(V::one(Ty::Bool, self.b.ins().iconst(types::I8, *bv as i64))),
@@ -2568,12 +2603,18 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 Ok(V { ty: Ty::Struct(si), vals })
             }
+            ExprKind::Variant(x) if x.ty == "Vec" && !self.types.enum_names.contains_key("Vec") => self.new_list(x, exp, e.pos),
             ExprKind::Variant(x) => self.variant_value(x, e.pos),
             ExprKind::Match(on, arms) => self.match_expr(on, arms, exp, e.pos),
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
             ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
             ExprKind::CallPtr(callee, args) => {
+                if let ExprKind::Field(base, m) = &callee.kind {
+                    if self.is_list(base) {
+                        return self.list_method(base, m, args, e.pos);
+                    }
+                }
                 // the pointer is evaluated first, then the arguments: `let f = callee; f(args)`
                 let f = val!(self, callee, None);
                 let name = match &callee.kind {
@@ -2757,17 +2798,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 };
                 match &t {
                     Ty::Struct(i) => types.structs[*i].fields.iter().find(|x| x.name == *f).map(|x| x.ty.clone()),
-                    Ty::Slice(e) if f == "ptr" => Some(Ty::Ptr(e.clone())),
-                    Ty::Slice(_) => Some(Ty::I64),
+                    Ty::Slice(e) | Ty::List(e) if f == "ptr" => Some(Ty::Ptr(e.clone())),
+                    Ty::Slice(_) | Ty::List(_) => Some(Ty::I64),
                     t => t.lane_ty(),
                 }
             }
             ExprKind::Index(b, _) => match self.type_of(b)? {
-                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => Some(*t),
+                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(*t),
                 t => t.lane_ty(),
             },
             ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
-                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) => Some(Ty::Slice(t)),
+                Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
                 _ => None,
             },
             ExprKind::AddrOf(x) => Some(Ty::Ptr(Box::new(self.type_of(x)?))),
@@ -2808,6 +2849,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 match t {
                     Some(t) if then.stmts.is_empty() => self.type_of(t),
                     _ => self.type_of(els.as_ref()?),
+                }
+            }
+            ExprKind::CallPtr(f, _) if matches!(&f.kind, ExprKind::Field(b, m) if m == "pop" && self.is_list(b)) => {
+                let ExprKind::Field(b, _) = &f.kind else { unreachable!() };
+                match self.type_of(b)? {
+                    Ty::List(t) => Some(*t),
+                    Ty::Ptr(l) => if let Ty::List(t) = *l { Some(*t) } else { None },
+                    _ => None,
                 }
             }
             ExprKind::CallPtr(f, _) => match self.type_of(f)? {
@@ -2870,6 +2919,25 @@ impl<'a, 'f> FnCx<'a, 'f> {
             self.enter(merge);
             return Ok(V::one(Ty::Bool, self.b.block_params(merge)[0]));
         }
+        // text: `s == "abc"`
+        if let (BinOp::Eq | BinOp::Ne, Some((s, text))) = (op, match (&l.kind, &r.kind) {
+            (_, ExprKind::Str(t)) => Some((l, t)),
+            (ExprKind::Str(t), _) => Some((r, t)),
+            _ => None,
+        }) {
+            match self.type_of(s) {
+                Some(Ty::Slice(e)) if *e == Ty::U8 => {
+                    let v = val!(self, s, None);
+                    let same = self.is_text(&v, text);
+                    let r = if op == BinOp::Eq { same } else { self.b.ins().bxor_imm_s(same, 1) };
+                    return Ok(V::one(Ty::Bool, r));
+                }
+                Some(Ty::Ptr(e)) if *e == Ty::U8 => {
+                    return err(pos, "this would compare addresses, not text: compare a `[u8]` (`p[0..n] == \"..\"`)");
+                }
+                _ => {}
+            }
+        }
         let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         // in `p + 1` where a `*void` is wanted, p keeps its own type: the 1 is scaled by it
         let exp = exp.filter(|t| !matches!(t, Ty::Ptr(_)));
@@ -2909,6 +2977,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if let Ty::Vec(..) = lv.ty {
             return self.vec_binop(op, lv, rv, pos);
         }
+        if let (Ty::Slice(_), BinOp::Eq | BinOp::Ne) = (&lv.ty, op) {
+            let same = self.same_slices(&lv, &rv, pos)?;
+            let r = if op == BinOp::Eq { same } else { self.b.ins().bxor_imm_s(same, 1) };
+            return Ok(V::one(Ty::Bool, r));
+        }
         let ty = lv.ty;
         let (Some(&a), Some(&b)) = (lv.vals.first(), rv.vals.first()) else {
             return err(pos, format!("{:?} is not defined for `{}`", op, self.show(&ty)));
@@ -2916,7 +2989,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if matches!(ty, Ty::Enum(_, None)) {
             return err(pos, format!("{:?} is not defined for `{}`, which has values (use `match`)", op, self.show(&ty)));
         }
-        if matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::Slice(_)) {
+        if matches!(ty, Ty::Struct(_) | Ty::Array(..) | Ty::Slice(_) | Ty::List(_)) {
             return err(pos, format!("{:?} is not defined for `{}` (write a function)", op, self.show(&ty)));
         }
         let ins = self.b.ins();
@@ -3321,7 +3394,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return self.vec_math(name, l, a, &args[1..], pos);
         }
         match name {
-            "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..)) => {
+            "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Slice(_)) => {
                 let (kind, v) = self.printable(&a, &format::PLAIN, args[0].pos)?;
                 let (desc, vals) = self.format_call(&[Piece::Value(format::PLAIN)], &[kind], &[v]);
                 self.call_host(self.host.print, &[desc, vals]);
@@ -3440,6 +3513,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 (true, x) if matches!(t, Ty::I64 | Ty::U64) => (b'x', x),
                 (true, x) => (b'x', self.b.ins().uextend(types::I64, x)),
             },
+            Ty::Slice(e) if **e == Ty::U8 && !spec.hex => {
+                let ss = self.spill(v);
+                (b't', self.b.ins().stack_addr(types::I64, ss, 0))
+            }
             _ if spec.hex && !matches!(v.ty, Ty::Ptr(_) | Ty::FnPtr(..)) => return bad("in hexadecimal"),
             Ty::F64 => (b'f', x.unwrap()),
             Ty::F32 => (b'f', self.b.ins().fpromote(types::F64, x.unwrap())),

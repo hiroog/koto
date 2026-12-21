@@ -408,8 +408,8 @@ fn slice_errors() {
         ("take(a[0.5..]);", "the ends of a slice must be integers, found `f64`"),
         ("let mut s = a[..]; s.len = 9;", "cannot assign to a temporary value"),
         ("print(a[..].size);", "a slice has `.ptr` and `.len`, no `size`"),
-        ("print(a[..] == a[..]);", "Eq is not defined for `[i32]` (write a function)"),
-        ("print(a[..]);", "cannot print `[i32]`"),
+        ("print(a[..] < a[..]);", "Lt is not defined for `[i32]` (write a function)"),
+        ("print(a[..]);", "cannot print `[i32]` (print its parts)"),
         ("abs_c(a[..]);", "argument of `abs_c`: expected `*i32`, found `[i32]` (`s.ptr` is the pointer in a slice `s`)"),
     ] {
         let e = compile_error(&d, &format!("const FIVE: i64 = 5;\nextern fn abs_c(p: *i32) -> i32;\nfn take(s: [i32]) {{}}\nfn main() {{ let a = [1i32, 2, 3, 4]; {line} }}"));
@@ -916,6 +916,87 @@ fn main() {
 "##, "106 1 1 2 2 3 3 3 33 1003 4 5 3 6 1 9 3 99 5 2 9 -8 11 121 1 1 1 2 3 3 3 4 5 0 1 98 87 65 1 98 1");
 }
 
+// `Vec<T>`, and text compared with `==` and `match`
+#[test]
+fn vec_and_text() {
+    numbers("vec_and_text", r##"
+struct P { x: f32, y: i64 }
+struct Lex { out: Vec<P>, names: Vec<[u8]>, n: i32 }
+enum Tree { Leaf(i64), Node(Vec<Tree>), Word([u8]) }
+static mut all: Vec<i32>;
+static mut made: Vec<u8> = Vec::new();
+static title: [u8] = "title";
+static words: [[u8]; 3] = ["a", "", "ccc"];
+fn fill(v: *Vec<i64>, n: i64) { for i in 0..n { v.push(i * i); } }
+fn total(s: [i64]) -> i64 { let mut t = 0; for x in s { t += x; } t }
+fn sum(t: *Tree) -> i64 { match t { Tree::Leaf(n) => n, Tree::Word("ten") => 10, Tree::Word(w) => w.len, Tree::Node(ts) => { let mut n = 0; for x in ts { n += sum(&x); } n } } }
+fn kind(s: [u8]) -> i32 {
+    match s {
+        "" => 0, "fn" => 1, "let" => 2, "if" => 3, "else" => 4, "while" => 5, "return" => 6, "continue" => 7, "constant1" => 8,
+        "a text that is longer than thirty-two bytes" => 9, "in" | "as" => 10, _ => -1,
+    }
+}
+fn cut(s: [u8]) -> i32 { kind(s[0..s.len - 1]) }
+fn make() -> Vec<i64> { let mut v: Vec<i64> = Vec::with_capacity(3); v.push(5); v }
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    print(v.len); print(v.cap); print(v.ptr as i64);
+    for i in 0..100 { v.push(i); }
+    print("{} {} {}", v.len, v.cap, total(v[..]));
+    let mut r: Vec<i64> = Vec::new(); fill(&r, 1000); print(total(r[..])); print(r[999]); print(r[10..13].len);
+    print(r.pop()); print(r.pop() + r.pop()); print(r.len); r[0] = 7; print(r[0]); r.len = 0; print(total(r[..])); r.push(r.cap); print(r[0]); free(r.ptr);
+    let mut l = Lex { .. };
+    for i in 0..9 { l.out.push(P { x: 1.5, y: i }); l.names.push("n"); } l.names.push("last");
+    let q = &l; q.out.push(P { x: 0.25, y: -1 }); print(q.out.len); print(l.out[9].x); print(l.names[9]); print("[{:6}] [{}]", l.names[0], l.names[9]);
+    l.out[2].y += 40; print(l.out[2].y);
+    for i in 0..20 { all.push(i as i32); made.push('a' + (i as u8)); } print(all[19]); print(made[..]); print(made[..] == "abcdefghijklmnopqrst");
+    let mut ts: Vec<Tree> = Vec::new(); ts.push(Tree::Leaf(5)); ts.push(Tree::Word("ten")); ts.push(Tree::Word("seven")); let mut top: Vec<Tree> = Vec::new(); top.push(Tree::Node(ts)); top.push(Tree::Leaf(1)); let t = Tree::Node(top); print(sum(&t));
+    let mut nested: Vec<Vec<i32>> = Vec::new(); for i in 0..3 { nested.push(Vec::new()); nested[i].push(i as i32); nested[i].push(3); } print(nested[2][0] + nested[1][1]);
+    let mut w = make(); w.push(w[0]); w.push(w.len); print(w[1] + w[2]); for mut x in w { x += 1; } print(w[0]);
+    let all_words: [[u8]; 18] = ["", "fn", "let", "if", "else", "while", "return", "continue", "constant1", "a text that is longer than thirty-two bytes", "in", "as", "ax", "whilf", "xhile", "constant2", "donstant1", "a text that is longer than thirty-two bytez"]; for s in all_words { print(kind(s)); }
+    print(cut("fnx")); print(title == "title"); print("titlf" == title); print(title != "titl"); print(words[2] == "ccc"); print(words[1] == words[1]); print(words[0] == words[2]);
+    let a = [1, 2, 3]; let b = [1, 2, 3]; print(a[..] == b[..]); print(a[0..2] == b[1..3]); print(a[..] != b[0..2]);
+    let s: [u8] = if a[0] == 1 { "yes" } else { "no" }; print(s); print("{}|{}|", s[1..3], words[1]);
+}
+"##, "0 0 0 100 128 4950 332833500 998001 3 998001 1990013 997 7 0 1024 10 0.25 last [n ] [last] 42 19 abcdefghijklmnopqrst 1 21 5 7 6 0 1 2 3 4 5 6 7 8 9 10 10 -1 -1 -1 -1 -1 -1 1 1 0 1 1 1 0 1 0 1 yes es||");
+}
+
+#[test]
+fn vec_and_text_errors() {
+    let d = dir("vec_and_text_errors");
+    for (line, message) in [
+        ("v.push(1);", "cannot assign to `v`: declare it with `let mut`"),
+        ("w[0].push(1.5);", "argument of `push`: expected `i32`, found `f64`"),
+        ("w.insert(1);", "a `Vec` has `.push(x)` and `.pop()`, no `.insert()`"),
+        ("let x = Vec::new();", "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"),
+        ("w.cap = 3;", "cannot assign to a temporary value"),
+        ("let a = v.size;", "a `Vec` has `.ptr`, `.len` and `.cap`, no `size`"),
+        ("let a: [i32] = v;", "initializer of `a`: expected `[i32]`, found `Vec<i32>` (`v[..]` is a slice of the elements of a `Vec`)"),
+        ("if v == v {}", "Eq is not defined for `Vec<i32>` (write a function)"),
+        ("if p == \"a\" {}", "this would compare addresses, not text: compare a `[u8]` (`p[0..n] == \"..\"`)"),
+        ("let a = [1.5]; if a[..] == a[..] {}", "slices of `f64` cannot be compared with `==` (write a function)"),
+        ("if s < s {}", "Lt is not defined for `[u8]` (write a function)"),
+        ("match s { \"a\" => {} }", "a `match` on `[u8]` needs an arm `_ => ..` for all other values"),
+        ("match s { \"a\" => {} \"a\" => {} _ => {} }", "never reached: the patterns above take all of its values"),
+        ("match s { 3 => {} _ => {} }", "a pattern cannot compare a `[u8]`: give it a name, and look at it in the arm"),
+    ] {
+        let e = compile_error(&d, &format!("fn f(p: *u8, s: [u8], v: Vec<i32>, w: *Vec<i32>) {{ {line} }} fn main() {{}}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+}
+
+#[test]
+fn debug_vec() {
+    for (k, (line, message)) in [
+        ("print(v[1]);", "index 1 is out of bounds: the length is 1"),
+        ("v.pop(); v.pop();", "index -1 is out of bounds: the length is 0"),
+        ("let p = &v[0]; for i in 0..20 { v.push(i); } print(p[0]);", "index 0 of memory that was freed (it had 8 elements)"),
+    ].into_iter().enumerate() {
+        let code = format!("fn main() {{\n    let mut v: Vec<i64> = Vec::new(); v.push(5);\n    {line}\n}}\n");
+        crash_with(&format!("debug_vec{k}"), &code, &["--debug"], 3, &format!("koto: {message}\n  at main (t.k:3)\n"));
+    }
+}
+
 // memory may hold a number that no variant has (zeroed memory: if none is 0)
 #[test]
 fn debug_match() {
@@ -971,7 +1052,7 @@ fn match_errors() {
         ("match n { 1 if n > 2 => {} _ => {} }", "a pattern has no condition: write an `if` in the arm"),
         ("match n { K::X => {} _ => {} }", "pattern: expected `i32`, found `K`"),
         ("match k { E::A(_) => {} _ => {} }", "pattern: expected `K`, found `E`"),
-        ("match 1.5 { 1.5 => {} _ => {} }", "`match` works on enums, integers and `bool`, found `f64`"),
+        ("match 1.5 { 1.5 => {} _ => {} }", "`match` works on enums, integers, `bool` and text (`[u8]`), found `f64`"),
         ("let a = E::A(1.5);", "value of `E::A`: expected `i32`, found `f64`"),
         ("let a = E::A;", "write `E::A(..)`: the variant has values"),
         ("let a = E::A(1, 2);", "`E::A` has 1 value(s), 2 given"),

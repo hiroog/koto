@@ -165,6 +165,7 @@ enum Pat {
     Any,
     Range(i128, i128),                 // integers and `bool`: first and last
     Variant(usize, Vec<(usize, Pat)>), // its number, and the values of it that matter
+    Text(Vec<u8>),                     // of a `[u8]`
     Or(Vec<(Pat, Pos)>),
 }
 
@@ -384,8 +385,8 @@ impl FnCx<'_, '_> {
             _ => place,
         };
         let ty = place.ty().clone();
-        if !(matches!(ty, Ty::Enum(..) | Ty::Bool) || ty.is_int()) {
-            return err(on.pos, format!("`match` works on enums, integers and `bool`, found `{}`", self.show(&ty)));
+        if !(matches!(ty, Ty::Enum(..) | Ty::Bool) || ty.is_int() || Self::is_bytes(&ty)) {
+            return err(on.pos, format!("`match` works on enums, integers, `bool` and text (`[u8]`), found `{}`", self.show(&ty)));
         }
 
         let (mut pats, mut names, mut marks) = (Vec::new(), Vec::new(), Vec::new());
@@ -462,6 +463,10 @@ impl FnCx<'_, '_> {
         Ok(V { ty, vals: self.b.block_params(merge).to_vec() })
     }
 
+    fn is_bytes(t: &Ty) -> bool {
+        matches!(t, Ty::Slice(e) if **e == Ty::U8)
+    }
+
     fn read_tag(&mut self, p: &Place) -> Value {
         match p {
             Place::Mem { ty: Ty::Enum(i, _), addr, off, .. } => {
@@ -516,6 +521,7 @@ impl FnCx<'_, '_> {
                 names.push(Named { name: n.clone(), mutable: *mutable, ty: ty.clone(), path: path.clone(), pos });
                 Pat::Any
             }
+            Pattern::Value(Expr { kind: ExprKind::Str(s), .. }) if Self::is_bytes(ty) => Pat::Text(s.clone()),
             Pattern::Value(e) => {
                 let x = constant(e)?;
                 match ty {
@@ -654,6 +660,7 @@ impl FnCx<'_, '_> {
         // the outcomes, in the order in which they are written, and one of the values of no outcome
         let mut ways: Vec<(Vec<(i128, i128)>, Vec<Row<'p>>, Facts)> = Vec::new();
         let mut others: Vec<Facts> = Vec::new();
+        let mut texts: Vec<&[u8]> = Vec::new();
         if let Ty::Enum(i, _) = ty {
             let mut seen = Vec::new();
             for (p, _) in looks.iter().flatten() {
@@ -666,6 +673,17 @@ impl FnCx<'_, '_> {
                 }
             }
             others.extend((0..self.types.tags[i].variants.len()).filter(|k| !seen.contains(k)).map(|k| with(Fact::Variant(i, k))));
+        } else if Self::is_bytes(&ty) {
+            for (p, _) in looks.iter().flatten() {
+                if let Pat::Text(s) = p {
+                    if !texts.contains(&&s[..]) {
+                        texts.push(s);
+                        let fact = Fact::Value(format!("\"{}\"", String::from_utf8_lossy(s)));
+                        ways.push((Vec::new(), left(&|p| matches!(p, Pat::Text(t) if t == s)), with(fact)));
+                    }
+                }
+            }
+            others.push(with(Fact::Value("_".into())));
         } else {
             // cut the numbers where a pattern starts or ends
             let ranges: Vec<(i128, i128)> = looks.iter().flatten().filter_map(|(p, _)| if let Pat::Range(lo, hi) = p { Some((*lo, *hi)) } else { None }).collect();
@@ -705,8 +723,10 @@ impl FnCx<'_, '_> {
         }
 
         let mut cases = Vec::new();
+        let mut blocks = Vec::new(); // of the texts
         for (ranges, rows, facts) in ways {
             let to = self.way(tree, rows, &known, facts);
+            blocks.push(to);
             cases.extend(ranges.into_iter().map(|(lo, hi)| Case { lo, hi, to }));
         }
         let rest = left(&|_| false);
@@ -719,7 +739,7 @@ impl FnCx<'_, '_> {
                 Some(self.way(tree, rest, &known, with(fact)))
             }
             (_, true) => None,
-            (_, false) if path.is_empty() && ty.is_int() => {
+            (_, false) if path.is_empty() && !matches!(ty, Ty::Enum(..) | Ty::Bool) => {
                 return err(tree.pos, format!("a `match` on `{}` needs an arm `_ => ..` for all other values", self.show(&ty)));
             }
             (_, false) => {
@@ -727,6 +747,12 @@ impl FnCx<'_, '_> {
                 None
             }
         };
+        if Self::is_bytes(&ty) {
+            let s = self.read(&place);
+            let cases: Vec<_> = texts.into_iter().zip(blocks).collect();
+            self.dispatch_text(&s, &cases, any.unwrap_or(tree.blocks[0])); // (or there is an error)
+            return Ok(());
+        }
         // Without `_` all values are handled, so what is not any of the others is the last.
         // With --debug the tag of an enum is checked: memory may hold anything.
         let invalid = (any.is_none() && self.host.checks.is_some() && ty != Ty::Bool).then(|| self.b.create_block());
@@ -830,6 +856,10 @@ impl FnCx<'_, '_> {
             Some(_) if looked => format!("{} {{ {}{} }}", info.name, parts.join(", "), if parts.len() < info.fields.len() { ", .." } else { "" }),
             _ => info.name.clone(),
         }
+    }
+
+    pub(super) fn dispatch_numbers(&mut self, x: Value, cases: Vec<(i128, ir::Block)>, default: ir::Block) {
+        self.dispatch(x, &Ty::I64, cases.into_iter().map(|(n, to)| Case { lo: n, hi: n, to }).collect(), default);
     }
 
     // Go to the block of the case that x is in. Four or more targets whose values lie close

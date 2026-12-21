@@ -131,6 +131,12 @@ pub extern "C" fn koto_debug_alloc(bytes: i64) -> *mut u8 {
     koto_alloc(bytes) // not checked; reports it if there is no memory at all
 }
 
+// Like koto_grow. The old block cannot be used any more, so a pointer into it is found.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_debug_grow(p: *mut u8, used: i64, bytes: i64) -> *mut u8 {
+    unsafe { moved(p, used, koto_debug_alloc(bytes), koto_debug_free) }
+}
+
 // the first of `n` granules in a row, from `from` on, that no block is using
 fn free_granules(from: usize, n: usize) -> Option<usize> {
     let mut run = 0;
