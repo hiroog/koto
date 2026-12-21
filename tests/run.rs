@@ -1093,6 +1093,12 @@ fn enum_errors() {
     }
 }
 
+#[test]
+fn count_names() {
+    expected_output("count_names.k", &[]);
+    expected_output("count_names.k", &["--debug", "--verify"]);
+}
+
 // `args()`: what follows `--` in a JIT run, the arguments of an exe
 #[test]
 fn arguments() {
