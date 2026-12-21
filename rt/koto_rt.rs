@@ -6,12 +6,21 @@
 // It uses only `core` and Win32 (kernel32): no Rust std, no C runtime calls.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetStdHandle(n: u32) -> *mut u8;
+    fn GetConsoleMode(h: *mut u8, mode: *mut u32) -> i32;
+    fn WriteConsoleW(h: *mut u8, text: *const u16, n: u32, written: *mut u32, reserved: *mut u8) -> i32;
     fn WriteFile(h: *mut u8, buf: *const u8, n: u32, written: *mut u32, overlapped: *mut u8) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, security: *mut u8, disposition: u32, flags: u32, template: *mut u8) -> *mut u8;
+    fn CloseHandle(h: *mut u8) -> i32;
+    fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, n: u32) -> u32;
+    fn IsDebuggerPresent() -> i32;
+    fn OutputDebugStringW(s: *const u16);
+    fn MultiByteToWideChar(codepage: u32, flags: u32, s: *const u8, n: i32, out: *mut u16, max: i32) -> i32;
     fn GetProcessHeap() -> *mut u8;
     fn HeapAlloc(heap: *mut u8, flags: u32, size: usize) -> *mut u8;
     fn HeapFree(heap: *mut u8, flags: u32, p: *mut u8) -> i32;
@@ -21,36 +30,196 @@ unsafe extern "system" {
 }
 
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 const HEAP_ZERO_MEMORY: u32 = 8;
 const ALLOC_ALIGN: usize = 64; // cache-line aligned allocations
 
-// a line of text on the stack (an f64 printed with `{}` can be ~330 characters)
-struct Line {
-    buf: [u8; 512],
-    len: usize,
+// ---------------------------------------------------------------- where text goes
+//
+// `print` writes to standard output, crash reports to standard error. Both also go to
+//  * the file named by the environment variable KOTO_LOG, if set (started anew by each run)
+//  * the debugger (OutputDebugString), if one is attached or there is nowhere else to
+//    write: a program built with --gui has no standard output unless it is redirected
+
+const BUF: usize = 512;
+
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    Output,
+    Error,
+    Memory { at: *mut u8, room: usize }, // `format`: the caller's buffer
 }
 
-impl Write for Line {
+// Collects text and passes it on in pieces of up to BUF bytes (so a line up to that long
+// is one write).
+struct Out {
+    buf: [u8; BUF],
+    len: usize,
+    to: To,
+    total: usize, // bytes stored by To::Memory
+}
+
+impl Write for Out {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let b = s.as_bytes();
-        if self.len + b.len() > self.buf.len() - 1 {
-            return Err(core::fmt::Error);
-        }
-        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
-        self.len += b.len();
+        self.bytes(s.as_bytes());
         Ok(())
     }
 }
 
-fn print_line(args: core::fmt::Arguments) {
-    let mut l = Line { buf: [0; 512], len: 0 };
-    let _ = l.write_fmt(args);
-    l.buf[l.len] = b'\n';
-    l.len += 1;
-    let mut written = 0u32;
-    unsafe {
-        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), l.buf.as_ptr(), l.len as u32, &mut written, core::ptr::null_mut());
+impl Out {
+    fn new(to: To) -> Out {
+        Out { buf: [0; BUF], len: 0, to, total: 0 }
     }
+
+    fn bytes(&mut self, mut b: &[u8]) {
+        while !b.is_empty() {
+            if self.len == BUF {
+                self.flush(false);
+            }
+            let n = b.len().min(BUF - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            self.len += n;
+            b = &b[n..];
+        }
+    }
+
+    // pass the text on; unless it is the end, a character that is not complete yet stays
+    fn flush(&mut self, end: bool) {
+        let n = if end { self.len } else { whole_chars(&self.buf[..self.len]) };
+        let text = &self.buf[..n];
+        match &mut self.to {
+            To::Memory { at, room } => {
+                // what does not fit is dropped, again without splitting a character
+                let fit = if n <= *room { n } else { whole_chars(&text[..*room]) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(text.as_ptr(), *at, fit);
+                    *at = at.add(fit);
+                }
+                *room = if fit == n { *room - fit } else { 0 };
+                self.total += fit;
+            }
+            to => {
+                let sent = send(if *to == To::Output { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE }, text);
+                if !sent || unsafe { IsDebuggerPresent() } != 0 {
+                    let mut w = [0u16; BUF + 1];
+                    wide(text, &mut w);
+                    unsafe { OutputDebugStringW(w.as_ptr()) };
+                }
+                if let Some(h) = log_file() {
+                    let mut written = 0;
+                    unsafe { WriteFile(h, text.as_ptr(), n as u32, &mut written, null_mut()) };
+                }
+            }
+        }
+        self.buf.copy_within(n..self.len, 0);
+        self.len -= n;
+    }
+
+    fn cstr(&mut self, mut s: *const u8) {
+        unsafe {
+            while *s != 0 {
+                self.bytes(core::slice::from_ref(&*s));
+                s = s.add(1);
+            }
+        }
+    }
+}
+
+// the length of `b` without a UTF-8 character that is cut off at its end
+fn whole_chars(b: &[u8]) -> usize {
+    for back in 1..=b.len().min(3) {
+        let c = b[b.len() - back];
+        if c >= 0xC0 {
+            let need = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 };
+            return if back < need { b.len() - back } else { b.len() };
+        }
+        if c < 0x80 {
+            break;
+        }
+    }
+    b.len()
+}
+
+// UTF-16 for Windows, NUL-terminated. koto strings are UTF-8; text that is not (from an
+// `...A` function of Windows) is taken to be in the system's code page.
+fn wide(b: &[u8], w: &mut [u16; BUF + 1]) -> usize {
+    const CP_UTF8: u32 = 65001;
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    if b.is_empty() {
+        return 0;
+    }
+    let mut to = |cp, flags| unsafe { MultiByteToWideChar(cp, flags, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), BUF as i32) };
+    let mut n = to(CP_UTF8, MB_ERR_INVALID_CHARS);
+    if n == 0 {
+        n = to(CP_ACP, 0);
+    }
+    w[n as usize] = 0;
+    n as usize
+}
+
+// Write to a standard handle: UTF-16 to a console (whatever its code page is), the bytes
+// themselves to a file or pipe. False if there is no such handle.
+fn send(which: u32, b: &[u8]) -> bool {
+    // the last handle seen to be no console, so that printing to a file asks only once
+    static NO_CONSOLE: AtomicUsize = AtomicUsize::new(0);
+    let (mut mode, mut written) = (0, 0);
+    unsafe {
+        let h = GetStdHandle(which);
+        if h.is_null() || h as isize == -1 {
+            return false;
+        }
+        if NO_CONSOLE.load(Ordering::Relaxed) != h as usize {
+            if GetConsoleMode(h, &mut mode) != 0 {
+                let mut w = [0u16; BUF + 1];
+                let n = wide(b, &mut w);
+                return WriteConsoleW(h, w.as_ptr(), n as u32, &mut written, null_mut()) != 0;
+            }
+            NO_CONSOLE.store(h as usize, Ordering::Relaxed);
+        }
+        WriteFile(h, b.as_ptr(), b.len() as u32, &mut written, null_mut()) != 0
+    }
+}
+
+// the file named by KOTO_LOG, opened when something is first written
+fn log_file() -> Option<*mut u8> {
+    const NONE: usize = usize::MAX; // also INVALID_HANDLE_VALUE
+    const FILE_APPEND_DATA: u32 = 4;
+    const SHARE_READ_WRITE: u32 = 3;
+    const CREATE_ALWAYS: u32 = 2;
+    static LOG: AtomicUsize = AtomicUsize::new(0); // 0: not looked up yet
+    static NAME: [u16; 9] = [b'K' as u16, b'O' as u16, b'T' as u16, b'O' as u16, b'_' as u16, b'L' as u16, b'O' as u16, b'G' as u16, 0];
+    let mut h = LOG.load(Ordering::Relaxed);
+    if h == 0 {
+        let mut path = [0u16; 520];
+        h = NONE;
+        unsafe {
+            let n = GetEnvironmentVariableW(NAME.as_ptr(), path.as_mut_ptr(), path.len() as u32) as usize;
+            if n > 0 && n < path.len() {
+                h = CreateFileW(path.as_ptr(), FILE_APPEND_DATA, SHARE_READ_WRITE, null_mut(), CREATE_ALWAYS, 0x80, null_mut()) as usize;
+            }
+            if let Err(first) = LOG.compare_exchange(0, h, Ordering::Relaxed, Ordering::Relaxed) {
+                if h != NONE {
+                    CloseHandle(h as *mut u8); // another thread was first
+                }
+                h = first;
+            } else if n > 0 && h == NONE {
+                let mut o = Out::new(To::Error);
+                o.bytes(b"koto: cannot open the file named by KOTO_LOG\n");
+                o.flush(true);
+            }
+        }
+    }
+    (h != NONE).then_some(h as *mut u8)
+}
+
+// ---------------------------------------------------------------- print, format
+
+fn print_line(args: core::fmt::Arguments) {
+    let mut o = Out::new(To::Output);
+    let _ = o.write_fmt(args);
+    o.bytes(b"\n");
+    o.flush(true);
 }
 
 #[unsafe(no_mangle)]
@@ -66,6 +235,82 @@ pub extern "C" fn koto_print_u64(v: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn koto_print_f64(v: f64) {
     print_line(format_args!("{v}"));
+}
+
+// Text and values as described by `desc`, which the compiler makes from the format string
+// (src/format.rs). `args` holds 8 bytes per value.
+unsafe fn write_desc(o: &mut Out, mut desc: *const u8, mut args: *const u64) {
+    unsafe {
+        loop {
+            match *desc {
+                0 => return,
+                // text: length (4 bytes), bytes
+                1 => {
+                    let n = (desc.add(1) as *const u32).read_unaligned() as usize;
+                    o.bytes(core::slice::from_raw_parts(desc.add(5), n));
+                    desc = desc.add(5 + n);
+                }
+                // a value: kind, zero-padded, width, digits after the point (255: as needed)
+                _ => {
+                    let (kind, zero, w, p) = (*desc.add(1), *desc.add(2) != 0, *desc.add(3) as usize, *desc.add(4) as usize);
+                    let v = *args;
+                    desc = desc.add(5);
+                    args = args.add(1);
+                    let _ = match (kind, zero) {
+                        (b'i', false) => write!(o, "{:w$}", v as i64),
+                        (b'i', true) => write!(o, "{:0w$}", v as i64),
+                        (b'u', false) => write!(o, "{v:w$}"),
+                        (b'u', true) => write!(o, "{v:0w$}"),
+                        (b'x', false) => write!(o, "{v:w$x}"),
+                        (b'x', true) => write!(o, "{v:0w$x}"),
+                        (b'p', _) => write!(o, "{v:#w$x}"),
+                        (b'f', false) if p == 255 => write!(o, "{:w$}", f64::from_bits(v)),
+                        (b'f', true) if p == 255 => write!(o, "{:0w$}", f64::from_bits(v)),
+                        (b'f', false) => write!(o, "{:w$.p$}", f64::from_bits(v)),
+                        (b'f', true) => write!(o, "{:0w$.p$}", f64::from_bits(v)),
+                        _ => {
+                            // a NUL-terminated string, padded on the right
+                            let s = if v == 0 { c"null".as_ptr() as *const u8 } else { v as *const u8 };
+                            o.cstr(s);
+                            let (mut chars, mut c) = (0, s);
+                            while w > 0 && *c != 0 {
+                                chars += (*c & 0xC0 != 0x80) as usize; // of UTF-8, count first bytes
+                                c = c.add(1);
+                            }
+                            for _ in chars..w {
+                                o.bytes(b" ");
+                            }
+                            Ok(())
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_print(desc: *const u8, args: *const u64) {
+    let mut o = Out::new(To::Output);
+    unsafe { write_desc(&mut o, desc, args) };
+    o.bytes(b"\n");
+    o.flush(true);
+}
+
+// Into a buffer of `size` bytes, always NUL-terminated (if it has any room at all); returns
+// the length of the text stored, without the NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_format(buf: *mut u8, size: i64, desc: *const u8, args: *const u64) -> i64 {
+    if size <= 0 {
+        return 0;
+    }
+    let mut o = Out::new(To::Memory { at: buf, room: size as usize - 1 });
+    unsafe {
+        write_desc(&mut o, desc, args);
+        o.flush(true);
+        *buf.add(o.total) = 0;
+    }
+    o.total as i64
 }
 
 // zeroed, 64-byte aligned; the pointer HeapAlloc returned is kept just below the block

@@ -21,6 +21,7 @@ use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, L
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ast::*;
+use crate::format::{self, Piece, Spec};
 use crate::lexer::{err, CompileError, Pos};
 
 type R<T> = Result<T, CompileError>;
@@ -762,6 +763,8 @@ struct Host {
     print_i64: FuncId,
     print_u64: FuncId,
     print_f64: FuncId,
+    print: FuncId,
+    format: FuncId,
     alloc: FuncId,
     free: FuncId,
     clock: FuncId,
@@ -816,6 +819,8 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_print_i64", crate::rt::koto_print_i64 as *const u8);
     jb.symbol("koto_print_u64", crate::rt::koto_print_u64 as *const u8);
     jb.symbol("koto_print_f64", crate::rt::koto_print_f64 as *const u8);
+    jb.symbol("koto_print", crate::rt::koto_print as *const u8);
+    jb.symbol("koto_format", crate::rt::koto_format as *const u8);
     jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
@@ -867,6 +872,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         print_i64: import(module, "koto_print_i64", &[types::I64], &[]),
         print_u64: import(module, "koto_print_u64", &[types::I64], &[]),
         print_f64: import(module, "koto_print_f64", &[types::F64], &[]),
+        print: import(module, "koto_print", &[ptr_ty, ptr_ty], &[]),
+        format: import(module, "koto_format", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I64]),
         alloc: import(module, "koto_alloc", &[types::I64], &[ptr_ty]),
         free: import(module, "koto_free", &[ptr_ty], &[]),
         clock: import(module, "koto_clock", &[], &[types::F64]),
@@ -2206,6 +2213,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
                     "splat" => named,
                     "clock" => Some(Ty::F64),
+                    "format" => Some(Ty::I64),
                     "any" | "all" => Some(Ty::Bool),
                     "hsum" => arg(0)?.lane_ty(),
                     "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
@@ -2613,6 +2621,35 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(V::one(it.clone(), self.b.ins().iconst(Types::scalar_ir(&it).unwrap(), size as i64)));
         }
 
+        // print("text {} ..", values..): a literal is always a format string
+        if name == "print" && type_arg.is_none() && !args.is_empty() {
+            if let ExprKind::Str(_) = args[0].kind {
+                let Some((desc, vals)) = self.formatted(args, pos)? else { return Ok(V::never()) };
+                self.call_host(self.host.print, &[desc, vals]);
+                return Ok(V::unit());
+            }
+            if args.len() > 1 {
+                return err(args[0].pos, "to print several values, start with a format string: `print(\"{} {}\", a, b)`");
+            }
+        }
+        if name == "format" && type_arg.is_none() {
+            // format(buf, size, "text {} ..", values..): the same into memory
+            if !matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) {
+                return err(pos, "write `format(buffer, size, \"text {}\", values..)`: the third argument is a string literal");
+            }
+            let bytes = Ty::Ptr(Box::new(Ty::U8));
+            let buf = val!(self, &args[0], Some(&bytes));
+            self.expect_ty(args[0].pos, &bytes, &buf.ty, "buffer of `format`")?;
+            let size = val!(self, &args[1], Some(&Ty::I64));
+            if !size.ty.is_int() {
+                return err(args[1].pos, format!("buffer size must be an integer, found `{}`", self.show(&size.ty)));
+            }
+            let size = self.widen(&size.ty, size.vals[0]);
+            let Some((desc, vals)) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
+            let n = self.call_host(self.host.format, &[buf.vals[0], size, desc, vals]).unwrap();
+            return Ok(V::one(Ty::I64, n));
+        }
+
         // builtins
         let nargs = match name {
             "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" => 1,
@@ -2654,6 +2691,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return self.vec_math(name, l, a, &args[1..], pos);
         }
         match name {
+            "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..)) => {
+                let (kind, v) = self.printable(&a, &format::PLAIN, args[0].pos)?;
+                let (desc, vals) = self.format_call(&[Piece::Value(format::PLAIN)], &[kind], &[v]);
+                self.call_host(self.host.print, &[desc, vals]);
+                Ok(V::unit())
+            }
             "print" => {
                 let x = match &ty {
                     Ty::I64 | Ty::U64 => x.unwrap(),
@@ -2711,6 +2754,69 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(V::one(ty, r))
             }
         }
+    }
+
+    // ------------------------------------------------------------ print, format
+
+    // `args[0]` is a format string literal, the rest its values. Returns what the runtime
+    // takes: the description of the text and the address of the values (None: diverged).
+    fn formatted(&mut self, args: &[Expr], pos: Pos) -> R<Option<(Value, Value)>> {
+        let ExprKind::Str(text) = &args[0].kind else { unreachable!() };
+        let pieces = format::parse(text, args[0].pos)?;
+        let specs: Vec<&Spec> = pieces.iter().filter_map(|p| if let Piece::Value(s) = p { Some(s) } else { None }).collect();
+        if specs.len() != args.len() - 1 {
+            return err(pos, format!("the format string has {} `{{}}`, but {} value(s) are given", specs.len(), args.len() - 1));
+        }
+        let (mut kinds, mut vals) = (Vec::new(), Vec::new());
+        for (a, s) in args[1..].iter().zip(specs) {
+            let v = self.expr(a, None)?;
+            if self.term {
+                return Ok(None);
+            }
+            let (k, x) = self.printable(&v, s, a.pos)?;
+            kinds.push(k);
+            vals.push(x);
+        }
+        Ok(Some(self.format_call(&pieces, &kinds, &vals)))
+    }
+
+    fn format_call(&mut self, pieces: &[Piece], kinds: &[u8], vals: &[Value]) -> (Value, Value) {
+        let id = string_data(self.module, &format::encode(pieces, kinds));
+        let gv = self.module.declare_data_in_func(id, self.b.func);
+        let desc = self.b.ins().symbol_value(types::I64, gv);
+        if vals.is_empty() {
+            return (desc, self.b.ins().iconst(types::I64, 0));
+        }
+        let ss = self.slot(vals.len() as u32 * 8, 8);
+        for (k, &v) in vals.iter().enumerate() {
+            self.b.ins().stack_store(types::I64, v, ss, k as i32 * 8);
+        }
+        (desc, self.b.ins().stack_addr(types::I64, ss, 0))
+    }
+
+    // how the runtime shows a value (see write_desc in koto_rt.rs), and its 8 bytes
+    fn printable(&mut self, v: &V, spec: &Spec, pos: Pos) -> R<(u8, Value)> {
+        let x = v.vals.first().copied();
+        let bad = |what: &str| err(pos, format!("cannot print `{}` {what}", self.types.show(&v.ty)));
+        if spec.decimals.is_some() && !v.ty.is_float() {
+            return bad("with a number of decimals (`.N`)");
+        }
+        Ok(match &v.ty {
+            t if t.is_int() || *t == Ty::Bool => match (spec.hex, x.unwrap()) {
+                (false, x) if *t == Ty::Bool => (b'i', self.b.ins().uextend(types::I64, x)),
+                (false, x) => (if t.is_unsigned() { b'u' } else { b'i' }, self.widen(t, x)),
+                // the bits of the value's own width: -1i32 is ffffffff
+                (true, x) if matches!(t, Ty::I64 | Ty::U64) => (b'x', x),
+                (true, x) => (b'x', self.b.ins().uextend(types::I64, x)),
+            },
+            _ if spec.hex && !matches!(v.ty, Ty::Ptr(_) | Ty::FnPtr(..)) => return bad("in hexadecimal"),
+            Ty::F64 => (b'f', x.unwrap()),
+            Ty::F32 => (b'f', self.b.ins().fpromote(types::F64, x.unwrap())),
+            Ty::Ptr(_) | Ty::FnPtr(..) if spec.hex => (b'x', x.unwrap()),
+            Ty::Ptr(t) if **t == Ty::U8 => (b's', x.unwrap()),
+            Ty::Ptr(_) | Ty::FnPtr(..) => (b'p', x.unwrap()),
+            _ => return bad("(print its parts)"),
+        })
     }
 
     // ------------------------------------------------------------ SIMD helpers

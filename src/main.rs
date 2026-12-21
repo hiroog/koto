@@ -1,5 +1,6 @@
 mod ast;
 mod codegen;
+mod format;
 mod lexer;
 mod link;
 mod parser;
