@@ -887,7 +887,6 @@ pub struct Options {
     pub print_clif: bool,
     pub print_asm: bool,
     pub debug: bool,  // check indices (rt/bounds.rs)
-    pub file: String, // the source file, as crash reports name it
 }
 
 pub struct Stats {
@@ -1091,7 +1090,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut sigs = Vec::new();
     for f in &prog.fns {
         if fns.contains_key(&f.name) {
-            return err(f.pos, format!("function `{}` defined twice", f.name));
+            let first = prog.fns.iter().find(|g| g.name == f.name).unwrap().pos;
+            let first = if first.file == f.pos.file { String::new() } else { format!(" (first in {}:{})", prog.files[first.file as usize].path, first.line) };
+            return err(f.pos, format!("function `{}` defined twice{first}", f.name));
         }
         let params: Vec<Ty> = f.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
         let ret = match &f.ret {
@@ -1234,8 +1235,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         module.clear_context(&mut ctx);
     }
 
-    let table: Vec<_> = prog.fns.iter().enumerate().map(|(k, f)| (f.name.as_str(), f.pos.line, has_code.get(&k).map(|&c| &codes[c]))).collect();
-    let debug = debug::define_table(module, &opts.file, &table);
+    let table: Vec<_> = prog.fns.iter().enumerate().map(|(k, f)| (f.name.as_str(), prog.line(f.pos), has_code.get(&k).map(|&c| &codes[c]))).collect();
+    let debug = debug::define_table(module, &prog.files, &table);
 
     if c_entry {
         // int main(int argc, char **argv) { koto_start(table); [koto_debug_start();] return (int)koto_main(); }
@@ -1636,7 +1637,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // the source line of the code that follows, for crash reports; returns the previous one
     fn at_line(&mut self, pos: Pos) -> SourceLoc {
         let old = self.b.srcloc();
-        self.b.set_srcloc(SourceLoc::new(pos.line));
+        self.b.set_srcloc(SourceLoc::new(self.prog.line(pos)));
         old
     }
 

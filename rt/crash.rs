@@ -46,12 +46,19 @@ struct ExceptionPointers {
     context: *const Context,
 }
 
-// The table the compiler writes. `name`, `lines` and `file` are offsets from its start.
+// The table the compiler writes. `name` and `lines` are offsets from its start. Lines are
+// counted through all source files.
 #[repr(C)]
 struct DebugInfo {
     nfns: u32,
-    file: u32,
-    // followed by nfns × DebugFn
+    nfiles: u32,
+    // followed by nfns × DebugFn, nfiles × DebugFile
+}
+
+#[repr(C)]
+struct DebugFile {
+    before: u32, // the number of lines in the files before this one
+    name: u32,
 }
 
 #[repr(C)]
@@ -207,6 +214,16 @@ fn functions() -> &'static [DebugFn] {
     }
 }
 
+// the source file with this line
+fn file_of(line: u32) -> &'static DebugFile {
+    let fns = functions();
+    let files = unsafe {
+        let n = (*(INFO.load(Ordering::Relaxed) as *const DebugInfo)).nfiles as usize;
+        core::slice::from_raw_parts(fns.as_ptr().add(fns.len()) as *const DebugFile, n)
+    };
+    files.iter().rfind(|f| f.before < line).unwrap_or(&files[0])
+}
+
 // the koto function and line of a code address
 unsafe fn find(pc: u64) -> Option<At> {
     let pc = pc as usize;
@@ -330,19 +347,18 @@ unsafe fn place(o: &mut Out, at: &At) {
             f = g;
         }
     }
-    unsafe {
-        o.bytes(b"  at ");
-        o.cstr(text(f.name));
-        o.bytes(b" (");
-        o.cstr(text((*(base as *const DebugInfo)).file));
-        o.bytes(b":");
-        o.uint(at.line as u64, 10);
-        if f.name != at.func.name {
-            o.bytes(b", inline in ");
-            o.cstr(text(at.func.name));
-        }
-        o.bytes(b")\n");
+    let file = file_of(at.line);
+    o.bytes(b"  at ");
+    o.cstr(text(f.name));
+    o.bytes(b" (");
+    o.cstr(text(file.name));
+    o.bytes(b":");
+    o.uint((at.line - file.before) as u64, 10);
+    if f.name != at.func.name {
+        o.bytes(b", inline in ");
+        o.cstr(text(at.func.name));
     }
+    o.bytes(b")\n");
 }
 
 impl Out {

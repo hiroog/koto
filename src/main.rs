@@ -32,40 +32,46 @@ fn beside(program: &str, file: &str) -> PathBuf {
     Path::new(program).with_file_name("").join(file)
 }
 
-// Add the declarations of the files that the program uses. They come first, so that a name
-// defined twice is reported in the program. `binding`: without those that `koto bind` writes.
-fn load_uses(path: &str, prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
-    let mut all = ast::Program::default();
-    for (k, u) in prog.uses.iter().enumerate() {
-        if binding && !u.headers.is_empty() {
-            continue;
-        }
-        let file = beside(path, &u.path);
-        let src = std::fs::read_to_string(&file).or_else(|e| {
-            let hint = if u.headers.is_empty() { String::new() } else { format!(" (`koto bind {path}` writes it)") };
-            lexer::err(u.pos, format!("cannot read {}: {e}{hint}", file.display()))
-        })?;
-        let mut p = parser::Parser::new(lexer::lex(&src, k as u32 + 1)?).program()?;
-        if let Some(pos) = p.fns.first().map(|f| f.pos).or(p.uses.first().map(|u| u.pos)) {
-            return lexer::err(pos, "a file that is used can only hold `struct`, `enum`, `type`, `const`, `static` and `extern .. ;`");
-        }
-        all.types.append(&mut p.types);
-        all.consts.append(&mut p.consts);
-        all.statics.append(&mut p.statics);
-        all.structs.append(&mut p.structs);
-        all.enums.append(&mut p.enums);
-        all.externs.append(&mut p.externs);
+// Read the files that the program uses, and those that they use, each once. What they hold
+// comes first, so that a name defined twice is reported in the program. `binding`: without
+// the file that `koto bind` is about to write.
+fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
+    // a file is the same file however its path is written
+    let key = |p: &Path| std::path::absolute(p).unwrap_or(p.into()).to_string_lossy().to_lowercase();
+    let mut seen = vec![key(Path::new(&prog.files[0].path))];
+    if binding {
+        seen.extend(prog.uses.iter().filter(|u| !u.headers.is_empty()).map(|u| key(&beside(&prog.files[0].path, &u.path))));
     }
-    all.types.append(&mut prog.types);
-    all.consts.append(&mut prog.consts);
-    all.statics.append(&mut prog.statics);
-    all.structs.append(&mut prog.structs);
-    all.enums.append(&mut prog.enums);
-    all.externs.append(&mut prog.externs);
-    all.fns = std::mem::take(&mut prog.fns);
+
+    fn load(uses: &[ast::UseDef], all: &mut ast::Program, seen: &mut Vec<String>, key: &dyn Fn(&Path) -> String) -> Result<(), lexer::CompileError> {
+        for u in uses {
+            let user = all.files[u.pos.file as usize].path.clone();
+            let file = beside(&user, &u.path);
+            if seen.contains(&key(&file)) {
+                continue;
+            }
+            seen.push(key(&file));
+            let src = std::fs::read_to_string(&file).or_else(|e| {
+                let hint = if u.headers.is_empty() { String::new() } else { format!(" (`koto bind {user}` writes it)") };
+                lexer::err(u.pos, format!("cannot read {}: {e}{hint}", file.display()))
+            })?;
+            let n = all.files.len() as u32;
+            all.add_file(file.display().to_string(), &src);
+            let mut p = parser::Parser::new(lexer::lex(&src, n)?).program()?;
+            if let Some(f) = p.fns.iter().find(|f| f.name == "main") {
+                return lexer::err(f.pos, "`main` belongs in the program, not in a file that it uses");
+            }
+            load(&p.uses, all, seen, key)?;
+            all.append(&mut p);
+        }
+        Ok(())
+    }
+    let mut all = ast::Program { files: std::mem::take(&mut prog.files), ..Default::default() };
+    let done = load(&prog.uses, &mut all, &mut seen, &key);
+    all.append(prog);
     all.uses = std::mem::take(&mut prog.uses);
     *prog = all;
-    Ok(())
+    done
 }
 
 fn main() {
@@ -98,7 +104,6 @@ fn main() {
         print_clif: flag("--clif"),
         print_asm: flag("--asm"),
         debug: flag("--debug"),
-        file: path.to_string(),
     };
     let time = flag("--time");
     let linker = if flag("--linker=lld") { link::Linker::Lld } else { link::Linker::Msvc };
@@ -110,11 +115,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let fail = |e: lexer::CompileError, used: &[String]| -> ! {
-        let file = match e.pos.file {
-            0 => path.to_string(),
-            n => beside(path, &used[n as usize - 1]).display().to_string(),
-        };
+    let fail = |e: lexer::CompileError, files: &[ast::SourceFile]| -> ! {
+        let file = files.get(e.pos.file as usize).map_or(path, |f| &f.path);
         eprintln!("{file}:{}:{}: error: {}", e.pos.line, e.pos.col, e.msg);
         std::process::exit(1);
     };
@@ -123,19 +125,19 @@ fn main() {
     let t0 = Instant::now();
     let toks = lexer::lex(&src, 0).unwrap_or_else(|e| fail(e, &[]));
     let mut prog = parser::Parser::new(toks).program().unwrap_or_else(|e| fail(e, &[]));
-    let names: Vec<String> = prog.uses.iter().map(|u| u.path.clone()).collect();
+    prog.add_file(path.to_string(), &src);
     if cmd == "bind" {
-        bind::run(path, &mut prog).unwrap_or_else(|e| fail(e, &names));
+        bind::run(path, &mut prog).unwrap_or_else(|e| fail(e, &prog.files));
         return;
     }
-    load_uses(path, &mut prog, false).unwrap_or_else(|e| fail(e, &names));
+    load_uses(&mut prog, false).unwrap_or_else(|e| fail(e, &prog.files));
     // a name that is not there may only be missing from what `koto bind` wrote
     let bound = prog.uses.iter().any(|u| !u.headers.is_empty());
     let fail = |mut e: lexer::CompileError| -> ! {
         if bound && e.msg.starts_with("unknown ") {
             e.msg += &format!(" (if a C header declares it, run `koto bind {path}`)");
         }
-        fail(e, &names)
+        fail(e, &prog.files)
     };
     let t1 = Instant::now();
 

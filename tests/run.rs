@@ -625,6 +625,9 @@ fn declaration_errors() {
     let d = dir("declaration_errors");
     source(&d, "broken.k", "const A = 1;\nstruct S { x: Nothing }\n");
     source(&d, "function.k", "fn f() {}\n");
+    source(&d, "wrong.k", "fn g() -> i32 {\n    1.5 }\n");
+    source(&d, "has_main.k", "fn main() {}\n");
+    source(&d, "uses_missing.k", "\nuse \"missing.k\";\n");
     for (code, message) in [
         ("struct X;\nfn main() { let x = X { .. }; }", "X"),
         ("struct X;\nfn f(x: X) {}\nfn main() {}", "only the name of `X` is known"),
@@ -635,7 +638,11 @@ fn declaration_errors() {
         ("const T = true;\nfn main() {}", "write the type: `const T: bool = ..`"),
         ("const BIG = 300;\nfn main() { let x: u8 = BIG; }", "error.k:2:"),
         ("use \"broken.k\";\nfn main() {}", "broken.k:2:"),
-        ("use \"function.k\";\nfn main() {}", "function.k:1:"),
+        ("use \"function.k\";\nfn f() {}\nfn main() {}", "error.k:2:1: error: function `f` defined twice (first in "),
+        ("use \"function.k\";\nfn main() { f(1); }", "error.k:2:"),
+        ("use \"wrong.k\";\nfn main() {}", "wrong.k:2:"),
+        ("use \"has_main.k\";\nfn main() {}", "has_main.k:1:1: error: `main` belongs in the program"),
+        ("use \"uses_missing.k\";\nfn main() {}", "uses_missing.k:2:"),
         ("use \"missing.k\";\nfn main() {}", "error.k:1:"),
         ("use \"missing.k\" from \"a.h\";\nfn main() {}", "koto bind"),
     ] {
@@ -1124,4 +1131,44 @@ fn arguments() {
     assert_eq!(output(command(Path::new(KOTO)).arg("build").arg(&src).args(["--", "a"])).status.code(), Some(2));
     let e = compile_error(&d, "fn main() { args(1); }");
     assert!(e.trim_end().ends_with("error: `args` takes 0 argument(s), 1 given"), "{e}");
+}
+
+// functions in other files, which use files themselves: each is read once, and crash
+// reports name the file and line of every function, also of an `inline fn`
+#[test]
+fn functions_of_used_files() {
+    let d = dir("used_files");
+    std::fs::create_dir_all(d.join("lib")).unwrap();
+    source(&d.join("lib"), "deep.k", "use \"../base.k\";\nuse \"../t.k\";\ninline fn read(p: *i32) -> i32 { TWO *\n    p[0] }\nfn deep(p: *i32) -> i32 { read(p) + 1 }");
+    source(&d, "base.k", "const TWO: i32 = 2;\nstatic mut calls: i32;\n\n\nfn called() { calls += 1; }\nfn at(s: [i32], i: i64) -> i32 { s[i] }\n");
+    let main = |last: &str| format!("use \"lib/deep.k\"; use \"LIB/../base.k\";\nfn main() {{\n    let a = [20i32, 21];\n    called(); called(); print(calls); print(deep(&a[0]));\n    {last}\n}}\n");
+    let src = source(&d, "t.k", &main("print(at(a[..], 1));"));
+    for flags in [&[][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stdout), "2\n41\n21\n", "{}", text(&o.stderr));
+        }
+    }
+    let report = |last: &str, flags: &[&str], want: &[&str]| {
+        let src = source(&d, "t.k", &main(last));
+        for o in both_with(&src, &d, flags) {
+            let e = text(&o.stderr).replace('/', "\\").replace(&(d.display().to_string().replace('/', "\\") + "\\"), "");
+            assert_eq!(e.lines().skip(1).collect::<Vec<_>>(), want, "{e}");
+        }
+    };
+    report("print(deep(null));", &[], &["  at read (lib\\deep.k:4, inline in deep)", "  at main (t.k:5)"]);
+    report("print(at(a[..], 2));", &["--debug"], &["  at at (lib\\..\\base.k:6)", "  at main (t.k:5)"]);
+}
+
+// `koto bind` also declares what the functions of used files need
+#[test]
+fn bind_for_used_files() {
+    let d = dir("bind_used");
+    source(&d, "test.h", "#include <stdlib.h>\n");
+    source(&d, "lib.k", "use \"decls.k\" from \"test.h\";\nfn size(x: i32) -> i32 { labs(x) }\n");
+    let src = source(&d, "t.k", "use \"decls.k\" from \"test.h\";\nuse \"lib.k\";\nfn main() { print(size(-3) + abs_of(-4)); }\nfn abs_of(x: i32) -> i32 { atoi(\"4\") }\n");
+    let o = output(command(Path::new(KOTO)).arg("bind").arg(&src));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    for o in both(&src, &d) {
+        assert_eq!(text(&o.stdout), "7\n", "{}", text(&o.stderr));
+    }
 }

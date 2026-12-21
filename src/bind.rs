@@ -17,7 +17,7 @@ use std::path::Path;
 
 pub fn run(path: &str, prog: &mut Program) -> Result<(), CompileError> {
     let start = std::time::Instant::now();
-    crate::load_uses(path, prog, true)?;
+    crate::load_uses(prog, true)?;
     let mut from = prog.uses.iter().filter(|u| !u.headers.is_empty());
     let Some(u) = from.next() else {
         return err(Pos { line: 1, col: 1, file: 0 }, "nothing to bind: write `use \"decls.k\" from \"windows.h\";` with the C headers");
@@ -57,7 +57,7 @@ pub fn run(path: &str, prog: &mut Program) -> Result<(), CompileError> {
     }
     eprintln!("[koto bind] {}: {n} declarations, {} lines | {:.0} ms", file.display(), out.lines().count(), start.elapsed().as_secs_f64() * 1000.0);
     for (pos, m) in &problems {
-        eprintln!("{path}:{}:{}: not declared: {m}", pos.line, pos.col);
+        eprintln!("{}:{}:{}: not declared: {m}", prog.files[pos.file as usize].path, pos.line, pos.col);
     }
     if !problems.is_empty() {
         std::process::exit(1);

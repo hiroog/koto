@@ -3,6 +3,7 @@
 //  * a table of functions, their machine code and the source line of every part of it
 //  * unwind information, with which Windows (and debuggers) find the caller of a function:
 //    .pdata/.xdata sections in an object file, RtlAddFunctionTable for the JIT
+use crate::ast::SourceFile;
 use cranelift_codegen::ir::TrapCode;
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_codegen::isa::TargetIsa;
@@ -58,11 +59,12 @@ fn varint(out: &mut Vec<u8>, mut v: u32) {
     out.push(v as u8);
 }
 
-// `fns`: name, line, and the code of those that have any (an `inline fn` has none)
-pub fn define_table(module: &mut dyn Module, file: &str, fns: &[(&str, u32, Option<&Code>)]) -> DataId {
+// `fns`: name, line (counted through all files), and the code of those that have any (an `inline fn` has none)
+pub fn define_table(module: &mut dyn Module, files: &[SourceFile], fns: &[(&str, u32, Option<&Code>)]) -> DataId {
     const HEADER: usize = 8;
     const ENTRY: usize = 24;
-    let mut b = vec![0u8; HEADER + ENTRY * fns.len()];
+    let list = HEADER + ENTRY * fns.len();
+    let mut b = vec![0u8; list + 8 * files.len()];
     let mut desc = DataDescription::new();
     desc.set_align(8);
     fn put(b: &mut [u8], at: usize, v: u32) {
@@ -75,8 +77,12 @@ pub fn define_table(module: &mut dyn Module, file: &str, fns: &[(&str, u32, Opti
         at
     };
     put(&mut b, 0, fns.len() as u32);
-    let at = text(&mut b, file);
-    put(&mut b, 4, at);
+    put(&mut b, 4, files.len() as u32);
+    for (k, f) in files.iter().enumerate() {
+        put(&mut b, list + 8 * k, f.before);
+        let at = text(&mut b, &f.path);
+        put(&mut b, list + 8 * k + 4, at);
+    }
     for (k, (name, line, code)) in fns.iter().enumerate() {
         let e = HEADER + ENTRY * k;
         put(&mut b, e + 12, *line);

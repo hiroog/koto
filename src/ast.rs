@@ -104,7 +104,16 @@ pub struct TypeDef {
     pub pos: Pos,
 }
 
-// `use "file.k";`: the declarations in a file next to this one. `from "a.h", ..`: `koto bind`
+// Lines are counted through all files, so that one number says the file as well: a file has
+// the lines from `before` + 1 on.
+#[derive(Debug)]
+pub struct SourceFile {
+    pub path: String,
+    pub before: u32,
+    pub lines: u32,
+}
+
+// `use "file.k";`: what is in a file next to this one. `from "a.h", ..`: `koto bind`
 // writes that file, from these C headers.
 #[derive(Debug)]
 pub struct UseDef {
@@ -166,6 +175,7 @@ pub struct StaticDef {
 #[derive(Debug, Default)]
 pub struct Program {
     pub uses: Vec<UseDef>,
+    pub files: Vec<SourceFile>, // by Pos::file: the program, then the files that are used
     pub types: Vec<TypeDef>,
     pub consts: Vec<ConstDef>,
     pub statics: Vec<StaticDef>,
@@ -250,4 +260,27 @@ pub enum ExprKind {
     AddrOf(Box<Expr>),             // &place
     ArrayLit(Vec<Expr>),           // [a, b, c]
     ArrayRepeat(Box<Expr>, Box<Expr>), // [x; N], N constant
+}
+
+impl Program {
+    pub fn add_file(&mut self, path: String, src: &str) {
+        let before = self.files.last().map_or(0, |f| f.before + f.lines);
+        self.files.push(SourceFile { path, before, lines: src.matches('\n').count() as u32 + 1 });
+    }
+
+    // the number of a line, counted through all files
+    pub fn line(&self, pos: Pos) -> u32 {
+        self.files[pos.file as usize].before + pos.line
+    }
+
+    // take over all that `p` defines
+    pub fn append(&mut self, p: &mut Program) {
+        self.types.append(&mut p.types);
+        self.consts.append(&mut p.consts);
+        self.statics.append(&mut p.statics);
+        self.structs.append(&mut p.structs);
+        self.enums.append(&mut p.enums);
+        self.externs.append(&mut p.externs);
+        self.fns.append(&mut p.fns);
+    }
 }
