@@ -13,12 +13,12 @@ pub(super) struct EnumTag {
     pub ty: Ty, // of the tag
     pub variants: Vec<(String, i64)>,
     pub plain: bool, // no variant has values
-    pub of: Option<(usize, Vec<Ty>)>, // which enum with parameters it is made of, and their types
+    pub of: generic::Of,
     pub info: OnceCell<EnumInfo>,     // set when it is laid out
 }
 
 // What `Enum::Variant` means: the numbers of both, or (Open) of an enum with parameters
-// whose types are not known from this.
+// whose types are not known from this. Also what `Struct { .. }` means (the second is 0).
 pub(super) enum Which {
     Known(usize, usize),
     Open(usize, usize),
@@ -133,7 +133,7 @@ impl Types {
             Some(TypeAst::Named(n, _)) => return self.variant(n, variant, exp, pos),
             Some(t @ TypeAst::Of(..)) => match self.resolve(t)? {
                 Ty::Enum(i, _) => Some(i),
-                _ => unreachable!("only enums have parameters"),
+                _ => return err(pos, format!("unknown enum `{name}`")),
             },
             _ => self.enum_names.get(name).copied(),
         };
@@ -144,8 +144,9 @@ impl Types {
         if let Some(i) = i {
             return Ok(Which::Known(i, number(self.tag(i))?));
         }
-        let Some(&g) = self.generic_names.get(name) else { return err(pos, format!("unknown enum `{name}`")) };
-        let k = number(&self.generics[g].tag)?;
+        let open = self.generic_names.get(name).and_then(|&g| Some((g, self.generics[g].tag()?)));
+        let Some((g, tag)) = open else { return err(pos, format!("unknown enum `{name}`")) };
+        let k = number(tag)?;
         Ok(match exp {
             Some(Ty::Enum(i, _)) if self.tag(*i).of.as_ref().is_some_and(|of| of.0 == g) => Which::Known(*i, k),
             _ => Which::Open(g, k),
@@ -379,7 +380,7 @@ impl FnCx<'_, '_> {
         let (i, k) = match types.variant(&x.ty, &x.name, exp, pos)? {
             Which::Known(i, k) => (i, k),
             Which::Open(g, k) => {
-                let Some((i, values)) = self.infer_value(g, k, x, pos)? else { return Ok(V::never()) };
+                let Some((Ty::Enum(i, _), values)) = self.infer_variant(g, k, x, pos)? else { return Ok(V::never()) };
                 early = Some(values.into_iter());
                 (i, k)
             }

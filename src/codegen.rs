@@ -131,7 +131,7 @@ fn chunk_ir(l: Lane) -> ir::Type {
 
 // what types are laid out from (needed until all structs are done)
 struct Defs<'d> {
-    structs: &'d [StructDef], // those without parameters
+    structs: &'d [&'d StructDef], // those without parameters
     enums: &'d [&'d EnumDef], // those without parameters
 }
 
@@ -146,6 +146,7 @@ struct FieldInfo {
 struct StructTag {
     name: String,
     opaque: bool, // `struct X;`
+    of: generic::Of,
     info: OnceCell<StructInfo>, // set when it is laid out
 }
 
@@ -182,16 +183,16 @@ impl StructInfo {
 }
 
 pub struct Types {
-    structs: RefCell<Vec<&'static StructTag>>, // may grow, like `enums`
+    // Of structs and enums, those without parameters come first; one with types for its
+    // parameters is added when the first use of it is found, also while functions are
+    // compiled. They are kept until the compiler ends, so that references to them stay valid.
+    structs: RefCell<Vec<&'static StructTag>>,
     by_name: HashMap<String, usize>,
-    // Those without parameters come first; one with types for its parameters is added when
-    // the first use of it is found, also while functions are compiled. They are kept until
-    // the compiler ends, so that references to them stay valid (see `tag` and `info`).
     enums: RefCell<Vec<&'static EnumTag>>,
     enum_names: HashMap<String, usize>,
     generics: Vec<Generic>,
     generic_names: HashMap<String, usize>,
-    pending: RefCell<Vec<usize>>, // enums that were added and are not laid out yet
+    pending: RefCell<Vec<Ty>>, // structs and enums that were added and are not laid out yet
     active: RefCell<Vec<Ty>>,     // what is being laid out right now
     laid_out: bool, // are the sizes known?
     aliases: HashMap<String, TypeAst>, // `type X = T;`
@@ -221,7 +222,8 @@ fn wrap(x: i64, t: &Ty) -> i64 {
 }
 
 impl Types {
-    fn build(defs: &[StructDef], enums: &[EnumDef], type_defs: &[TypeDef], consts: &[ConstDef]) -> R<Types> {
+    fn build(structs: &[StructDef], enums: &[EnumDef], type_defs: &[TypeDef], consts: &[ConstDef]) -> R<Types> {
+        let (open_structs, defs): (Vec<&StructDef>, Vec<&StructDef>) = structs.iter().partition(|d| !d.params.is_empty());
         let mut by_name = HashMap::new();
         for (i, d) in defs.iter().enumerate() {
             if by_name.insert(d.name.clone(), i).is_some() {
@@ -236,9 +238,10 @@ impl Types {
             }
         }
         let mut generic_names = HashMap::new();
-        for (i, d) in generics.iter().enumerate() {
-            if by_name.contains_key(&d.name) || enum_names.contains_key(&d.name) || generic_names.insert(d.name.clone(), i).is_some() {
-                return err(d.pos, format!("type `{}` defined twice", d.name));
+        let open = generics.iter().map(|d| (&d.name, d.pos)).chain(open_structs.iter().map(|d| (&d.name, d.pos)));
+        for (i, (name, pos)) in open.enumerate() {
+            if by_name.contains_key(name) || enum_names.contains_key(name) || generic_names.insert(name.clone(), i).is_some() {
+                return err(pos, format!("type `{name}` defined twice"));
             }
         }
         let mut aliases = HashMap::new();
@@ -261,8 +264,8 @@ impl Types {
             consts: HashMap::new(),
             untyped: HashMap::new(),
         };
-        for d in defs {
-            t.add_struct(StructTag { name: d.name.clone(), opaque: d.opaque, info: OnceCell::new() });
+        for d in &defs {
+            t.add_struct(StructTag { name: d.name.clone(), opaque: d.opaque, of: None, info: OnceCell::new() });
         }
         for d in type_defs {
             if t.names_itself(&d.ty, &d.name, type_defs.len()) {
@@ -272,7 +275,7 @@ impl Types {
         for d in &plain {
             t.add_enum(EnumTag::of(d, &t)?);
         }
-        t.add_generics(generics)?;
+        t.add_generics(&generics, &open_structs)?;
         // array lengths in structs need the constants, `size_of` in a constant needs the
         // structs: constants without `size_of` first, then the structs, then the others
         let mut by_const = HashMap::new();
@@ -284,7 +287,7 @@ impl Types {
         for c in consts {
             t.eval_const(c, &by_const, false, &mut Vec::new())?;
         }
-        let defs = Defs { structs: defs, enums: &plain };
+        let defs = Defs { structs: &defs, enums: &plain };
         for i in 0..defs.structs.len() {
             t.lay_out(&Ty::Struct(i), &defs)?;
         }
@@ -547,7 +550,7 @@ impl Types {
         }
         if self.active.borrow().contains(t) {
             let (what, pos) = match t {
-                Ty::Struct(i) => ("struct", defs.structs[*i].pos),
+                Ty::Struct(i) => ("struct", self.struct_def(*i, defs).pos),
                 Ty::Enum(i, _) => ("enum", self.enum_def(*i, defs).pos),
                 _ => unreachable!("done"),
             };
@@ -562,13 +565,13 @@ impl Types {
     fn lay_out_now(&self, t: &Ty, defs: &Defs) -> R<()> {
         match t {
             Ty::Struct(i) => {
-                let d = &defs.structs[*i];
-                let s = self.lay_out_fields(d.name.clone(), &d.fields, d.pos, 0, defs, &[])?;
-                let _ = self.struct_tag(*i).info.set(StructInfo { opaque: d.opaque, ..s });
+                let (tag, d) = (self.struct_tag(*i), self.struct_def(*i, defs));
+                let s = self.lay_out_fields(tag.name.clone(), &d.fields, d.pos, 0, defs, &generic::args(&d.params, &tag.of))?;
+                let _ = tag.info.set(StructInfo { opaque: d.opaque, ..s });
             }
             Ty::Enum(i, _) => {
                 let (tag, d) = (self.tag(*i), self.enum_def(*i, defs));
-                let args = tag.args(d);
+                let args = generic::args(&d.params, &tag.of);
                 let (size, _) = self.size_align(&tag.ty);
                 let mut variants = Vec::new();
                 for v in &d.variants {
@@ -639,12 +642,25 @@ impl Types {
         }
     }
 
-    // the struct that the name `n` means, itself or by a `type`
-    fn struct_named(&self, n: &str) -> Option<usize> {
+    // The struct that the name `n` means in `n { .. }`, itself or by a `type`. `exp`, the type
+    // that is wanted, tells the types for the parameters, if it is this struct.
+    fn struct_named(&self, n: &str, exp: Option<&Ty>) -> Option<Which> {
         match self.aliases.get(n) {
-            Some(TypeAst::Named(n, _)) => self.struct_named(n),
-            _ => self.by_name.get(n).copied(),
+            Some(TypeAst::Named(n, _)) => return self.struct_named(n, exp),
+            Some(t @ TypeAst::Of(..)) => match self.resolve(t) {
+                Ok(Ty::Struct(i)) => return Some(Which::Known(i, 0)),
+                _ => return None,
+            },
+            _ => {}
         }
+        if let Some(&i) = self.by_name.get(n) {
+            return Some(Which::Known(i, 0));
+        }
+        let g = *self.generic_names.get(n).filter(|&&g| self.generics[g].is_struct())?;
+        Some(match exp {
+            Some(Ty::Struct(i)) if self.struct_tag(*i).of.as_ref().is_some_and(|of| of.0 == g) => Which::Known(*i, 0),
+            _ => Which::Open(g, 0),
+        })
     }
 
     fn add_struct(&self, t: StructTag) -> usize {
@@ -708,7 +724,7 @@ impl Types {
                 let list = list.iter().map(|t| self.resolve_in(t, args)).collect::<R<Vec<_>>>()?;
                 match self.generic_names.get(n) {
                     Some(&g) => self.instance(g, list, *pos)?,
-                    None => return err(*pos, format!("`{n}` is not an enum with types as parameters")),
+                    None => return err(*pos, format!("`{n}` is not a type with types as parameters")),
                 }
             }
             TypeAst::Named(n, pos) if args.iter().any(|a| a.0 == *n) => match args.iter().find(|a| a.0 == *n) {
@@ -1512,7 +1528,7 @@ impl StaticImage<'_> {
             (ExprKind::StructLit { name, fields, rest }, Ty::Struct(si)) => {
                 let types = self.types;
                 let s = types.struct_info(*si);
-                if types.struct_named(name) != Some(*si) {
+                if !matches!(types.struct_named(name, Some(ty)), Some(Which::Known(i, _)) if i == *si) {
                     return err(e.pos, format!("static initializer: expected `{}`, found `{name}`", s.name));
                 }
                 for (f, fe) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
@@ -2739,14 +2755,24 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.cast(v, to, e.pos)
             }
             ExprKind::StructLit { name, fields, rest } => {
-                let Some(si) = self.types.struct_named(name).filter(|&i| !self.types.struct_tag(i).opaque) else {
-                    return err(e.pos, format!("unknown struct `{name}`"));
-                };
                 let types = self.types;
+                let mut early = None; // the values, if they had to tell the types
+                let si = match types.struct_named(name, exp) {
+                    Some(Which::Known(i, _)) if !types.struct_tag(i).opaque => i,
+                    Some(Which::Open(g, _)) => {
+                        let Some((Ty::Struct(i), values)) = self.infer_struct(g, fields, *rest, e.pos)? else { return Ok(V::never()) };
+                        early = Some(values.into_iter());
+                        i
+                    }
+                    _ => return err(e.pos, format!("unknown struct `{name}`")),
+                };
                 let s = types.struct_info(si);
                 let mut got: Vec<Option<V>> = vec![None; s.fields.len()];
                 for (k, (fname, fe)) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
-                    let v = val!(self, fe, Some(&s.fields[k].ty));
+                    let v = match &mut early {
+                        Some(values) => values.next().unwrap(),
+                        None => val!(self, fe, Some(&s.fields[k].ty)),
+                    };
                     self.expect_ty(fe.pos, &s.fields[k].ty, &v.ty, &format!("field `{fname}`"))?;
                     got[k] = Some(v);
                 }
@@ -2990,10 +3016,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
             }
             ExprKind::Cast(_, t) => self.resolve(t).ok(),
-            ExprKind::StructLit { name, .. } => types.struct_named(name).map(Ty::Struct),
+            ExprKind::StructLit { name, fields, .. } => match types.struct_named(name, None)? {
+                Which::Known(i, _) => Some(Ty::Struct(i)),
+                Which::Open(g, _) => types.infer(g, 0, fields, |e| self.type_of(e), e.pos),
+            },
             ExprKind::Variant(x) => match types.variant(&x.ty, &x.name, None, e.pos).ok()? {
                 Which::Known(i, _) => Some(types.enum_ty(i)),
-                Which::Open(g, k) => types.infer(g, k, x, |e| self.type_of(e), e.pos),
+                Which::Open(g, k) => types.infer(g, k, &x.fields, |e| self.type_of(e), e.pos),
             },
             // an arm without names of its own
             ExprKind::Match(_, arms) => arms
@@ -4198,7 +4227,7 @@ fn own_type(digits: Digits) -> Ty {
 
 // Is `e` made only of literals without a suffix, so that it takes whatever type its context
 // needs? `builtin(name)`: does this name mean the builtin function here? `untyped(name)`: is
-// it a `const` without a type? `generic(name)`: is it an enum with parameters? (`None` takes
+// it a `const` without a type? `generic(name)`: is it a struct or an enum with parameters? (`None` takes
 // the type that is needed as well.)
 fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) -> bool, generic: &dyn Fn(&str) -> bool) -> bool {
     let flex = |x: &Expr| is_flexible(x, builtin, untyped, generic);
@@ -4213,6 +4242,7 @@ fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) 
         }
         ExprKind::ArrayLit(xs) => xs.iter().all(flex),
         ExprKind::ArrayRepeat(x, _) => flex(x),
+        ExprKind::StructLit { name, fields, .. } => generic(name) && fields.iter().all(|f| flex(&f.1)),
         ExprKind::Variant(v) => generic(&v.ty) && v.fields.iter().all(|f| flex(&f.1)),
         ExprKind::Block(b) => b.tail.as_deref().is_some_and(flex),
         ExprKind::Match(_, arms) => arms.iter().all(|a| flex(&a.body)),

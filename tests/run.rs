@@ -1358,7 +1358,7 @@ fn option_errors() {
         ("let a = R::Ok(1);", known),
         ("let a: Option = None;", "write the types: `Option<T>`"),
         ("let a: Option<i32, i32> = None;", "`Option<T>` takes 1 type(s), 2 given"),
-        ("let a: P<i32> = P::B;", "`P` is not an enum with types as parameters"),
+        ("let a: P<i32> = P::B;", "`P` is not a type with types as parameters"),
         ("let a: Option<i64> = Some(1u8);", "value of `Some`: expected `i64`, found `u8`"),
         ("let a: Option<i64> = o;", "expected `Option<i64>`, found `Option<i32>`"),
         ("let a = Some(1, 2);", "`Some` has 1 value(s), 2 given"),
@@ -1385,8 +1385,7 @@ fn option_errors() {
         ("enum G<T> { A(G<T>) } fn f(x: G<i32>) {}", "enum `G<i32>` contains itself by value"),
         ("struct S { o: Option<S> }", "struct `S` contains itself by value"),
         ("enum G<T> { A(*G<*T>), B(T) } fn f(x: G<i32>) {}", "leads to types inside types without end"),
-        ("struct S<T> { x: T }", "only an `enum` can"),
-        ("fn f<T>(x: T) {}", "only an `enum` can"),
+        ("fn f<T>(x: T) {}", "only a `struct` or an `enum` can"),
         ("fn Some(x: i32) {}", "cannot be a name"),
         ("type A = Option<A>;", "type `A` is defined by itself"),
         ("extern fn abs(x: Option<i32>) -> i32;", "cannot cross the C calling convention"),
@@ -1398,6 +1397,103 @@ fn option_errors() {
     }
     // a type of one's own named `Option` replaces the one that every program has
     numbers("own_option", "enum Option { None, Some(i32) } fn f() -> Option { Some(3) } fn main() { let Some(x) = f() else { return; }; print(x); }", "3");
+}
+
+// the machine code of a program, without the names of the functions
+fn machine_code(dir: &Path, name: &str, code: &str) -> Vec<String> {
+    let src = source(dir, name, code);
+    let o = output(command(Path::new(KOTO)).arg("build").arg(&src).arg("-o").arg(dir.join(name).with_extension("exe")).arg("--asm"));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let all = text(&o.stdout);
+    all.split("; ---- ").skip(1).map(|f| f.split_once("(machine code").unwrap().1.to_string()).collect()
+}
+
+// structs with types as parameters: from the context, from the values, inside each other, in
+// enums, statics, constants and C calls
+#[test]
+fn structs_with_types() {
+    let code = r#"
+struct Pair<A, B> { a: A, b: B }
+struct Same<T> { x: T, y: T }
+struct Node<T> { value: T, next: *Node<T> }
+struct Few<T> { len: i64, of: [T; 3] }
+struct Table<V> { keys: Vec<[u8]>, all: Vec<Pair<[u8], V>>, last: Option<V> }
+struct Holder { p: Pair<i32, Same<f32>>, t: Table<u8> }
+struct Color { r: u8, g: u8 }
+enum Shape<T> { Dot(Same<T>), Line { from: Same<T>, to: Same<T> } }
+type P = Pair<i32, i64>;
+type Q = P;
+const SIZE: i64 = size_of::<Pair<u8, u16>>();
+static fixed: Pair<i32, [u8]> = Pair { a: 7, b: "seven" };
+static mut table: [Same<i32>; 2];
+static color: Same<Color> = Same { x: Color { r: 1, g: 2 }, .. };
+extern fn div(a: i32, b: i32) -> Same<i32>;
+fn swap(p: Pair<i32, i64>) -> Pair<i64, i32> { Pair { a: p.b, b: p.a } }
+fn add(t: *Table<i64>, k: [u8], v: i64) { t.all.push(Pair { a: k, b: v }); t.last = Some(v); }
+fn total(n: *Node<i32>) -> i32 { let mut at = n; let mut t = 0i32; while at != null { t += at.value; at = at.next; } t }
+fn length(s: Shape<i32>) -> i32 { match s { Shape::Dot(_) => 0, Shape::Line { from, to } => to.x - from.x + to.y - from.y } }
+fn unit() -> Pair<(), i32> { Pair { a: (), b: 5 } }
+fn main() {
+    let p = swap(Pair { a: 1, b: 2 }); print("{} {}", p.a, p.b);
+    let x = 5i32;
+    let s = Same { x: 0, y: x }; print(size_of::<Same<i32>>()); print(swap(P { a: s.y, b: 3 }).b);
+    let q = Q { a: 3, .. }; print(q.b);
+    let h = Holder { p: Pair { a: 4, b: Same { x: 0.5, y: 1.5 } }, .. }; print(h.p.b.x + h.p.b.y);
+    let mut t: Table<i64> = Table { .. }; add(&t, "k", 40); add(&t, "l", 41);
+    for e in t.all { print("{}={}", e.a, e.b); }
+    if let Some(v) = t.last { print(v); }
+    let end = Node { value: 3i32, next: null }; let mid = Node { value: 4i32, next: &end }; print(total(&mid));
+    let mut f = Few { len: 3, of: [1u8, 2, 3] }; for mut x in f.of { x += 1; } print(f.of[2]);
+    print(length(Shape::Line { from: Same { x: 1, y: 1 }, to: Same { x: 4, y: 5 } }));
+    print("{} {} {}", SIZE, fixed.a, fixed.b);
+    table[1].y = 9; print(table[1].y + table[0].x); print(color.x.g + color.y.g);
+    let r = div(17, 5); print("{} {}", r.x, r.y);
+    print(unit().b);
+    let c = true; let w = if c { Same { x: 1, y: 2 } } else { Same { x: 1u8, y: 2 } }; print(size_of::<Same<u8>>() + w.y as i64);
+    let o = Some(Pair { a: 1.5, b: true }); if let Some(m) = o { print(m.a); }
+}
+"#;
+    let want = "2 1\n8\n5\n0\n2\nk=40\nl=41\n41\n7\n4\n7\n4 7 seven\n9\n2\n3 2\n5\n4\n1.5\n";
+    let d = dir("structs_with_types");
+    let src = source(&d, "types.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.to_string(), String::new()));
+        }
+    }
+    let body = |pair: &str, t: &str| format!("{pair} fn f(p: *{t}, n: i64) -> {t} {{ let q = p[n]; p[n].b += 1; Pair {{ a: q.a * 2.0, b: q.b }} }}\nfn main() {{ let mut a = [Pair {{ a: 1.5, b: 2i32 }}, Pair {{ a: 2.5, b: 3i32 }}]; print(f(&a[0], 1).b); }}");
+    let by_hand = machine_code(&d, "by_hand.k", &body("struct Pair { a: f64, b: i32 }", "Pair"));
+    assert_eq!(machine_code(&d, "made.k", &body("struct Pair<A, B> { a: A, b: B }", "Pair<f64, i32>")), by_hand);
+}
+
+#[test]
+fn struct_type_errors() {
+    let d = dir("struct_type_errors");
+    for (code, want) in [
+        ("fn f() { let x = Pair { .. }; }", "the type `A` in `Pair<A, B>` is not known here: write it, as in `let x: Pair<A, B> = ..`"),
+        ("fn f() { let x = Pair { a: 1 }; }", "missing field `b` in `Pair<A, B>`"),
+        ("fn f() { let x = Pair { a: 1, b: 2, c: 3 }; }", "`Pair<A, B>` has no field `c`"),
+        ("fn f() { let x = Pair { a: 1, b: 2, b: 3 }; }", "field `b` given twice"),
+        ("fn f() { let x: Pair<i32, i32> = Pair { a: 1, b: 2u8 }; }", "field `b`: expected `i32`, found `u8`"),
+        ("fn f() { let x: Pair<i32, i32> = Pair { a: 1, c: 2 }; }", "struct `Pair<i32, i32>` has no field `c`"),
+        ("fn f() -> i32 { Pair { a: 1, b: 2 } }", "must return `i32`, but its body ends with `Pair<i64, i64>`"),
+        ("fn f(x: Pair) { }", "write the types: `Pair<A, B>`"),
+        ("fn f(x: Pair<i32>) { }", "`Pair<A, B>` takes 2 type(s), 1 given"),
+        ("fn f(x: Plain<i32>) { }", "`Plain` is not a type with types as parameters"),
+        ("fn f() { let x = Pair::A; }", "unknown enum `Pair`"),
+        ("struct S<T> { x: i32 }", "no field of `S<T>` uses `T`"),
+        ("struct S<T, T> { x: T }", "`T` is there twice"),
+        ("struct S<T>;", "expected LBrace"),
+        ("struct S<T> { x: T, y: Foo }", "unknown type `Foo`"),
+        ("struct S<T> { x: T, s: S<T> } fn f(x: S<i32>) { }", "struct `S<i32>` contains itself by value"),
+        ("struct S<T> { x: T, s: *S<*T> } fn f(x: S<i32>) { }", "leads to types inside types without end"),
+        ("struct S<T> { x: *T } fn f(x: S<()>) { }", "`T` in `S<T>` cannot be `()`"),
+        ("enum Pair { A }", "type `Pair` defined twice"),
+        ("static s: Pair<i32, i32> = Plain { x: 1 };", "expected `Pair<i32, i32>`, found `Plain`"),
+    ] {
+        let e = compile_error(&d, &format!("struct Pair<A, B> {{ a: A, b: B }}\nstruct Plain {{ x: i32 }}\n{code}\nfn main() {{}}"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
 }
 
 // `?` on both enums, in loops, in `inline fn` and on places; `Ok(())`; functions that do not

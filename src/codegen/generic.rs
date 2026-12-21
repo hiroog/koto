@@ -1,36 +1,89 @@
-// Enums with types as parameters: `Option<T>` and `Result<T, E>`, which every program has, and
-// those that a program defines (`enum List<T> { End, Item(T, *List<T>) }`).
+// Structs and enums with types as parameters: `Option<T>` and `Result<T, E>`, which every
+// program has, and those that a program defines (`struct Pair<A, B> { a: A, b: B }`,
+// `enum List<T> { End, Item(T, *List<T>) }`).
 //
-// For every list of types that is used there is one enum, laid out like any other: nothing
-// about the parameters is left in the machine code. It is made when it is first named, or when
-// the values of a variant tell the types.
+// For every list of types that is used there is one struct or enum, laid out like any other:
+// nothing about the parameters is left in the machine code. It is made when it is first named,
+// or when the values in it tell the types.
 use super::*;
 
 pub(super) struct Generic {
-    pub def: EnumDef,
-    pub tag: EnumTag, // what is the same for all types
-    pub ours: bool,   // the `Option` or `Result` that every program has
+    def: Def,
+    ours: bool, // the `Option` or `Result` that every program has
 }
+
+enum Def {
+    Enum(EnumDef, EnumTag), // the tag: what is the same for all types
+    Struct(StructDef),
+}
+
+// what a struct or an enum is made of: which one with parameters, and the types for them
+pub(super) type Of = Option<(usize, Vec<Ty>)>;
 
 // the parameters and the types that they stand for (None: not known yet)
 pub(super) type Args = [(String, Option<Ty>)];
+
+pub(super) fn args(params: &[String], of: &Of) -> Vec<(String, Option<Ty>)> {
+    let types = of.iter().flat_map(|of| &of.1);
+    params.iter().cloned().zip(types.cloned().map(Some)).collect()
+}
+
+// the parameters, when nothing is known of them
+fn unknown(params: &[String]) -> Vec<(String, Option<Ty>)> {
+    params.iter().map(|p| (p.clone(), None)).collect()
+}
 
 // Types inside types deeper than this are taken for ones without end:
 // `enum E<T> { End, Next(*E<*T>, T) }`
 const DEEPEST: u32 = 16;
 
 impl Generic {
+    fn name(&self) -> &str {
+        match &self.def {
+            Def::Enum(d, _) => &d.name,
+            Def::Struct(d) => &d.name,
+        }
+    }
+
+    fn params(&self) -> &[String] {
+        match &self.def {
+            Def::Enum(d, _) => &d.params,
+            Def::Struct(d) => &d.params,
+        }
+    }
+
+    // of all variants
+    fn fields(&self) -> impl Iterator<Item = &(String, TypeAst)> {
+        let (variants, fields) = match &self.def {
+            Def::Enum(d, _) => (&d.variants[..], &[][..]),
+            Def::Struct(d) => (&[][..], &d.fields[..]),
+        };
+        variants.iter().flat_map(|v| &v.fields).chain(fields)
+    }
+
+    // the fields of variant k, or of the struct
+    fn fields_of(&self, k: usize) -> &[(String, TypeAst)] {
+        match &self.def {
+            Def::Enum(d, _) => &d.variants[k].fields,
+            Def::Struct(d) => &d.fields,
+        }
+    }
+
+    pub fn is_struct(&self) -> bool {
+        matches!(self.def, Def::Struct(_))
+    }
+
+    // of an enum
+    pub fn tag(&self) -> Option<&EnumTag> {
+        match &self.def {
+            Def::Enum(_, tag) => Some(tag),
+            Def::Struct(_) => None,
+        }
+    }
+
     // as it is written: `Result<T, E>`
     pub fn written(&self) -> String {
-        format!("{}<{}>", self.def.name, self.def.params.join(", "))
-    }
-}
-
-impl EnumTag {
-    // what the parameters stand for; `d`: its definition
-    pub fn args(&self, d: &EnumDef) -> Vec<(String, Option<Ty>)> {
-        let types = self.of.iter().flat_map(|of| &of.1);
-        d.params.iter().cloned().zip(types.cloned().map(Some)).collect()
+        format!("{}<{}>", self.name(), self.params().join(", "))
     }
 }
 
@@ -63,27 +116,33 @@ fn has_inside(t: &TypeAst, p: &str) -> bool {
 }
 
 impl Types {
-    pub(super) fn add_generics(&mut self, defs: Vec<&EnumDef>) -> R<()> {
-        for d in defs {
+    pub(super) fn add_generics(&mut self, enums: &[&EnumDef], structs: &[&StructDef]) -> R<()> {
+        for &d in enums {
             let tag = EnumTag::of(d, self)?;
-            self.generics.push(Generic { def: d.clone(), tag, ours: false });
+            self.generics.push(Generic { def: Def::Enum(d.clone(), tag), ours: false });
         }
+        self.generics.extend(structs.iter().map(|&d| Generic { def: Def::Struct(d.clone()), ours: false }));
         // a program may have a type of its own with this name
         for def in ours() {
             let n = &def.name;
             if !(self.by_name.contains_key(n) || self.enum_names.contains_key(n) || self.generic_names.contains_key(n) || self.aliases.contains_key(n)) {
                 self.generic_names.insert(n.clone(), self.generics.len());
-                self.generics.push(Generic { tag: EnumTag::of(&def, self)?, def, ours: true });
+                let tag = EnumTag::of(&def, self)?;
+                self.generics.push(Generic { def: Def::Enum(def, tag), ours: true });
             }
         }
         // what is wrong with one is reported even if it is never used
         for g in &self.generics {
             let mut used = HashSet::new();
-            for (_, t) in g.def.variants.iter().flat_map(|v| &v.fields) {
-                self.check_names(t, &g.def.params, &mut used)?;
+            for (_, t) in g.fields() {
+                self.check_names(t, g.params(), &mut used)?;
             }
-            if let Some(p) = g.def.params.iter().find(|p| !used.contains(*p)) {
-                return err(g.def.pos, format!("no variant of `{}` uses `{p}`", g.written()));
+            if let Some(p) = g.params().iter().find(|p| !used.contains(*p)) {
+                let (what, pos) = match &g.def {
+                    Def::Enum(d, _) => ("variant", d.pos),
+                    Def::Struct(d) => ("field", d.pos),
+                };
+                return err(pos, format!("no {what} of `{}` uses `{p}`", g.written()));
             }
         }
         Ok(())
@@ -104,7 +163,7 @@ impl Types {
                 let (n, args, pos) = &**x;
                 match self.generic_names.get(n) {
                     Some(&g) => self.check_count(g, args.len(), *pos)?,
-                    None => return err(*pos, format!("`{n}` is not an enum with types as parameters")),
+                    None => return err(*pos, format!("`{n}` is not a type with types as parameters")),
                 }
                 args.iter().try_for_each(|t| self.check_names(t, params, used))
             }
@@ -113,8 +172,8 @@ impl Types {
 
     fn check_count(&self, g: usize, given: usize, pos: Pos) -> R<()> {
         let g = &self.generics[g];
-        if given != g.def.params.len() {
-            return err(pos, format!("`{}` takes {} type(s), {given} given", g.written(), g.def.params.len()));
+        if given != g.params().len() {
+            return err(pos, format!("`{}` takes {} type(s), {given} given", g.written(), g.params().len()));
         }
         Ok(())
     }
@@ -124,7 +183,7 @@ impl Types {
         let Ty::Enum(i, None) = t else { return None };
         let (g, args) = self.tag(*i).of.as_ref()?;
         let g = &self.generics[*g];
-        g.ours.then_some((&g.def.name, args))
+        g.ours.then_some((g.name(), args))
     }
 
     // `Option<T>`, which `v.pop()` gives
@@ -143,50 +202,74 @@ impl Types {
 
     pub(super) fn enum_def<'d>(&'d self, i: usize, defs: &Defs<'d>) -> &'d EnumDef {
         match &self.tag(i).of {
-            Some((g, _)) => &self.generics[*g].def,
+            Some((g, _)) => match &self.generics[*g].def {
+                Def::Enum(d, _) => d,
+                Def::Struct(_) => unreachable!("an enum"),
+            },
             None => defs.enums[i],
         }
     }
 
-    // the enum with these types for its parameters
+    pub(super) fn struct_def<'d>(&'d self, i: usize, defs: &Defs<'d>) -> &'d StructDef {
+        match &self.struct_tag(i).of {
+            Some((g, _)) => match &self.generics[*g].def {
+                Def::Struct(d) => d,
+                Def::Enum(..) => unreachable!("a struct"),
+            },
+            None => defs.structs[i],
+        }
+    }
+
+    // the struct or enum with these types for its parameters
     pub(super) fn instance(&self, g: usize, args: Vec<Ty>, pos: Pos) -> R<Ty> {
         self.check_count(g, args.len(), pos)?;
         let of = Some((g, args));
-        let found = self.enums.borrow().iter().position(|t| t.of == of);
-        let i = match found {
-            Some(i) => i,
+        let g = &self.generics[g];
+        let found = match g.def {
+            Def::Enum(..) => self.enums.borrow().iter().position(|t| t.of == of).map(|i| self.enum_ty(i)),
+            Def::Struct(_) => self.structs.borrow().iter().position(|t| t.of == of).map(Ty::Struct),
+        };
+        let ty = match found {
+            Some(t) => t,
             None => {
                 let args = &of.as_ref().unwrap().1;
-                let g = &self.generics[g];
                 if args.iter().any(|t| self.depth(t) > DEEPEST) {
                     return err(pos, format!("`{}` leads to types inside types without end", g.written()));
                 }
                 // `()` has no address, so it can only be a value itself
-                for (p, _) in g.def.params.iter().zip(args).filter(|x| *x.1 == Ty::Unit) {
-                    if g.def.variants.iter().flat_map(|v| &v.fields).any(|f| has_inside(&f.1, p)) {
+                for (p, _) in g.params().iter().zip(args).filter(|x| *x.1 == Ty::Unit) {
+                    if g.fields().any(|f| has_inside(&f.1, p)) {
                         return err(pos, format!("`{p}` in `{}` cannot be `()`", g.written()));
                     }
                 }
-                let names: Vec<String> = args.iter().map(|t| self.show(t)).collect();
-                let name = format!("{}<{}>", g.def.name, names.join(", "));
-                let i = self.add_enum(EnumTag { name, ty: g.tag.ty.clone(), variants: g.tag.variants.clone(), plain: false, of, info: OnceCell::new() });
-                self.pending.borrow_mut().push(i);
-                i
+                let name = self.name_with(g.name(), args);
+                let t = match &g.def {
+                    Def::Enum(_, tag) => self.enum_ty(self.add_enum(EnumTag { name, ty: tag.ty.clone(), variants: tag.variants.clone(), plain: false, of, info: OnceCell::new() })),
+                    Def::Struct(_) => Ty::Struct(self.add_struct(StructTag { name, opaque: false, of, info: OnceCell::new() })),
+                };
+                self.pending.borrow_mut().push(t.clone());
+                t
             }
         };
         // One that is found inside another waits until that is done: it may hold it.
         if self.laid_out && self.active.borrow().is_empty() {
             self.lay_out_pending(&Defs { structs: &[], enums: &[] })?;
         }
-        Ok(self.enum_ty(i))
+        Ok(ty)
+    }
+
+    // `Pair<i32, f64>`
+    fn name_with(&self, name: &str, args: &[Ty]) -> String {
+        let args: Vec<String> = args.iter().map(|t| self.show(t)).collect();
+        format!("{name}<{}>", args.join(", "))
     }
 
     pub(super) fn lay_out_pending(&self, defs: &Defs) -> R<()> {
         loop {
             let next = self.pending.borrow_mut().pop();
-            let Some(i) = next else { return Ok(()) };
-            if let Err(e) = self.lay_out(&self.enum_ty(i), defs) {
-                self.pending.borrow_mut().push(i); // reported to whoever needs it next, too
+            let Some(t) = next else { return Ok(()) };
+            if let Err(e) = self.lay_out(&t, defs) {
+                self.pending.borrow_mut().push(t); // reported to whoever needs it next, too
                 return Err(e);
             }
         }
@@ -198,6 +281,7 @@ impl Types {
             Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => self.depth(t),
             Ty::FnPtr(ps, r) => deepest(ps).max(self.depth(r)),
             Ty::Enum(i, _) => self.tag(*i).of.as_ref().map_or(0, |of| deepest(&of.1)),
+            Ty::Struct(i) => self.struct_tag(*i).of.as_ref().map_or(0, |of| deepest(&of.1)),
             _ => 0,
         }
     }
@@ -218,10 +302,15 @@ impl Types {
                 ps.iter().zip(gs).for_each(|(t, g)| self.learn(t, g, args));
                 r.iter().for_each(|t| self.learn(t, g, args));
             }
-            (TypeAst::Of(x), Ty::Enum(i, _)) => {
+            (TypeAst::Of(x), Ty::Enum(..) | Ty::Struct(_)) => {
                 let (n, ts, _) = &**x;
-                if let Some((g, gs)) = &self.tag(*i).of {
-                    if self.generics[*g].def.name == *n {
+                let of = match got {
+                    Ty::Enum(i, _) => &self.tag(*i).of,
+                    Ty::Struct(i) => &self.struct_tag(*i).of,
+                    _ => unreachable!("see above"),
+                };
+                if let Some((g, gs)) = of {
+                    if self.generics[*g].name() == n {
                         ts.iter().zip(gs).for_each(|(t, g)| self.learn(t, g, args));
                     }
                 }
@@ -230,38 +319,70 @@ impl Types {
         }
     }
 
-    // The type of `Enum::Variant(..)` where nothing else tells the parameters: from the types
-    // of its values, if `type_of` knows them.
-    pub(super) fn infer(&self, g: usize, k: usize, x: &VariantLit, type_of: impl Fn(&Expr) -> Option<Ty>, pos: Pos) -> Option<Ty> {
-        let def = &self.generics[g].def;
-        let mut args: Vec<_> = def.params.iter().map(|p| (p.clone(), None)).collect();
-        for (name, e) in &x.fields {
-            let (_, t) = def.variants[k].fields.iter().find(|f| f.0 == *name)?;
-            if self.resolve_in(t, &args).is_err() {
-                self.learn(t, &type_of(e)?, &mut args);
-            }
+    // The type of `Struct { .. }` or `Enum::Variant(..)` (number k) where nothing else tells the
+    // parameters: from the types of its values, if `type_of` knows them.
+    pub(super) fn infer(&self, g: usize, k: usize, given: &[(String, Expr)], type_of: impl Fn(&Expr) -> Option<Ty>, pos: Pos) -> Option<Ty> {
+        let def = &self.generics[g];
+        let mut args = unknown(def.params());
+        for (name, e) in given {
+            let (_, t) = def.fields_of(k).iter().find(|f| f.0 == *name)?;
+            self.learn_from(t, e, &type_of, &mut args);
         }
         self.instance(g, args.into_iter().map(|a| a.1).collect::<Option<_>>()?, pos).ok()
+    }
+
+    // `e` is the value for a field of the type `t`
+    fn learn_from(&self, t: &TypeAst, e: &Expr, type_of: impl Fn(&Expr) -> Option<Ty>, args: &mut Args) {
+        if self.resolve_in(t, args).is_err() {
+            if let Some(got) = type_of(e) {
+                self.learn(t, &got, args);
+            }
+        }
     }
 }
 
 impl FnCx<'_, '_> {
-    // The same while the code is emitted: also the values, in written order. None: the code
-    // there does not go on.
-    pub(super) fn infer_value(&mut self, g: usize, k: usize, x: &VariantLit, pos: Pos) -> R<Option<(usize, Vec<V>)>> {
+    pub(super) fn infer_variant(&mut self, g: usize, k: usize, x: &VariantLit, pos: Pos) -> R<Option<(Ty, Vec<V>)>> {
         let types = self.types;
-        let def = &types.generics[g].def;
-        let v = &def.variants[k];
-        let name = def.variant_name(v);
+        let Def::Enum(d, _) = &types.generics[g].def else { unreachable!("an enum") };
+        let v = &d.variants[k];
+        let name = d.variant_name(v);
         if x.fields.len() != v.fields.len() && !x.rest {
             return err(pos, format!("`{name}` has {} value(s), {} given", v.fields.len(), x.fields.len()));
         }
-        let mut args: Vec<_> = def.params.iter().map(|p| (p.clone(), None)).collect();
+        self.infer_value(g, k, &name, &x.fields, pos)
+    }
+
+    pub(super) fn infer_struct(&mut self, g: usize, given: &[(String, Expr)], rest: bool, pos: Pos) -> R<Option<(Ty, Vec<V>)>> {
+        let types = self.types;
+        let def = &types.generics[g];
+        if let Some((f, _)) = def.fields().find(|f| !rest && !given.iter().any(|x| x.0 == f.0)) {
+            return err(pos, format!("missing field `{f}` in `{}` (end the literal with `..` to make the other fields zero)", def.written()));
+        }
+        self.infer_value(g, 0, &def.written(), given, pos)
+    }
+
+    // The same as `infer` while the code is emitted: also the values, in written order. A
+    // literal without a type takes the one that the other values tell. None: the code there
+    // does not go on.
+    fn infer_value(&mut self, g: usize, k: usize, name: &str, given: &[(String, Expr)], pos: Pos) -> R<Option<(Ty, Vec<V>)>> {
+        let types = self.types;
+        let def = &types.generics[g];
+        let mut list = Vec::new();
+        for (field, e) in given {
+            match def.fields_of(k).iter().find(|f| f.0 == *field) {
+                Some((_, t)) => list.push((t, e)),
+                None => return err(e.pos, format!("`{name}` has no field `{field}`")),
+            }
+        }
+        let mut args = unknown(def.params());
+        if list.len() > 1 {
+            for &(t, e) in list.iter().filter(|x| !self.flexible(x.1)) {
+                types.learn_from(t, e, |e| self.type_of(e), &mut args);
+            }
+        }
         let mut values = Vec::new();
-        for (field, e) in &x.fields {
-            let Some((_, t)) = v.fields.iter().find(|f| f.0 == *field) else {
-                return err(e.pos, format!("`{name}` has no field `{field}`"));
-            };
+        for (t, e) in list {
             let want = types.resolve_in(t, &args).ok();
             let got = self.expr(e, want.as_ref())?;
             if self.term {
@@ -273,10 +394,10 @@ impl FnCx<'_, '_> {
             values.push(got);
         }
         if let Some((p, _)) = args.iter().find(|a| a.1.is_none()) {
-            let g = types.generics[g].written();
+            let g = def.written();
             return err(pos, format!("the type `{p}` in `{g}` is not known here: write it, as in `let x: {g} = ..`"));
         }
-        let Ty::Enum(i, _) = types.instance(g, args.into_iter().map(|a| a.1.unwrap()).collect(), pos)? else { unreachable!("an enum") };
-        Ok(Some((i, values)))
+        let ty = types.instance(g, args.into_iter().map(|a| a.1.unwrap()).collect(), pos)?;
+        Ok(Some((ty, values)))
     }
 }

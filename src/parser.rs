@@ -135,7 +135,7 @@ impl Parser {
         Ok(TypeAst::Named(name, pos))
     }
 
-    // a type for a parameter of an enum: also `()`
+    // a type for a parameter: also `()`
     fn type_arg(&mut self) -> R<TypeAst> {
         if self.peek() == &Tok::LParen && self.peek_at(1) == &Tok::RParen {
             self.bump();
@@ -227,19 +227,39 @@ impl Parser {
         let pos = self.pos();
         self.expect(Tok::Struct)?;
         let name = self.new_name()?;
-        self.no_types("a struct")?;
-        if self.eat(&Tok::Semi) {
-            return Ok(StructDef { name, fields: Vec::new(), opaque: true, pos });
+        let params = self.type_params()?;
+        if params.is_empty() && self.eat(&Tok::Semi) {
+            return Ok(StructDef { name, params, fields: Vec::new(), opaque: true, pos });
         }
         let fields = self.field_defs()?;
-        Ok(StructDef { name, fields, opaque: false, pos })
+        Ok(StructDef { name, params, fields, opaque: false, pos })
     }
 
     fn no_types(&self, what: &str) -> R<()> {
         if self.peek() == &Tok::Lt {
-            return err(self.pos(), format!("{what} cannot have types as parameters: only an `enum` can"));
+            return err(self.pos(), format!("{what} cannot have types as parameters: only a `struct` or an `enum` can"));
         }
         Ok(())
+    }
+
+    // `<T, U>` after the name of what is defined, if it is there
+    fn type_params(&mut self) -> R<Vec<String>> {
+        let mut params: Vec<String> = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                let at = self.pos();
+                let p = self.new_name()?;
+                if params.contains(&p) {
+                    return err(at, format!("`{p}` is there twice"));
+                }
+                params.push(p);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(Tok::Gt)?;
+        }
+        Ok(params)
     }
 
     // `{ a: T, b: T }`
@@ -262,21 +282,7 @@ impl Parser {
         let pos = self.pos();
         self.bump();
         let name = self.new_name()?;
-        let mut params: Vec<String> = Vec::new();
-        if self.eat(&Tok::Lt) {
-            loop {
-                let at = self.pos();
-                let p = self.new_name()?;
-                if params.contains(&p) {
-                    return err(at, format!("`{p}` is there twice"));
-                }
-                params.push(p);
-                if !self.eat(&Tok::Comma) {
-                    break;
-                }
-            }
-            self.expect(Tok::Gt)?;
-        }
+        let params = self.type_params()?;
         let tag = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
         self.expect(Tok::LBrace)?;
         let mut variants = Vec::new();

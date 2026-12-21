@@ -14,7 +14,7 @@ pub struct Names {
     pub wanted: Vec<(String, Pos)>, // in the order of the program
     pub fields: HashSet<String>,    // all field names in the program: `x.name`, `S { name: .. }`
     seen: HashSet<String>,
-    params: Vec<String>, // of the enum being looked at
+    params: Vec<String>, // of the struct or enum being looked at
     // of the function being looked at
     locals: HashSet<String>,
     vars: Vec<(String, Pos)>,
@@ -31,7 +31,10 @@ impl Names {
         n.declared.extend(p.externs.iter().map(|d| d.name.clone()));
         n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
         p.types.iter().for_each(|d| n.ty(&d.ty));
-        p.structs.iter().flat_map(|d| &d.fields).for_each(|f| n.ty(&f.1));
+        for d in &p.structs {
+            n.params = d.params.clone();
+            d.fields.iter().for_each(|f| n.ty(&f.1));
+        }
         for d in &p.enums {
             n.params = d.params.clone();
             d.variants.iter().flat_map(|v| &v.fields).for_each(|f| n.ty(&f.1));

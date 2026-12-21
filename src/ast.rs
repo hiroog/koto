@@ -4,7 +4,7 @@ use crate::lexer::{Digits, Pos};
 #[derive(Debug, Clone)]
 pub enum TypeAst {
     Named(String, Pos),
-    // `Option<i64>`: an enum with these types for its parameters (boxed: a type is part of
+    // `Option<i64>`: an enum or a struct with these types for its parameters (boxed: a type is part of
     // every `Expr`, so its size counts)
     Of(Box<(String, Vec<TypeAst>, Pos)>),
     Ptr(Box<TypeAst>),
@@ -15,12 +15,15 @@ pub enum TypeAst {
     List(Box<TypeAst>),  // `Vec<T>`: an array that grows
     Slice(Box<TypeAst>), // `[T]`: the address of some T back to back, and how many
     Never, // `!`, only after `->`: the function does not return
-    Unit,  // `()`, only for a parameter of an enum: `Result<(), E>`
+    Unit,  // `()`, only for a parameter: `Result<(), E>`
 }
 
-#[derive(Debug)]
+// `struct NAME[<T, U>] { a: T, b: U }`; with parameters it is a different struct for every list
+// of types
+#[derive(Debug, Clone)]
 pub struct StructDef {
     pub name: String,
+    pub params: Vec<String>,
     pub fields: Vec<(String, TypeAst)>,
     pub opaque: bool, // `struct X;`: only pointers to it can be used
     pub pos: Pos,
