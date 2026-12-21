@@ -626,7 +626,7 @@ impl Types {
             }
             TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.names_itself(t, name, depth),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(|t| self.names_itself(t, name, depth)),
-            TypeAst::Of(_, args, _) => args.iter().any(|t| self.names_itself(t, name, depth)),
+            TypeAst::Of(x) => x.1.iter().any(|t| self.names_itself(t, name, depth)),
         }
     }
 
@@ -682,7 +682,8 @@ impl Types {
                 };
                 Ty::FnPtr(ps, Box::new(r))
             }
-            TypeAst::Of(n, list, pos) => {
+            TypeAst::Of(x) => {
+                let (n, list, pos) = &**x;
                 let list = list.iter().map(|t| self.resolve_in(t, args)).collect::<R<Vec<_>>>()?;
                 match self.generic_names.get(n) {
                     Some(&g) => self.instance(g, list, *pos)?,

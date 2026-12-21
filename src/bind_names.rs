@@ -80,7 +80,8 @@ impl Names {
         match t {
             TypeAst::Named(n, _) if self.params.contains(n) => {}
             TypeAst::Named(n, pos) => self.want(n, *pos),
-            TypeAst::Of(n, args, pos) => {
+            TypeAst::Of(x) => {
+                let (n, args, pos) = &**x;
                 self.want(n, *pos);
                 args.iter().for_each(|t| self.ty(t));
             }

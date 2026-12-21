@@ -4,7 +4,9 @@ use crate::lexer::{Digits, Pos};
 #[derive(Debug, Clone)]
 pub enum TypeAst {
     Named(String, Pos),
-    Of(String, Vec<TypeAst>, Pos), // `Option<i64>`: an enum with these types for its parameters
+    // `Option<i64>`: an enum with these types for its parameters (boxed: a type is part of
+    // every `Expr`, so its size counts)
+    Of(Box<(String, Vec<TypeAst>, Pos)>),
     Ptr(Box<TypeAst>),
     // `fn(i64, i32) -> i64`: address of a function with the platform C calling convention
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),

@@ -136,7 +136,7 @@ impl Parser {
                 args.push(self.ty()?);
             }
             self.close_angle()?;
-            return Ok(TypeAst::Of(name, args, pos));
+            return Ok(TypeAst::Of(Box::new((name, args, pos))));
         }
         Ok(TypeAst::Named(name, pos))
     }

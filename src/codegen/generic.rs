@@ -78,7 +78,8 @@ impl Types {
             TypeAst::Named(..) => self.resolve_any(t, &[]).map(|_| ()),
             TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.check_names(t, params, used),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).try_for_each(|t| self.check_names(t, params, used)),
-            TypeAst::Of(n, args, pos) => {
+            TypeAst::Of(x) => {
+                let (n, args, pos) = &**x;
                 match self.generic_names.get(n) {
                     Some(&g) => self.check_count(g, args.len(), *pos)?,
                     None => return err(*pos, format!("`{n}` is not an enum with types as parameters")),
@@ -173,7 +174,8 @@ impl Types {
                 ps.iter().zip(gs).for_each(|(t, g)| self.learn(t, g, args));
                 r.iter().for_each(|t| self.learn(t, g, args));
             }
-            (TypeAst::Of(n, ts, _), Ty::Enum(i, _)) => {
+            (TypeAst::Of(x), Ty::Enum(i, _)) => {
+                let (n, ts, _) = &**x;
                 if let Some((g, gs)) = &self.tag(*i).of {
                     if self.generics[*g].def.name == *n {
                         ts.iter().zip(gs).for_each(|(t, g)| self.learn(t, g, args));
