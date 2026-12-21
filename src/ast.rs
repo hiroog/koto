@@ -7,8 +7,8 @@ pub enum TypeAst {
     Ptr(Box<TypeAst>),
     // `fn(i64, i32) -> i64`: address of a function with the platform C calling convention
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
-    // `[T; N]`: N elements of T, back to back (as in C)
-    Array(Box<TypeAst>, u32),
+    // `[T; N]`: N elements of T, back to back (as in C); N is a constant expression
+    Array(Box<TypeAst>, Box<Expr>),
 }
 
 #[derive(Debug)]
@@ -48,7 +48,7 @@ pub struct ExternDef {
     pub pos: Pos,
 }
 
-// `const NAME: T = literal;`
+// `const NAME: T = constant expression;`
 #[derive(Debug)]
 pub struct ConstDef {
     pub name: String,
@@ -76,7 +76,7 @@ pub struct Program {
     pub externs: Vec<ExternDef>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     pub tail: Option<Box<Expr>>,
@@ -96,7 +96,7 @@ pub enum UnOp {
     Not,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Let { name: String, mutable: bool, ty: Option<TypeAst>, init: Expr, pos: Pos },
     Assign { target: Expr, op: Option<BinOp>, value: Expr, pos: Pos },
@@ -109,13 +109,13 @@ pub enum Stmt {
     Return(Option<Expr>, Pos),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     Int(i64, Option<String>, bool), // value, suffix, written in hex
     Float(f64, Option<String>),
@@ -135,5 +135,5 @@ pub enum ExprKind {
     Block(Block),
     AddrOf(Box<Expr>),             // &place
     ArrayLit(Vec<Expr>),           // [a, b, c]
-    ArrayRepeat(Box<Expr>, u32),   // [x; N]
+    ArrayRepeat(Box<Expr>, Box<Expr>), // [x; N], N constant
 }

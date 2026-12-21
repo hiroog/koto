@@ -43,6 +43,7 @@ const VK_LEFT: i32 = 0x25;
 const VK_UP: i32 = 0x26;
 const VK_RIGHT: i32 = 0x27;
 const VK_DOWN: i32 = 0x28;
+const KEYS: i32 = 256;                              // virtual key codes
 const KEY_A: i32 = 0x41;                            // letter keys are the ASCII capitals
 const KEY_D: i32 = 0x44;
 const KEY_E: i32 = 0x45;
@@ -251,7 +252,10 @@ fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 
 // ---------------------------------------------------------------- constant data
 const PARTICLES: i32 = 8192;                        // a multiple of 8
-const BLOCKS: i64 = 1024;                           // PARTICLES / 8: f32x8 values per array
+const BLOCKS: i64 = PARTICLES as i64 / 8;           // f32x8 values per array
+const CUBES: i64 = 7;
+const VERTICES: i32 = 6 * 4;                        // of the cube's faces
+const INDICES: u32 = 6 * 6;
 
 struct Vertex { pos: [f32; 3], normal: [f32; 3] }
 struct Cube { at: Vec3, size: f32, spin: f32, tilt: f32, color: [f32; 4] }
@@ -260,7 +264,7 @@ struct Cube { at: Vec3, size: f32, spin: f32, tilt: f32, color: [f32; 4] }
 struct FrameConsts { view_proj: Mat4, eye: f32x4, right: f32x4, up: f32x4 }
 struct ObjectConsts { world: Mat4, color: [f32; 4] }
 
-static cubes: [Cube; 7] = [
+static cubes: [Cube; CUBES] = [
     Cube { at: Vec3 { x: 0.0, y: 3.2, z: 0.0 }, size: 0.55, spin: 1.3, tilt: 0.9, color: [1.0, 0.85, 0.35, 1.0] },
     Cube { at: Vec3 { x: 4.0, y: 1.4, z: 0.0 }, size: 0.80, spin: 0.7, tilt: 0.4, color: [0.95, 0.30, 0.25, 1.0] },
     Cube { at: Vec3 { x: 2.0, y: 1.2, z: 3.5 }, size: 0.70, spin: -0.9, tilt: 0.6, color: [0.95, 0.60, 0.20, 1.0] },
@@ -372,7 +376,7 @@ static mut minimized: bool;
 struct Camera { at: Vec3, yaw: f32, pitch: f32 }
 static start_camera: Camera = Camera { at: Vec3 { x: 0.0, y: 4.2, z: -11.0 }, yaw: 0.0, pitch: -0.22 };
 static mut camera: Camera;
-static mut keys: [bool; 256];                       // by virtual key code: is it down?
+static mut keys: [bool; KEYS];                      // by virtual key code: is it down?
 static mut mouse: POINT;
 static mut dragging: bool;
 static mut vsync: bool = true;
@@ -510,8 +514,8 @@ fn create_buffer(size: u32, bind: u32, usage: u32, data: *void, out: **Unknown, 
 
 // 4 vertices and 2 triangles for each of the 6 faces of the cube from -1 to 1
 fn create_cube() {
-    let mut vertices: [Vertex; 24] = [Vertex { .. }; 24];
-    let mut indices: [u16; 36] = [0; 36];
+    let mut vertices = [Vertex { .. }; VERTICES];
+    let mut indices = [0u16; INDICES];
     for f in 0..6 {
         let a = f % 3;                              // the axis of the normal
         let b = (a + 1) % 3;
@@ -527,8 +531,8 @@ fn create_cube() {
         let quad = [0, 1, 2, 0, 2, 3];
         for k in 0..6 { indices[f * 6 + k] = (f * 4 + quad[k]) as u16; }
     }
-    create_buffer(size_of::<[Vertex; 24]>(), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE, &vertices[0], &cube_vertices, 40);
-    create_buffer(size_of::<[u16; 36]>(), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE, &indices[0], &cube_indices, 41);
+    create_buffer(size_of::<[Vertex; VERTICES]>(), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE, &vertices[0], &cube_vertices, 40);
+    create_buffer(size_of::<[u16; INDICES]>(), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE, &indices[0], &cube_indices, 41);
 }
 
 // the views of the back buffer and of a depth buffer; made again whenever the window changes size
@@ -585,7 +589,7 @@ fn init(hwnd: i64) {
 fn draw_cube(world: Mat4, color: [f32; 4]) {
     let o = ObjectConsts { world: world, color: color };
     context.v.UpdateSubresource(context, object_buffer, 0, null, &o, 0, 0);
-    context.v.DrawIndexed(context, 36, 0, 0);
+    context.v.DrawIndexed(context, INDICES, 0, 0);
 }
 
 fn draw_particles() {
@@ -655,7 +659,7 @@ fn draw() {
     c.v.OMSetDepthStencilState(c, null, 0);
 
     draw_cube(place(vec3(14.0, 0.1, 14.0), vec3(0.0, -0.1, 0.0)), [0.42, 0.45, 0.52, 0.0]);   // the floor
-    for i in 0..7 {
+    for i in 0..CUBES {
         let q = &cubes[i];
         let turn = mul(rotate_x(time * q.tilt), rotate_y(time * q.spin));
         draw_cube(mul(turn, place(vec3(q.size, q.size, q.size), q.at)), q.color);
@@ -760,7 +764,7 @@ extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
         return 0;
     }
     if msg == WM_KILLFOCUS {                        // the key-up messages go to another window
-        keys = [false; 256];
+        keys = [false; KEYS];
         dragging = false;
         return 0;
     }

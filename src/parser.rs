@@ -83,7 +83,7 @@ impl Parser {
             // [T; N]
             let elem = self.ty()?;
             self.expect(Tok::Semi)?;
-            let n = self.array_len()?;
+            let n = Box::new(self.expr(false)?);
             self.expect(Tok::RBracket)?;
             return Ok(TypeAst::Array(Box::new(elem), n));
         }
@@ -121,15 +121,6 @@ impl Parser {
         }
         self.expect(Tok::RBrace)?;
         Ok(StructDef { name, fields, pos })
-    }
-
-    // the N of `[T; N]` / `[x; N]`: an integer literal
-    fn array_len(&mut self) -> R<u32> {
-        let pos = self.pos();
-        match self.bump() {
-            Tok::Int(n, None, _) if (1..=1 << 24).contains(&n) => Ok(n as u32),
-            t => err(pos, format!("array length must be an integer literal from 1 to 16777216, found {:?}", t)),
-        }
     }
 
     fn const_def(&mut self) -> R<ConstDef> {
@@ -447,7 +438,7 @@ impl Parser {
                 // [a, b, c] or [x; N]
                 let first = self.expr(false)?;
                 if self.eat(&Tok::Semi) {
-                    let n = self.array_len()?;
+                    let n = Box::new(self.expr(false)?);
                     self.expect(Tok::RBracket)?;
                     ExprKind::ArrayRepeat(Box::new(first), n)
                 } else {

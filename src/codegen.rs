@@ -143,24 +143,266 @@ impl StructInfo {
 pub struct Types {
     structs: Vec<StructInfo>,
     by_name: HashMap<String, usize>,
+    consts: Consts,
+}
+
+// Every `const`, evaluated.
+type Consts = HashMap<String, (Ty, Const)>;
+
+// The value of a constant expression. An integer is kept as the i64 that its type extends
+// to (by its own sign), an f32 as the f64 of the same value.
+#[derive(Clone, Copy, Debug)]
+enum Const {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+// `x` cut to the width of the integer type `t`, then extended by its sign
+fn wrap(x: i64, t: &Ty) -> i64 {
+    let (bits, signed) = t.int_bits().unwrap();
+    let up = 64 - bits;
+    if signed { x << up >> up } else { ((x as u64) << up >> up) as i64 }
 }
 
 impl Types {
-    fn build(defs: &[StructDef]) -> R<Types> {
+    fn build(defs: &[StructDef], consts: &[ConstDef]) -> R<Types> {
         let mut by_name = HashMap::new();
         for (i, d) in defs.iter().enumerate() {
             if by_name.insert(d.name.clone(), i).is_some() {
                 return err(d.pos, format!("struct `{}` defined twice", d.name));
             }
         }
-        let mut t = Types { structs: Vec::new(), by_name };
+        let mut t = Types { structs: Vec::new(), by_name, consts: HashMap::new() };
+        // array lengths in structs need the constants, `size_of` in a constant needs the
+        // structs: constants without `size_of` first, then the structs, then the others
+        let mut by_const = HashMap::new();
+        for c in consts {
+            if by_const.insert(c.name.as_str(), c).is_some() {
+                return err(c.pos, format!("`{}` defined twice", c.name));
+            }
+        }
+        for c in consts {
+            t.eval_const(c, &by_const, false, &mut Vec::new())?;
+        }
         let mut done: Vec<Option<StructInfo>> = (0..defs.len()).map(|_| None).collect();
         let mut state = vec![0u8; defs.len()];
         for i in 0..defs.len() {
             t.layout(i, defs, &mut done, &mut state)?;
         }
         t.structs = done.into_iter().map(|s| s.unwrap()).collect();
+        for c in consts {
+            t.eval_const(c, &by_const, true, &mut Vec::new())?;
+        }
         Ok(t)
+    }
+
+    // Evaluate one `const` after the constants it names. False: it needs `size_of`, and the
+    // structs are not laid out yet.
+    fn eval_const<'c>(&mut self, c: &'c ConstDef, all: &HashMap<&str, &'c ConstDef>, laid_out: bool, active: &mut Vec<&'c str>) -> R<bool> {
+        if self.consts.contains_key(&c.name) {
+            return Ok(true);
+        }
+        if active.contains(&c.name.as_str()) {
+            return err(c.pos, format!("constant `{}` is defined by itself", c.name));
+        }
+        active.push(&c.name);
+        let (mut names, mut ready) = (Vec::new(), true);
+        walk_expr(&c.value, &mut |e| match &e.kind {
+            ExprKind::Var(n) => names.push(n.clone()),
+            ExprKind::Call { name, .. } if name == "size_of" => ready = laid_out,
+            _ => {}
+        });
+        for n in names {
+            if let Some(d) = all.get(n.as_str()) {
+                ready &= self.eval_const(d, all, laid_out, active)?;
+            }
+        }
+        active.pop();
+        if ready {
+            let ty = self.resolve(&c.ty)?;
+            if !(ty.is_int() || ty.is_float() || ty == Ty::Bool) {
+                return err(c.pos, "a constant is a number or a `bool` (use a `static` for anything else)");
+            }
+            let v = self.constant(&c.value, &ty)?;
+            self.consts.insert(c.name.clone(), (ty, v));
+        }
+        Ok(ready)
+    }
+
+    // the value of a constant expression that must have type `want`
+    fn constant(&self, e: &Expr, want: &Ty) -> R<Const> {
+        let (t, v) = self.const_expr(e, Some(want))?;
+        if t != *want {
+            return err(e.pos, format!("constant: expected `{}`, found `{}`", self.show(want), self.show(&t)));
+        }
+        Ok(v)
+    }
+
+    // the N of `[T; N]`: any integer type
+    fn array_len(&self, e: &Expr) -> R<u32> {
+        match self.const_expr(e, None)? {
+            (t, Const::Int(n)) if (1..=1 << 24).contains(&n) && t.is_int() => Ok(n as u32),
+            (t, Const::Int(n)) if t.is_int() => err(e.pos, format!("array length must be from 1 to 16777216, found {n}")),
+            (t, _) => err(e.pos, format!("array length must be an integer, found `{}`", self.show(&t))),
+        }
+    }
+
+    // Evaluate a constant expression, by the typing and the arithmetic of run-time code.
+    fn const_expr(&self, e: &Expr, exp: Option<&Ty>) -> R<(Ty, Const)> {
+        let suffix = |suf: &Option<String>| suf.as_ref().map(|s| self.resolve(&TypeAst::Named(s.clone(), e.pos))).transpose();
+        let float = |t: Ty, x: f64| if t == Ty::F32 { (t, Const::Float(x as f32 as f64)) } else { (t, Const::Float(x)) };
+        let int = |v: i64, suf: &Option<String>, hex: bool| {
+            let t = suffix(suf)?.or(exp.filter(|t| t.is_int()).cloned()).unwrap_or(Ty::I64);
+            let (bits, signed) = t.int_bits().unwrap();
+            match int_literal(v, bits, signed, hex) {
+                Some(x) => Ok((t.clone(), Const::Int(wrap(x, &t)))),
+                None => err(e.pos, format!("{v} does not fit in {}", self.show(&t))),
+            }
+        };
+        match &e.kind {
+            ExprKind::Int(v, suf, hex) => int(*v, suf, *hex),
+            ExprKind::Float(v, suf) => Ok(float(suffix(suf)?.or(exp.filter(|t| t.is_float()).cloned()).unwrap_or(Ty::F64), *v)),
+            ExprKind::Bool(b) => Ok((Ty::Bool, Const::Bool(*b))),
+            ExprKind::Var(n) => match self.consts.get(n) {
+                Some(c) => Ok(c.clone()),
+                None if self.structs.len() < self.by_name.len() => {
+                    err(e.pos, format!("`{n}` is not a constant, or needs `size_of` (which the length of an array in a struct cannot use)"))
+                }
+                None => err(e.pos, format!("`{n}` is not a constant")),
+            },
+            ExprKind::Call { name, type_arg: Some(t), args } if name == "size_of" && args.is_empty() => {
+                if self.structs.len() < self.by_name.len() {
+                    return err(e.pos, "the length of an array in a struct cannot use `size_of`");
+                }
+                let t = self.resolve(t)?;
+                let it = exp.filter(|t| t.is_int()).cloned().unwrap_or(Ty::I64);
+                let size = wrap(self.size_align(&t).0 as i64, &it);
+                Ok((it, Const::Int(size)))
+            }
+            ExprKind::Unary(op, x) => {
+                if let (UnOp::Neg, ExprKind::Int(v, suf, false)) = (op, &x.kind) {
+                    return int(v.wrapping_neg(), suf, false);
+                }
+                let (t, v) = self.const_expr(x, exp)?;
+                Ok(match (op, v) {
+                    (UnOp::Neg, Const::Int(x)) => { let r = wrap(x.wrapping_neg(), &t); (t, Const::Int(r)) }
+                    (UnOp::Not, Const::Int(x)) => { let r = wrap(!x, &t); (t, Const::Int(r)) }
+                    (UnOp::Neg, Const::Float(x)) => (t, Const::Float(-x)),
+                    (UnOp::Not, Const::Bool(x)) => (t, Const::Bool(!x)),
+                    _ => return err(e.pos, format!("cannot apply {:?} to `{}`", op, self.show(&t))),
+                })
+            }
+            ExprKind::Cast(x, to) => {
+                let to = self.resolve(to)?;
+                let (from, v) = self.const_expr(x, None)?;
+                let r = match (v, &to) {
+                    _ if from == to => v,
+                    (Const::Int(x), t) if t.is_int() => Const::Int(wrap(x, t)),
+                    (Const::Bool(b), t) if t.is_int() => Const::Int(b as i64),
+                    (Const::Int(x), Ty::F32) => Const::Float(if from == Ty::U64 { x as u64 as f32 } else { x as f32 } as f64),
+                    (Const::Int(x), Ty::F64) => Const::Float(if from == Ty::U64 { x as u64 as f64 } else { x as f64 }),
+                    (Const::Float(x), t) if t.is_float() => return Ok(float(to, x)),
+                    (Const::Float(x), t) if t.is_int() => Const::Int(match t { // the nearest value of the type
+                        Ty::I8 => x as i8 as i64,
+                        Ty::I16 => x as i16 as i64,
+                        Ty::I32 => x as i32 as i64,
+                        Ty::I64 => x as i64,
+                        Ty::U8 => x as u8 as i64,
+                        Ty::U16 => x as u16 as i64,
+                        Ty::U32 => x as u32 as i64,
+                        _ => x as u64 as i64,
+                    }),
+                    _ => return err(e.pos, format!("cannot cast `{}` to `{}`", self.show(&from), self.show(&to))),
+                };
+                Ok((to, r))
+            }
+            ExprKind::Binary(op, l, r) => {
+                let compare = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+                let exp = if compare { None } else { exp };
+                let (lt, lv, rt, rv);
+                if FnCx::is_untyped_literal(l) && !FnCx::is_untyped_literal(r) {
+                    (rt, rv) = self.const_expr(r, exp)?;
+                    (lt, lv) = self.const_expr(l, Some(&rt))?;
+                } else {
+                    (lt, lv) = self.const_expr(l, exp)?;
+                    (rt, rv) = self.const_expr(r, Some(&lt))?;
+                }
+                if lt != rt {
+                    return err(e.pos, format!("operands of {:?} differ: `{}` vs `{}` (use `as` to convert)", op, self.show(&lt), self.show(&rt)));
+                }
+                self.const_binop(*op, lt, lv, rv, e.pos)
+            }
+            _ => err(e.pos, "a constant is needed here: literals, consts, operators, `as` and `size_of`"),
+        }
+    }
+
+    fn const_binop(&self, op: BinOp, t: Ty, l: Const, r: Const, pos: Pos) -> R<(Ty, Const)> {
+        use BinOp::*;
+        let compare = |o: Option<std::cmp::Ordering>| match op {
+            Eq => Some(o.is_some_and(|o| o.is_eq())),
+            Ne => Some(!o.is_some_and(|o| o.is_eq())),
+            Lt => Some(o.is_some_and(|o| o.is_lt())),
+            Le => Some(o.is_some_and(|o| o.is_le())),
+            Gt => Some(o.is_some_and(|o| o.is_gt())),
+            Ge => Some(o.is_some_and(|o| o.is_ge())),
+            _ => None,
+        };
+        let bad = || err(pos, format!("{:?} is not defined for `{}`", op, self.show(&t)));
+        let v = match (l, r) {
+            (Const::Int(a), Const::Int(b)) => {
+                let unsigned = t.is_unsigned();
+                let order = if unsigned { (a as u64).cmp(&(b as u64)) } else { a.cmp(&b) };
+                if let Some(c) = compare(Some(order)) {
+                    return Ok((Ty::Bool, Const::Bool(c)));
+                }
+                let x = match op {
+                    Add => a.wrapping_add(b),
+                    Sub => a.wrapping_sub(b),
+                    Mul => a.wrapping_mul(b),
+                    BitAnd => a & b,
+                    BitOr => a | b,
+                    BitXor => a ^ b,
+                    Div | Rem if b == 0 => return err(pos, "division by zero in a constant"),
+                    Div if unsigned => (a as u64 / b as u64) as i64,
+                    Rem if unsigned => (a as u64 % b as u64) as i64,
+                    // the one overflow, MIN / -1, is an error at run time too
+                    Div if b == -1 && a != 0 && wrap(a.wrapping_neg(), &t) == a => return err(pos, "overflow in a constant division"),
+                    Div => a.wrapping_div(b),
+                    Rem => a.wrapping_rem(b),
+                    Shl | Shr if !(0..t.int_bits().unwrap().0 as i64).contains(&b) => {
+                        return err(pos, format!("cannot shift `{}` by {b}", self.show(&t)));
+                    }
+                    Shl => a << b,
+                    Shr if unsigned => (a as u64 >> b) as i64,
+                    Shr => a >> b,
+                    _ => return bad(),
+                };
+                Const::Int(wrap(x, &t))
+            }
+            (Const::Float(a), Const::Float(b)) => {
+                if let Some(c) = compare(a.partial_cmp(&b)) {
+                    return Ok((Ty::Bool, Const::Bool(c)));
+                }
+                let x = match op {
+                    Add => a + b,
+                    Sub => a - b,
+                    Mul => a * b,
+                    Div => a / b,
+                    _ => return bad(),
+                };
+                Const::Float(if t == Ty::F32 { x as f32 as f64 } else { x })
+            }
+            (Const::Bool(a), Const::Bool(b)) => Const::Bool(match op {
+                And | BitAnd => a & b,
+                Or | BitOr => a | b,
+                Eq => a == b,
+                Ne | BitXor => a != b,
+                _ => return bad(),
+            }),
+            _ => unreachable!("both sides have type t"),
+        };
+        Ok((t, v))
     }
 
     // compute layout of struct i after its by-value dependencies (detects infinite size)
@@ -239,7 +481,7 @@ impl Types {
         Ok(match t {
             TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
-            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), *n),
+            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), self.array_len(n)?),
             TypeAst::Fn(ps, r) => {
                 let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
                 let r = match r {
@@ -610,7 +852,7 @@ struct Lowered {
 // Declare and define every function of the program in `module` (JIT or object file).
 // With `c_entry`, also define the C `main(argc, argv) -> i32` that the C runtime calls.
 fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entry: bool) -> R<Lowered> {
-    let types = Types::build(&prog.structs)?;
+    let types = Types::build(&prog.structs, &prog.consts)?;
     let ptr_ty = module.target_config().pointer_type();
 
     // runtime imports (platform C calling convention)
@@ -695,29 +937,10 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
         fns.insert(e.name.clone(), FnInfo { idx: usize::MAX, inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
     }
-    // constants: `const NAME: T = literal;`, substituted at each use
-    let mut consts: HashMap<String, (Ty, &Expr)> = HashMap::new();
-    for c in &prog.consts {
-        if consts.contains_key(&c.name) || fns.contains_key(&c.name) {
-            return err(c.pos, format!("`{}` defined twice", c.name));
-        }
-        let ty = types.resolve(&c.ty)?;
-        let lit = match &c.value.kind {
-            ExprKind::Unary(UnOp::Neg, x) => &x.kind,
-            k => k,
-        };
-        let ok = match lit {
-            ExprKind::Int(..) => ty.is_int(),
-            ExprKind::Float(..) => ty.is_float(),
-            ExprKind::Bool(_) => ty == Ty::Bool && matches!(c.value.kind, ExprKind::Bool(_)),
-            _ => false,
-        };
-        if !ok {
-            return err(c.value.pos, format!("constant `{}` must be a `{}` literal", c.name, types.show(&ty)));
-        }
-        consts.insert(c.name.clone(), (ty, &c.value));
+    if let Some(c) = prog.consts.iter().find(|c| fns.contains_key(&c.name)) {
+        return err(c.pos, format!("`{}` defined twice", c.name));
     }
-    let statics = define_statics(module, prog, &types, &fns, &consts)?;
+    let statics = define_statics(module, prog, &types, &fns)?;
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
         _ => return err(Pos { line: 1, col: 1 }, "no `fn main()` found"),
@@ -749,7 +972,6 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 b,
                 types: &types,
                 fns: &fns,
-                consts: &consts,
                 statics: &statics,
                 prog,
                 expanded: &mut expanded,
@@ -834,10 +1056,10 @@ struct StaticInfo {
 // Each static is one object with C layout: `static mut` in writable data, `static` in
 // read-only data, all zeros in .bss. The initial bytes are computed here, at compile time;
 // no code runs before `main`.
-fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &HashMap<String, FnInfo>, consts: &HashMap<String, (Ty, &Expr)>) -> R<HashMap<String, StaticInfo>> {
+fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &HashMap<String, FnInfo>) -> R<HashMap<String, StaticInfo>> {
     let mut out = HashMap::new();
     for s in &prog.statics {
-        if out.contains_key(&s.name) || consts.contains_key(&s.name) || fns.contains_key(&s.name) {
+        if out.contains_key(&s.name) || types.consts.contains_key(&s.name) || fns.contains_key(&s.name) {
             return err(s.pos, format!("`{}` defined twice", s.name));
         }
         let ty = types.resolve(&s.ty)?;
@@ -848,7 +1070,7 @@ fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &
         let id = module.declare_data(&format!("koto_static_{}", s.name), Linkage::Local, s.mutable, false).unwrap();
         let mut desc = DataDescription::new();
         desc.set_align(align.max(8) as u64);
-        let mut image = StaticImage { module: &mut *module, types, fns, consts, desc: &mut desc, bytes: Vec::new(), relocs: false };
+        let mut image = StaticImage { module: &mut *module, types, fns, desc: &mut desc, bytes: Vec::new(), relocs: false };
         if let Some(e) = &s.init {
             image.bytes = vec![0; size as usize];
             image.value(e, &ty, 0)?;
@@ -881,7 +1103,6 @@ struct StaticImage<'a> {
     module: &'a mut dyn Module,
     types: &'a Types,
     fns: &'a HashMap<String, FnInfo>,
-    consts: &'a HashMap<String, (Ty, &'a Expr)>,
     desc: &'a mut DataDescription, // receives the addresses (relocations)
     bytes: Vec<u8>,
     relocs: bool,
@@ -898,15 +1119,7 @@ impl StaticImage<'_> {
 
     // write the constant `e`, which must have type `ty`, at byte offset `off`
     fn value(&mut self, e: &Expr, ty: &Ty, off: u32) -> R<()> {
-        let consts = self.consts;
         match (&e.kind, ty) {
-            (ExprKind::Var(n), _) if consts.contains_key(n) => {
-                let (cty, v) = &consts[n];
-                if cty != ty {
-                    return self.mismatch(e.pos, ty, cty);
-                }
-                self.value(v, ty, off)
-            }
             (ExprKind::Var(n), _) if self.fns.get(n).is_some_and(|f| f.cabi.is_some()) => {
                 let f = &self.fns[n];
                 let fty = Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone()));
@@ -926,19 +1139,13 @@ impl StaticImage<'_> {
                 self.relocs = true;
                 Ok(())
             }
-            (ExprKind::Bool(b), Ty::Bool) => {
-                self.put(off, &[*b as u8]);
-                Ok(())
-            }
-            (_, t) if t.is_float() => {
-                let x = self.float(e, ty)?;
-                if *t == Ty::F32 { self.put(off, &(x as f32).to_le_bytes()) } else { self.put(off, &x.to_le_bytes()) }
-                Ok(())
-            }
-            (_, t) if t.is_int() => {
-                let x = self.int(e, ty)?;
-                let size = self.types.size_align(ty).0 as usize;
-                self.put(off, &x.to_le_bytes()[..size]);
+            (_, t) if t.is_int() || t.is_float() || *t == Ty::Bool => {
+                match self.types.constant(e, ty)? {
+                    Const::Int(x) => self.put(off, &x.to_le_bytes()[..self.types.size_align(ty).0 as usize]),
+                    Const::Float(x) if *t == Ty::F32 => self.put(off, &(x as f32).to_le_bytes()),
+                    Const::Float(x) => self.put(off, &x.to_le_bytes()),
+                    Const::Bool(b) => self.put(off, &[b as u8]),
+                }
                 Ok(())
             }
             (ExprKind::ArrayLit(xs), Ty::Array(t, n)) => {
@@ -952,7 +1159,8 @@ impl StaticImage<'_> {
                 Ok(())
             }
             (ExprKind::ArrayRepeat(x, m), Ty::Array(t, n)) => {
-                if m != n {
+                let m = self.types.array_len(m)?;
+                if m != *n {
                     return err(e.pos, format!("expected {n} elements, found {m}"));
                 }
                 let (es, _) = self.types.size_align(t);
@@ -977,70 +1185,7 @@ impl StaticImage<'_> {
     }
 
     fn not_constant<T>(&self, e: &Expr, ty: &Ty) -> R<T> {
-        err(e.pos, format!("a static needs a constant `{}` here: literals, consts, integer `+ - * & | ^ <<`, `size_of`, structs, arrays, strings, `null` and `extern fn` names (set anything else in `main`)", self.types.show(ty)))
-    }
-
-    fn float(&mut self, e: &Expr, ty: &Ty) -> R<f64> {
-        let consts = self.consts;
-        match &e.kind {
-            ExprKind::Float(v, suf) => match suf.as_deref() {
-                Some("f32") if *ty != Ty::F32 => self.mismatch(e.pos, ty, &Ty::F32),
-                Some("f64") if *ty != Ty::F64 => self.mismatch(e.pos, ty, &Ty::F64),
-                _ => Ok(*v),
-            },
-            ExprKind::Unary(UnOp::Neg, x) => Ok(-self.float(x, ty)?),
-            ExprKind::Var(n) if consts.contains_key(n) => {
-                let (cty, v) = &consts[n];
-                if cty == ty { self.float(v, ty) } else { self.mismatch(e.pos, ty, cty) }
-            }
-            _ => self.not_constant(e, ty),
-        }
-    }
-
-    // The low bits of the result are the value; it wraps at the width of `ty`, as at run time.
-    fn int(&mut self, e: &Expr, ty: &Ty) -> R<i64> {
-        let consts = self.consts;
-        let (bits, signed) = ty.int_bits().unwrap();
-        let lit = |v: i64, suf: &Option<String>, hex: bool| {
-            if let Some(s) = suf {
-                let st = self.types.resolve(&TypeAst::Named(s.clone(), e.pos))?;
-                if st != *ty {
-                    return self.mismatch(e.pos, ty, &st);
-                }
-            }
-            match int_literal(v, bits, signed, hex) {
-                Some(x) => Ok(x),
-                None => err(e.pos, format!("{v} does not fit in {}", self.types.show(ty))),
-            }
-        };
-        match &e.kind {
-            ExprKind::Int(v, suf, hex) => lit(*v, suf, *hex),
-            ExprKind::Unary(UnOp::Neg, x) => match &x.kind {
-                ExprKind::Int(v, suf, false) => lit(v.wrapping_neg(), suf, false),
-                _ => Ok(self.int(x, ty)?.wrapping_neg()),
-            },
-            ExprKind::Var(n) if consts.contains_key(n) => {
-                let (cty, v) = &consts[n];
-                if cty == ty { self.int(v, ty) } else { self.mismatch(e.pos, ty, cty) }
-            }
-            ExprKind::Call { name, type_arg: Some(t), args } if name == "size_of" && args.is_empty() => {
-                Ok(self.types.size_align(&self.types.resolve(t)?).0 as i64)
-            }
-            ExprKind::Binary(op, l, r) => {
-                let (a, b) = (self.int(l, ty)?, self.int(r, ty)?);
-                Ok(match op {
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    BinOp::Mul => a.wrapping_mul(b),
-                    BinOp::BitAnd => a & b,
-                    BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
-                    BinOp::Shl if (0..bits as i64).contains(&b) => a << b,
-                    _ => return self.not_constant(e, ty),
-                })
-            }
-            _ => self.not_constant(e, ty),
-        }
+        err(e.pos, format!("a static needs a constant `{}` here: constant expressions, structs, arrays, strings, `null` and `extern fn` names (set anything else in `main`)", self.types.show(ty)))
     }
 }
 
@@ -1102,7 +1247,6 @@ struct FnCx<'a, 'f> {
     b: FunctionBuilder<'f>,
     types: &'a Types,
     fns: &'a HashMap<String, FnInfo>,
-    consts: &'a HashMap<String, (Ty, &'a Expr)>,
     statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
     expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
@@ -1188,7 +1332,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
         let args = self.b.block_params(entry).to_vec();
-        self.mem_uses = mem_uses(&f.body, self.consts);
+        self.mem_uses = mem_uses(&f.body, &self.types.consts);
         let mut scope = HashMap::new();
         let mut k = 0;
         for (p, ty) in f.params.iter().zip(params) {
@@ -1446,16 +1590,23 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 Some(l) => Place::Vars { ty: l.ty.clone(), vars: l.vars.clone(), mutable: l.mutable, name: name.clone() },
                 None => {
-                    let (consts, fns, statics) = (self.consts, self.fns, self.statics);
+                    let (types, fns, statics) = (self.types, self.fns, self.statics);
                     if let Some(s) = statics.get(name) {
                         let gv = self.module.declare_data_in_func(s.id, self.b.func);
                         let addr = self.b.ins().symbol_value(types::I64, gv);
                         return Ok(Some(Place::Mem { ty: s.ty.clone(), addr, off: 0, ro: (!s.mutable).then(|| name.clone()) }));
                     }
-                    if let Some((ty, value)) = consts.get(name) {
-                        let v = self.expr(value, Some(ty))?;
-                        self.expect_ty(value.pos, ty, &v.ty, &format!("constant `{name}`"))?;
-                        return Ok(Some(Place::Val(v)));
+                    if let Some((ty, value)) = types.consts.get(name) {
+                        let it = Types::scalar_ir(ty).unwrap();
+                        let v = match *value {
+                            // iconst wants the bits zero-extended
+                            Const::Int(x) if it.bits() < 64 => self.b.ins().iconst(it, x & ((1i64 << it.bits()) - 1)),
+                            Const::Int(x) => self.b.ins().iconst(it, x),
+                            Const::Float(x) if *ty == Ty::F32 => self.b.ins().f32const(x as f32),
+                            Const::Float(x) => self.b.ins().f64const(x),
+                            Const::Bool(b) => self.b.ins().iconst(it, b as i64),
+                        };
+                        return Ok(Some(Place::Val(V::one(ty.clone(), v))));
                     }
                     if let Some(f) = fns.get(name) {
                         // a function used as a value: its address
@@ -1549,10 +1700,25 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `a[i]` on an array value. A constant index selects registers or a fixed offset;
     // a variable index needs the array in memory (address + i * element size, unchecked
     // like pointer indexing).
+    // Array lengths and constant indices are found by name, without looking at the locals:
+    // a local with the name of a constant must not silently mean the constant.
+    fn no_hidden_const(&self, e: &Expr) -> R<()> {
+        let mut hidden = None;
+        walk_expr(e, &mut |x| match &x.kind {
+            ExprKind::Var(n) if self.types.consts.contains_key(n) && self.lookup(n).is_some() => hidden = Some((x.pos, n.clone())),
+            _ => {}
+        });
+        match hidden {
+            Some((pos, n)) => err(pos, format!("the variable `{n}` hides the constant `{n}` here: rename it")),
+            None => Ok(()),
+        }
+    }
+
     fn array_index(&mut self, bp: Place, elem: Ty, n: u32, idx: &Expr) -> R<Option<Place>> {
         let (es, _) = self.types.size_align(&elem);
         let nl = self.types.nleaves(&elem);
-        if let Some(k) = const_index(idx, self.consts) {
+        if let Some(k) = const_index(idx, &self.types.consts) {
+            self.no_hidden_const(idx)?;
             if k < 0 || k >= n as i64 {
                 return err(idx.pos, format!("index {k} is out of bounds for `[{}; {n}]`", self.show(&elem)));
             }
@@ -1747,8 +1913,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if let Some(t) = &want {
                     self.expect_ty(x.pos, t, &v.ty, "array element")?;
                 }
-                let vals = (0..*n).flat_map(|_| v.vals.iter().copied()).collect();
-                Ok(V { ty: Ty::Array(Box::new(v.ty), *n), vals })
+                self.no_hidden_const(n)?;
+                let n = self.types.array_len(n)?;
+                let vals = (0..n).flat_map(|_| v.vals.iter().copied()).collect();
+                Ok(V { ty: Ty::Array(Box::new(v.ty), n), vals })
             }
             ExprKind::Unary(op, inner) => {
                 // `-128` is one literal (so it fits in i8), not the negation of 128
@@ -2674,7 +2842,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
 
-        let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, self.consts));
+        let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, &self.types.consts));
         let mut scope = HashMap::new();
         for (p, a) in def.params.iter().zip(args) {
             let local = self.bind(&p.name, &a.ty, &a.vals, p.mutable);
@@ -2737,7 +2905,7 @@ enum Step {
 // is decided when the local's type is known (Types::path_in_value).
 type MemUses = HashMap<String, Vec<Vec<Step>>>;
 
-fn mem_uses(body: &Block, consts: &HashMap<String, (Ty, &Expr)>) -> MemUses {
+fn mem_uses(body: &Block, consts: &Consts) -> MemUses {
     let mut out = MemUses::new();
     walk_block(body, &mut |e| match &e.kind {
         ExprKind::AddrOf(x) => {
@@ -2772,10 +2940,13 @@ fn root_path(e: &Expr) -> Option<(String, Vec<Step>)> {
 }
 
 // an index known at compile time: a literal or a constant
-fn const_index(e: &Expr, consts: &HashMap<String, (Ty, &Expr)>) -> Option<i64> {
+fn const_index(e: &Expr, consts: &Consts) -> Option<i64> {
     match &e.kind {
         ExprKind::Int(k, ..) => Some(*k),
-        ExprKind::Var(n) => consts.get(n).and_then(|(_, v)| const_index(v, consts)),
+        ExprKind::Var(n) => match consts.get(n) {
+            Some((_, Const::Int(k))) => Some(*k),
+            _ => None,
+        },
         _ => None,
     }
 }
