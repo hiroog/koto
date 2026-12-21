@@ -152,26 +152,28 @@ fn resize(w: i32, h: i32) {
 }
 
 extern fn wndproc(hwnd: HWND, msg: u32, wp: u64, lp: i64) -> i64 {
-    if msg == WM_SIZE {
-        let w = lp as u16 as i32;
-        let h = (lp >> 16) as u16 as i32;
-        // the first WM_SIZE comes before the swap chain exists; minimized windows are 0 x 0
-        if swap != null && w > 0 && h > 0 {
-            resize(w, h);
-            draw();
+    match msg {
+        WM_SIZE => {
+            let w = lp as u16 as i32;
+            let h = (lp >> 16) as u16 as i32;
+            // the first WM_SIZE comes before the swap chain exists; minimized windows are 0 x 0
+            if swap != null && w > 0 && h > 0 {
+                resize(w, h);
+                draw();
+            }
+            0
         }
-        return 0;
+        WM_PAINT => {
+            ValidateRect(hwnd, null);
+            if swap != null { draw(); }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
-    if msg == WM_PAINT {
-        ValidateRect(hwnd, null);
-        if swap != null { draw(); }
-        return 0;
-    }
-    if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        return 0;
-    }
-    DefWindowProcA(hwnd, msg, wp, lp)
 }
 
 fn main() -> i64 {

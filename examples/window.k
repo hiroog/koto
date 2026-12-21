@@ -116,43 +116,43 @@ fn draw() {
 // ---------------------------------------------------------------- the window procedure
 // Windows calls this (C calling convention) for every message to the window.
 extern fn wndproc(hwnd: HWND, msg: u32, wp: u64, lp: i64) -> i64 {
-    if msg == WM_TIMER {
-        if !app.paused {
-            app.frame += 1;
+    match msg {
+        WM_TIMER => {
+            if !app.paused {
+                app.frame += 1;
+                draw();
+                InvalidateRect(hwnd, null, 0);
+            }
+            0
+        }
+        WM_PAINT => {
+            let hdc = BeginPaint(hwnd, &app.ps);
+            BitBlt(hdc, 0, 0, app.width, app.height, app.memdc, 0, 0, SRCCOPY);
+            EndPaint(hwnd, &app.ps);
+            0
+        }
+        WM_ERASEBKGND => 1,                         // the whole client area is painted by WM_PAINT: no flicker
+        WM_LBUTTONDOWN => {
+            // x and y are signed 16-bit halves of lParam (GET_X_LPARAM / GET_Y_LPARAM)
+            let p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            if PtInRect(&app.button, p) != 0 {          // POINT goes by value, in one register
+                app.paused = !app.paused;
+            } else {
+                app.cx = p.x;
+                app.cy = p.y;
+                app.click_frame = app.frame;
+            }
             draw();
             InvalidateRect(hwnd, null, 0);
+            0
         }
-        return 0;
-    }
-    if msg == WM_PAINT {
-        let hdc = BeginPaint(hwnd, &app.ps);
-        BitBlt(hdc, 0, 0, app.width, app.height, app.memdc, 0, 0, SRCCOPY);
-        EndPaint(hwnd, &app.ps);
-        return 0;
-    }
-    if msg == WM_ERASEBKGND {
-        return 1; // the whole client area is painted by WM_PAINT: no flicker
-    }
-    if msg == WM_LBUTTONDOWN {
-        // x and y are signed 16-bit halves of lParam (GET_X_LPARAM / GET_Y_LPARAM)
-        let p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
-        if PtInRect(&app.button, p) != 0 {          // POINT goes by value, in one register
-            app.paused = !app.paused;
-        } else {
-            app.cx = p.x;
-            app.cy = p.y;
-            app.click_frame = app.frame;
+        WM_DESTROY => {
+            KillTimer(hwnd, 1);
+            PostQuitMessage(0);
+            0
         }
-        draw();
-        InvalidateRect(hwnd, null, 0);
-        return 0;
+        _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
-    if msg == WM_DESTROY {
-        KillTimer(hwnd, 1);
-        PostQuitMessage(0);
-        return 0;
-    }
-    DefWindowProcA(hwnd, msg, wp, lp)
 }
 
 fn main() -> i64 {

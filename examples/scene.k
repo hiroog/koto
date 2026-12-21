@@ -558,58 +558,62 @@ fn frame(hwnd: HWND) {
 }
 
 extern fn wndproc(hwnd: HWND, msg: u32, wp: u64, lp: i64) -> i64 {
-    if msg == WM_SIZE {
-        let w = lp as u16 as i32;
-        let h = (lp >> 16) as u16 as i32;
-        minimized = w == 0 || h == 0;
-        // the first WM_SIZE comes before the swap chain exists
-        if swap != null && !minimized {
-            resize(w, h);
-            frame(hwnd);
+    match msg {
+        WM_SIZE => {
+            let w = lp as u16 as i32;
+            let h = (lp >> 16) as u16 as i32;
+            minimized = w == 0 || h == 0;
+            // the first WM_SIZE comes before the swap chain exists
+            if swap != null && !minimized {
+                resize(w, h);
+                frame(hwnd);
+            }
+            0
         }
-        return 0;
-    }
-    if msg == WM_KEYDOWN {
-        if wp == VK_ESCAPE { DestroyWindow(hwnd); }
-        if wp == KEY_V && !keys[wp] { vsync = !vsync; }
-        if wp == KEY_R { camera = start_camera; }
-        keys[wp & 255] = true;
-        return 0;
-    }
-    if msg == WM_KEYUP {
-        keys[wp & 255] = false;
-        return 0;
-    }
-    if msg == WM_KILLFOCUS {                        // the key-up messages go to another window
-        keys = [false; KEYS];
-        dragging = false;
-        return 0;
-    }
-    if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
-        let p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
-        if msg == WM_LBUTTONDOWN {
-            dragging = true;
-            SetCapture(hwnd);
-        } else if msg == WM_LBUTTONUP {
+        WM_KEYDOWN => {
+            if wp == VK_ESCAPE { DestroyWindow(hwnd); }
+            if wp == KEY_V && !keys[wp] { vsync = !vsync; }
+            if wp == KEY_R { camera = start_camera; }
+            keys[wp & 255] = true;
+            0
+        }
+        WM_KEYUP => {
+            keys[wp & 255] = false;
+            0
+        }
+        WM_KILLFOCUS => {                    // the key-up messages go to another window
+            keys = [false; KEYS];
             dragging = false;
-            ReleaseCapture();
-        } else if dragging {
-            look((p.x - mouse.x) as f32 * 0.005, (mouse.y - p.y) as f32 * 0.005);
+            0
         }
-        mouse = p;
-        return 0;
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
+            let p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            match msg {
+                WM_LBUTTONDOWN => {
+                    dragging = true;
+                    SetCapture(hwnd);
+                }
+                WM_LBUTTONUP => {
+                    dragging = false;
+                    ReleaseCapture();
+                }
+                _ => if dragging { look((p.x - mouse.x) as f32 * 0.005, (mouse.y - p.y) as f32 * 0.005); },
+            }
+            mouse = p;
+            0
+        }
+        WM_MOUSEWHEEL => {                   // 120 per notch, in the high half of wParam
+            let notches = (wp >> 16) as i16 as f32 / 120.0;
+            camera.at = add(camera.at, scale(camera_forward(), notches));
+            camera.at.y = max(camera.at.y, 0.3);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcA(hwnd, msg, wp, lp),
     }
-    if msg == WM_MOUSEWHEEL {                       // 120 per notch, in the high half of wParam
-        let notches = (wp >> 16) as i16 as f32 / 120.0;
-        camera.at = add(camera.at, scale(camera_forward(), notches));
-        camera.at.y = max(camera.at.y, 0.3);
-        return 0;
-    }
-    if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        return 0;
-    }
-    DefWindowProcA(hwnd, msg, wp, lp)
 }
 
 fn main() -> i64 {
