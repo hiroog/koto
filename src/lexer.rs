@@ -174,40 +174,28 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
             }
             continue;
         }
+        if b[i..].starts_with(b"\"\"\"") {
+            let (bytes, end) = multiline_string(src, i, pos)?;
+            line += src[i..end].matches('\n').count() as u32;
+            col = (end - src[..end].rfind('\n').unwrap()) as u32; // the closing `"""` is on a later line
+            i = end;
+            out.push((Tok::Str(bytes), pos));
+            continue;
+        }
         if c == b'"' {
             // string literal: \n \t \r \0 \\ \" \xNN
             i += 1;
             let mut bytes = Vec::new();
             loop {
                 if i >= b.len() || b[i] == b'\n' {
-                    return err(pos, "unterminated string literal");
+                    return err(pos, "unterminated string literal (write `\"\"\"` for one with several lines)");
                 }
                 match b[i] {
                     b'"' => {
                         i += 1;
                         break;
                     }
-                    b'\\' => {
-                        let esc = *b.get(i + 1).unwrap_or(&0);
-                        i += 2;
-                        bytes.push(match esc {
-                            b'n' => b'\n',
-                            b't' => b'\t',
-                            b'r' => b'\r',
-                            b'0' => 0,
-                            b'\\' => b'\\',
-                            b'"' => b'"',
-                            b'x' => {
-                                let hex = src.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
-                                i += 2;
-                                match hex {
-                                    Some(v) => v,
-                                    None => return err(pos, "bad \\x escape (need two hex digits)"),
-                                }
-                            }
-                            _ => return err(pos, format!("unknown escape `\\{}`", esc as char)),
-                        });
-                    }
+                    b'\\' => bytes.push(escape(src, &mut i, pos)?),
                     ch => {
                         bytes.push(ch);
                         i += 1;
@@ -274,4 +262,86 @@ pub fn lex(src: &str) -> Result<Vec<(Tok, Pos)>, CompileError> {
     }
     out.push((Tok::Eof, Pos { line, col }));
     Ok(out)
+}
+
+// the byte written as an escape sequence; `i` is at the `\` and moves past the sequence
+fn escape(src: &str, i: &mut usize, pos: Pos) -> Result<u8, CompileError> {
+    let esc = *src.as_bytes().get(*i + 1).unwrap_or(&0);
+    *i += 2;
+    Ok(match esc {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'0' => 0,
+        b'\\' => b'\\',
+        b'"' => b'"',
+        b'x' => {
+            let hex = src.get(*i..*i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+            *i += 2;
+            match hex {
+                Some(v) => v,
+                None => return err(pos, "bad \\x escape (need two hex digits)"),
+            }
+        }
+        _ => return err(pos, format!("unknown escape `\\{}`", esc as char)),
+    })
+}
+
+// A string of several lines. `start` is at the opening `"""`; returns the bytes and the
+// index after the closing one:
+//     let s = """
+//         first
+//           second
+//         """;                     // "first\n  second"
+// The text starts on the line after the opening quotes and ends before the line of the
+// closing quotes, whose indentation is removed from every line. Lines are joined by \n
+// even if the source file has CRLF line ends. Escapes work as in "..".
+fn multiline_string(src: &str, start: usize, pos: Pos) -> Result<(Vec<u8>, usize), CompileError> {
+    let body = start + 3;
+    let eol = |from: usize| src[from..].find('\n').map_or(src.len(), |n| from + n);
+    let first = eol(body);
+    if !src[body..first].trim().is_empty() {
+        return err(pos, "the text of a `\"\"\"` string starts on the next line");
+    }
+    // find the line that starts with the closing quotes
+    let mut lines = Vec::new();
+    let mut at = first + 1;
+    let (indent, end) = loop {
+        if at > src.len() {
+            return err(pos, "unterminated `\"\"\"` string (the closing `\"\"\"` goes on a line of its own)");
+        }
+        let e = eol(at);
+        let text = src[at..e].trim_start_matches([' ', '\t']);
+        if text.starts_with("\"\"\"") {
+            let q = e - text.len();
+            break (&src[at..q], q + 3);
+        }
+        lines.push((at, src[at..e].strip_suffix('\r').map_or(e, |l| at + l.len())));
+        at = e + 1;
+    };
+    let mut out = Vec::new();
+    for (k, &(from, to)) in lines.iter().enumerate() {
+        if k > 0 {
+            out.push(b'\n');
+        }
+        let here = Pos { line: pos.line + 1 + k as u32, col: 1 };
+        let mut i = if src[from..to].starts_with(indent) {
+            from + indent.len()
+        } else if src[from..to].trim().is_empty() {
+            to // a blank line may be shorter than the indentation
+        } else {
+            return err(here, "this line is indented less than the closing `\"\"\"` (or mixes tabs and spaces differently)");
+        };
+        while i < to {
+            if src.as_bytes()[i] == b'\\' {
+                out.push(escape(&src[..to], &mut i, here)?);
+            } else if src.as_bytes()[i..to].starts_with(b"\"\"\"") {
+                return err(here, "the closing `\"\"\"` goes on a line of its own (write `\\\"\"\"` for quotes in the text)");
+            } else {
+                out.push(src.as_bytes()[i]);
+                i += 1;
+            }
+        }
+    }
+    Ok((out, end))
 }

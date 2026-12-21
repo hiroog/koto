@@ -144,6 +144,24 @@ static layout_desc: [D3D11_INPUT_ELEMENT_DESC; 2] = [
     D3D11_INPUT_ELEMENT_DESC { SemanticName: "POSITION", Format: DXGI_FORMAT_R32G32_FLOAT, .. },
     D3D11_INPUT_ELEMENT_DESC { SemanticName: "COLOR", Format: DXGI_FORMAT_R32G32B32_FLOAT, AlignedByteOffset: 8, .. },
 ];
+static vertex_hlsl: *u8 = """
+    struct V {
+        float4 pos : SV_Position;
+        float3 color : COLOR;
+    };
+
+    V main(float2 p : POSITION, float3 c : COLOR) {
+        V v;
+        v.pos = float4(p, 0, 1);
+        v.color = c;
+        return v;
+    }
+    """;
+static pixel_hlsl: *u8 = """
+    float4 main(float4 pos : SV_Position, float3 color : COLOR) : SV_Target {
+        return float4(color, 1);
+    }
+    """;
 static background: [f32; 4] = [0.07, 0.08, 0.12, 1.0];
 static IID_ID3D11Texture2D: GUID = GUID { a: 0x6f15aaf2, b: 0xd208, c: 0x4e89, d: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c] };
 
@@ -210,8 +228,8 @@ fn init(hwnd: i64) {
     check(hr, 10);
     create_target();
 
-    let vs = compile("struct V { float4 pos : SV_Position; float3 color : COLOR; }; V main(float2 p : POSITION, float3 c : COLOR) { V v; v.pos = float4(p, 0, 1); v.color = c; return v; }", "vs_4_0", 11);
-    let ps = compile("float4 main(float4 pos : SV_Position, float3 color : COLOR) : SV_Target { return float4(color, 1); }", "ps_4_0", 12);
+    let vs = compile(vertex_hlsl, "vs_4_0", 11);
+    let ps = compile(pixel_hlsl, "ps_4_0", 12);
     check(device.v.CreateVertexShader(device, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), 0, &vertex_shader), 13);
     check(device.v.CreatePixelShader(device, ps.v.GetBufferPointer(ps), ps.v.GetBufferSize(ps), 0, &pixel_shader), 14);
     check(device.v.CreateInputLayout(device, &layout_desc[0], 2, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), &layout), 15);
