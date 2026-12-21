@@ -14,10 +14,10 @@ pub enum Tok {
     Float(f64, Option<String>), // value, optional suffix (f32, f64)
     Str(Vec<u8>),               // "..." with escapes resolved
     // keywords
-    Fn, Inline, Extern, Const, Static, Let, Mut, Struct, If, Else, While, Loop, For, In, Break, Continue, Return, As, True, False, Null,
+    Fn, Inline, Extern, Const, Static, Let, Mut, Struct, Enum, Match, If, Else, While, Loop, For, In, Break, Continue, Return, As, True, False, Null,
     // punctuation
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
-    Comma, Semi, Colon, ColonColon, Arrow, Dot, DotDot,
+    Comma, Semi, Colon, ColonColon, Arrow, FatArrow, Dot, DotDot, DotDotEq,
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, Ne, Lt, Le, Gt, Ge,
     AndAnd, OrOr, Bang, Amp, Pipe, Caret, Shl, Shr,
@@ -79,6 +79,8 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
                 "let" => Tok::Let,
                 "mut" => Tok::Mut,
                 "struct" => Tok::Struct,
+                "enum" => Tok::Enum,
+                "match" => Tok::Match,
                 "if" => Tok::If,
                 "else" => Tok::Else,
                 "while" => Tok::While,
@@ -208,10 +210,17 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
             out.push((Tok::Str(bytes), pos));
             continue;
         }
+        if b[i..].starts_with(b"..=") {
+            out.push((Tok::DotDotEq, pos));
+            i += 3;
+            col += 3;
+            continue;
+        }
         let two = if i + 1 < b.len() { [c, b[i + 1]] } else { [c, 0] };
         let t2 = match &two {
             b"::" => Some(Tok::ColonColon),
             b"->" => Some(Tok::Arrow),
+            b"=>" => Some(Tok::FatArrow),
             b".." => Some(Tok::DotDot),
             b"==" => Some(Tok::EqEq),
             b"!=" => Some(Tok::Ne),

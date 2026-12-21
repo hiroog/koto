@@ -24,12 +24,14 @@ impl Names {
         let mut n = Names::default();
         n.declared.extend(p.types.iter().map(|d| d.name.clone()));
         n.declared.extend(p.structs.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.enums.iter().map(|d| d.name.clone()));
         n.declared.extend(p.consts.iter().map(|d| d.name.clone()));
         n.declared.extend(p.statics.iter().map(|d| d.name.clone()));
         n.declared.extend(p.externs.iter().map(|d| d.name.clone()));
         n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
         p.types.iter().for_each(|d| n.ty(&d.ty));
         p.structs.iter().flat_map(|d| &d.fields).for_each(|f| n.ty(&f.1));
+        p.enums.iter().flat_map(|d| &d.variants).flat_map(|v| &v.fields).for_each(|f| n.ty(&f.1));
         for d in &p.consts {
             d.ty.iter().for_each(|t| n.ty(t));
             n.expr(&d.value);
@@ -159,6 +161,24 @@ impl Names {
                 self.expr(cond);
                 self.block(then);
                 els.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::Variant(v) => v.fields.iter().for_each(|f| self.expr(&f.1)),
+            ExprKind::Match(on, arms) => {
+                self.expr(on);
+                for a in arms {
+                    for (p, _) in &a.pats {
+                        match p {
+                            Pattern::Value(x) => self.expr(x),
+                            Pattern::Range(x, y, _) => {
+                                self.expr(x);
+                                self.expr(y);
+                            }
+                            Pattern::Variant(v) => self.locals.extend(v.names.iter().filter_map(|b| b.name.clone())),
+                            Pattern::Any => {}
+                        }
+                    }
+                    self.expr(&a.body);
+                }
             }
             ExprKind::Block(b) => self.block(b),
             ExprKind::ArrayLit(xs) => xs.iter().for_each(|x| self.expr(x)),

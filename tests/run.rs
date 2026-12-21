@@ -769,3 +769,174 @@ fn bound_examples() {
         }
     });
 }
+
+#[test]
+fn enums() {
+    for name in ["enums.k", "expr_tree.k", "tokens.k"] {
+        expected_output(name, &[]);
+        expected_output(name, &["--debug", "--verify"]);
+    }
+}
+
+// the numbers that a program prints, in one line
+fn numbers(test: &str, code: &str, want: &str) {
+    let d = dir(test);
+    let src = source(&d, "t.k", code);
+    for flags in [&["--verify"][..], &["--opt=none"], &["--debug"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stderr), "");
+            assert_eq!(text(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "), want, "{flags:?}");
+        }
+    }
+}
+
+// statics, elements, numbers of variants, tables of jumps at the ends of the types
+#[test]
+fn enum_values() {
+    numbers("enum_values", r#"
+enum E { A(i32), B(f32, i64), C }
+enum K { X, Y, Z, W }
+enum Big: i64 { P = -5, Q = 7000000000 }
+enum U: u64 { P = 0xFFFFFFFFFFFFFFFF, Q = 1 }
+struct Holder { k: K, e: E, arr: [E; 3] }
+enum V { A(f32x4), B(i32, f32x4), C(f64, f32), N(E) }
+static mut h: Holder;
+static table: [K; 3] = [K::Z, K::X, K::W];
+static es: [E; 2] = [E::B(1.5, 9), E::A(4)];
+fn k(x: K) -> i32 { match x { K::X => 10, K::Y | K::Z => 20, K::W => return 30 } }
+fn sum(s: [E]) -> i64 { let mut t = 0; for x in s { t += match x { E::A(a) => a as i64, E::B(_, n) => n, E::C => 100 }; } t }
+fn v(x: V) -> f32 { match x { V::A(q) => q.x + q.w, V::B(i, q) => (i as f32) + q.y, V::C(d, f) => (d as f32) + f, V::N(e) => match e { E::B(f, ..) => f, _ => -1.0 } } }
+fn bump(s: [E]) { for mut x in s { match x { E::A(mut a) => a += 1, E::B(mut f, mut n) => { f = 0.5; n *= 2; } _ => x = E::A(7), } } }
+fn big(b: Big) -> i64 { match b { Big::P => 1, Big::Q => 2 } }
+fn u(b: U) -> i64 { match b { U::P => 1, U::Q => 2 } }
+fn dense(x: i64) -> i64 { match x { -2 => 1, -1 => 2, 0 => 3, 1 => 4, 5..8 => 5, _ => 0 } }
+fn dense8(x: i8) -> i64 { match x { -128 => 1, -127 => 2, -126 => 3, -125 => 4, 127 => 9, _ => 0 } }
+fn dense64(x: u64) -> i64 { match x { 0xFFFFFFFFFFFFFFFF => 1, 0xFFFFFFFFFFFFFFFE => 2, 0xFFFFFFFFFFFFFFFD => 3, 0xFFFFFFFFFFFFFFFC => 4, _ => 0 } }
+fn main() {
+    print(k(K::Y)); print(k(table[2])); print(k(h.k)); print(sum(es[..]));
+    let mut a = [E::A(1), E::B(2.0, 3), E::C];
+    print(sum(a[..])); bump(a[..]); print(sum(a[..]));
+    match a[1] { E::B(f, _) => print(f), _ => {} }
+    print(v(V::A(f32x4(1.0, 2.0, 3.0, 4.0)))); print(v(V::B(3, f32x4(1.0, 2.0, 3.0, 4.0)))); print(v(V::C(1.0, 0.5))); print(v(V::N(E::B(6.5, 1)))); print(v(V::N(E::C)));
+    print(big(Big::P)); print(big(Big::Q)); print(u(U::P)); print(u(U::Q)); print(Big::Q as i64); print(u({ U::P }));
+    let mut i = -3; while i < 10 { print(dense(i)); i += 1; }
+    print(dense(4294967296)); print(dense(-4294967298));
+    print(dense8(-128)); print(dense8(-125)); print(dense8(127)); print(dense8(0));
+    print(dense64(0xFFFFFFFFFFFFFFFC)); print(dense64(0xFFFFFFFFFFFFFFFF)); print(dense64(3));
+    h.e = E::B(1.0, 77); h.arr[1] = h.e; h.k = K::W;
+    match h.arr[1] { E::B(_, n) => print(n), _ => print(0) }
+    let mut j = 1; h.arr[j] = E::C; print(sum(h.arr[..]));
+    let b = true; print(match b { true => 1, false => 0 });
+    let x = match 3 { 0..=5 => 1.5f32, _ => 2.0 }; print(x);
+    print(size_of::<E>()); print(size_of::<V>()); print(size_of::<K>());
+}
+"#, "20 30 10 13 104 15 0.5 5 5 1.5 6.5 -1 1 2 1 2 7000000000 1 0 1 2 3 4 0 0 0 5 5 5 0 0 0 0 1 4 9 0 4 1 0 77 100 1 1.5 16 32 1");
+}
+
+// values of different types in the same registers, `inline fn`, pointers to enums
+#[test]
+fn enum_layouts() {
+    numbers("enum_layouts", r#"
+enum E { A(i32), B(f32, i64), C }
+enum V { A(f32x4), B(i32, f32x4), C(f64, f32), N(E) }
+enum K { X, Y }
+enum Deep { L([i32; 3]), S { a: E, b: [u8; 5] }, P(fn(i32) -> i32) }
+extern fn abs(k: i32) -> i32;
+type Alias = E;
+inline fn pick(e: E) -> i32 { match e { E::A(x) => { if x > 5 { return 100; } x } E::B(..) => return -1, _ => 0 } }
+fn mk(i: i32) -> V { match i { 0 => V::A(f32x4(1.0, 2.0, 3.0, 4.0)), 1 => V::B(7, f32x4(5.0, 6.0, 7.0, 8.0)), 2 => V::C(2.5, 0.5), _ => V::N(E::B(9.0, 10)) } }
+fn show(v: V) { match v { V::A(q) => print(q.w), V::B(i, q) => { print(i); print(q.z); } V::C(a, b) => { print(a); print(b); } V::N(Unused) => print(pick(Unused)) } }
+extern fn twice(x: i32) -> i32 { x * 2 }
+fn deep(d: Deep) -> i32 { match d { Deep::L(a) => a[0] + a[2], Deep::S { b, .. } => b[4] as i32, Deep::P(f) => f(21) } }
+fn swap(k: K) -> K { match k { K::X => K::Y, K::Y => K::X } }
+fn main() {
+    for i in 0..4 { show(mk(i as i32)); }
+    print(pick(Alias::A(3))); print(pick(E::A(6))); print(pick(E::C));
+    print(deep(Deep::L([1, 2, 3]))); print(deep(Deep::S { b: [1, 2, 3, 4, 5], .. })); print(deep(Deep::P(twice)));
+    print(swap(K::X) as i32);
+    let ps = alloc::<E>(3); ps[1] = E::B(2.0, 3);
+    match &ps[1] { E::B(x, y) => print(y), _ => {} }
+    let p = &ps[1]; match p { E::B(mut x, _) => x = 4.0, _ => {} } match ps[1] { E::B(x, _) => print(x), _ => {} }
+    let x = match ps[0] { E::A(n) => { let y = n + 1; y * 2 } _ => 0 }; print(x);
+}
+"#, "4 7 7 2.5 0.5 -1 3 100 0 4 5 42 1 3 4 2");
+}
+
+// memory may hold a number that no variant has (zeroed memory: if none is 0)
+#[test]
+fn debug_match() {
+    crash_with("debug_match", "\
+enum K { X = 1, Y }
+fn f(p: *K) -> i32 {
+    match p { K::X => 1, K::Y => 2 }
+}
+fn main() {
+    f(alloc::<K>(1));
+}
+", &["--debug"], 3, "koto: this `match` got an enum that is no variant: its number is 0\n  at f (t.k:3)\n  at main (t.k:6)\n");
+}
+
+#[test]
+fn match_errors() {
+    let d = dir("match_errors");
+    for (line, message) in [
+        ("match e { E::A(x) => {} }", "this `match` does not handle `E::B`, `E::C` (`_ => ..` takes all others)"),
+        ("match k { K::X => {}, K::Y => {} }", "this `match` does not handle `K::Z` (`_ => ..` takes all others)"),
+        ("match e { E::Q => {}, _ => {} }", "enum `E` has no variant `Q`"),
+        ("match k { K::X => 1, _ => true };", "the arms of this `match` differ: `i64` vs `bool`"),
+        ("match n { 1 => {} }", "a `match` on `i32` needs an arm `_ => ..` for all other values"),
+        ("match k { K::X | K::X => {} _ => {} }", "a value here is already taken by a pattern above"),
+        ("match n { 1..5 => {} 4 => {} _ => {} }", "a value here is already taken by a pattern above"),
+        ("match k { _ => {} K::X => {} }", "never reached: the `_` above takes every value"),
+        ("match e { E::A => {} _ => {} }", "write `E::A(..)`: the variant has values"),
+        ("match e { E::A(x, y) => {} _ => {} }", "`E::A` has 1 value(s), 2 named (`..` leaves out the last ones)"),
+        ("match e { E::C { x } => {} _ => {} }", "field `y` of `E::C` is not in the pattern (`..` leaves out the others)"),
+        ("match e { E::C { z, .. } => {} _ => {} }", "`E::C` has no field `z`"),
+        ("match e { E::A(mut x) => {} _ => {} }", "`x` cannot be `mut`: declare `e` with `let mut`"),
+        ("match e { E::A(x) | E::B(_, x) => {} _ => {} }", "an arm with several patterns cannot name their values (write `_`, or an arm for each)"),
+        ("match e { E::A(3) => {} _ => {} }", "a value in a pattern gets a name, or `_`: look at it with a `match` in the arm"),
+        ("match n { m => {} }", "`m` is not a constant (`_` takes every other value)"),
+        ("match n { 5..5 => {} _ => {} }", "this range is empty"),
+        ("match n { 1 if n > 2 => {} _ => {} }", "a pattern has no condition: write an `if` in the arm"),
+        ("match n { K::X => {} _ => {} }", "pattern: expected `i32`, found `K`"),
+        ("match k { E::A(_) => {} _ => {} }", "pattern: expected `K`, found `E`"),
+        ("match 1.5 { 1.5 => {} _ => {} }", "`match` works on enums, integers and `bool`, found `f64`"),
+        ("let a = E::A(1.5);", "value of `E::A`: expected `i32`, found `f64`"),
+        ("let a = E::A;", "write `E::A(..)`: the variant has values"),
+        ("let a = E::A(1, 2);", "`E::A` has 1 value(s), 2 given"),
+        ("let a = E::C { x: 1 };", "missing field `y` in `E::C` (end the literal with `..` to make the other fields zero)"),
+        ("let a = Q::X;", "unknown enum `Q`"),
+        ("if e == e {}", "Eq is not defined for `E`, which has values (use `match`)"),
+        ("if k < k {}", "Lt is not defined for `K`"),
+        ("print(k);", "cannot print `K` (print its number: `x as i32`)"),
+        ("print(e.x);", "`E` is an enum: get at its values with `match`"),
+        ("let a: i32 = k;", "initializer of `a`: expected `i32`, found `K`"),
+        ("let a = 1 as K;", "cannot cast `i64` to `K`"),
+        ("let a = K::X as f32;", "cannot cast `K` to `f32`"),
+    ] {
+        let e = compile_error(&d, &format!("enum E {{ A(i32), B(f32, i64), C {{ x: i32, y: i32 }} }} enum K {{ X, Y, Z }} fn f(e: E, k: K, n: i32) {{ {line} }} fn main() {{}}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+}
+
+#[test]
+fn enum_errors() {
+    let d = dir("enum_errors");
+    for (line, message) in [
+        ("enum R { A(R) }", "enum `R` contains itself by value (use a pointer)"),
+        ("enum R { A(S) } struct S { r: R }", "struct `S` contains itself by value (use a pointer)"),
+        ("enum R { A, A }", "variant `A` defined twice"),
+        ("enum R { A = 1, B = 1 }", "`A` and `B` have the same number, 1"),
+        ("enum R: u8 { A = 255, B }", "the number of `B` does not fit in `u8`"),
+        ("enum R {}", "enum `R` has no variants"),
+        ("enum R: f32 { A }", "the tag of an enum is an integer, found `f32`"),
+        ("enum R { A = n }", "the number of a variant is an integer literal"),
+        ("struct R {} enum R { A }", "type `R` defined twice"),
+        ("enum R { X { a: i32, a: i32 } }", "field `a` defined twice"),
+        ("enum R { A(i32) } const c: R = R::A(1);", "a constant is a number, a `bool` or an enum without values (use a `static` for anything else)"),
+        ("enum R { A(i32), B } extern fn abs(r: R) -> i32;", "extern fn `abs`: `R` cannot cross the C calling convention (numbers, pointers and structs only)"),
+    ] {
+        let e = compile_error(&d, &format!("{line} fn main() {{}}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+}

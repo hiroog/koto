@@ -47,18 +47,20 @@ fn load_uses(path: &str, prog: &mut ast::Program, binding: bool) -> Result<(), l
         })?;
         let mut p = parser::Parser::new(lexer::lex(&src, k as u32 + 1)?).program()?;
         if let Some(pos) = p.fns.first().map(|f| f.pos).or(p.uses.first().map(|u| u.pos)) {
-            return lexer::err(pos, "a file that is used can only hold `struct`, `type`, `const`, `static` and `extern .. ;`");
+            return lexer::err(pos, "a file that is used can only hold `struct`, `enum`, `type`, `const`, `static` and `extern .. ;`");
         }
         all.types.append(&mut p.types);
         all.consts.append(&mut p.consts);
         all.statics.append(&mut p.statics);
         all.structs.append(&mut p.structs);
+        all.enums.append(&mut p.enums);
         all.externs.append(&mut p.externs);
     }
     all.types.append(&mut prog.types);
     all.consts.append(&mut prog.consts);
     all.statics.append(&mut prog.statics);
     all.structs.append(&mut prog.structs);
+    all.enums.append(&mut prog.enums);
     all.externs.append(&mut prog.externs);
     all.fns = std::mem::take(&mut prog.fns);
     all.uses = std::mem::take(&mut prog.uses);

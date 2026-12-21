@@ -20,6 +20,74 @@ pub struct StructDef {
     pub pos: Pos,
 }
 
+// `enum NAME [: tag type] { A, B = 5, C(T, T), D { x: T } }`: one of these, with its values
+#[derive(Debug)]
+pub struct EnumDef {
+    pub name: String,
+    pub tag: Option<TypeAst>,
+    pub variants: Vec<VariantDef>,
+    pub pos: Pos,
+}
+
+#[derive(Debug)]
+pub struct VariantDef {
+    pub name: String,
+    pub fields: Vec<(String, TypeAst)>, // those of `C(T, T)` are called 0 and 1
+    pub value: Option<Expr>,            // the number in the tag
+    pub pos: Pos,
+}
+
+// How the values of a variant are written: `A`, `C(..)`, `D { .. }`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Unit,
+    Tuple,
+    Named,
+}
+
+// `Enum::Variant`, `Enum::Variant(a, b)`, `Enum::Variant { x: a, .. }`
+#[derive(Debug, Clone)]
+pub struct VariantLit {
+    pub ty: String,
+    pub name: String,
+    pub form: Form,
+    pub fields: Vec<(String, Expr)>,
+    pub rest: bool, // ends with `..` (other fields are zero)
+}
+
+// `pattern | pattern => body`
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pats: Vec<(Pattern, Pos)>,
+    pub body: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Any,                     // `_`
+    Value(Expr),             // a constant
+    Range(Expr, Expr, bool), // `a..b`, `a..=b` (true)
+    Variant(VariantPat),
+}
+
+// like VariantLit, with names for the values
+#[derive(Debug, Clone)]
+pub struct VariantPat {
+    pub ty: String,
+    pub name: String,
+    pub form: Form,
+    pub names: Vec<PatName>,
+    pub rest: bool, // ends with `..` (other fields are left out)
+}
+
+#[derive(Debug, Clone)]
+pub struct PatName {
+    pub field: String,
+    pub name: Option<String>, // None: `_`
+    pub mutable: bool,
+    pub pos: Pos,
+}
+
 // `type NAME = T;`: another name for a type
 #[derive(Debug)]
 pub struct TypeDef {
@@ -94,6 +162,7 @@ pub struct Program {
     pub consts: Vec<ConstDef>,
     pub statics: Vec<StaticDef>,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub fns: Vec<FnDef>,
     pub externs: Vec<ExternDef>,
 }
@@ -165,8 +234,10 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     SliceOf(Box<Expr>, Option<Box<Expr>>, Option<Box<Expr>>), // x[a..b]; without a: from 0, without b: to the end
     StructLit { name: String, fields: Vec<(String, Expr)>, rest: bool }, // rest: ends with `..` (other fields are zero)
+    Variant(Box<VariantLit>),
     Cast(Box<Expr>, TypeAst),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
+    Match(Box<Expr>, Vec<Arm>),
     Block(Block),
     AddrOf(Box<Expr>),             // &place
     ArrayLit(Vec<Expr>),           // [a, b, c]

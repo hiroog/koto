@@ -203,6 +203,13 @@ pub extern "C" fn koto_lengths_failed(first: i64, len: i64) -> ! {
     unsafe { ExitProcess(3) }
 }
 
+// `match` on an enum whose tag is not the number of any variant
+#[unsafe(no_mangle)]
+pub extern "C" fn koto_match_failed(tag: i64) -> ! {
+    report_here(format_args!("this `match` got an enum that is no variant: its number is {tag}"));
+    unsafe { ExitProcess(3) }
+}
+
 // p[from..to] of a pointer to anything
 #[unsafe(no_mangle)]
 pub extern "C" fn koto_check_range(p: usize, from: i64, to: i64, size: i64) {

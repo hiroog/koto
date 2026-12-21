@@ -62,6 +62,7 @@ impl Parser {
             match self.peek() {
                 Tok::Eof => break,
                 Tok::Struct => p.structs.push(self.struct_def()?),
+                Tok::Enum => p.enums.push(self.enum_def()?),
                 Tok::Fn | Tok::Inline => p.fns.push(self.fn_def()?),
                 Tok::Extern => match self.extern_def()? {
                     Ok(f) => p.fns.push(f),
@@ -71,7 +72,7 @@ impl Parser {
                 Tok::Static => p.statics.push(self.static_def()?),
                 Tok::Ident(w) if w == "type" => p.types.push(self.type_def()?),
                 Tok::Ident(w) if w == "use" => p.uses.push(self.use_def()?),
-                t => return err(self.pos(), format!("expected `fn`, `struct`, `extern`, `const`, `static`, `type` or `use`, found {:?}", t)),
+                t => return err(self.pos(), format!("expected `fn`, `struct`, `enum`, `extern`, `const`, `static`, `type` or `use`, found {:?}", t)),
             }
         }
         Ok(p)
@@ -152,6 +153,12 @@ impl Parser {
         if self.eat(&Tok::Semi) {
             return Ok(StructDef { name, fields: Vec::new(), opaque: true, pos });
         }
+        let fields = self.field_defs()?;
+        Ok(StructDef { name, fields, opaque: false, pos })
+    }
+
+    // `{ a: T, b: T }`
+    fn field_defs(&mut self) -> R<Vec<(String, TypeAst)>> {
         self.expect(Tok::LBrace)?;
         let mut fields = Vec::new();
         while self.peek() != &Tok::RBrace {
@@ -163,7 +170,39 @@ impl Parser {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(StructDef { name, fields, opaque: false, pos })
+        Ok(fields)
+    }
+
+    fn enum_def(&mut self) -> R<EnumDef> {
+        let pos = self.pos();
+        self.bump();
+        let name = self.ident()?;
+        let tag = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+        self.expect(Tok::LBrace)?;
+        let mut variants = Vec::new();
+        while self.peek() != &Tok::RBrace {
+            let pos = self.pos();
+            let name = self.ident()?;
+            let mut fields = Vec::new();
+            if self.peek() == &Tok::LBrace {
+                fields = self.field_defs()?;
+            } else if self.eat(&Tok::LParen) {
+                while self.peek() != &Tok::RParen {
+                    fields.push((fields.len().to_string(), self.ty()?));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Tok::RParen)?;
+            }
+            let value = if self.eat(&Tok::Eq) { Some(self.expr(false)?) } else { None };
+            variants.push(VariantDef { name, fields, value, pos });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RBrace)?;
+        Ok(EnumDef { name, tag, variants, pos })
     }
 
     fn const_def(&mut self) -> R<ConstDef> {
@@ -292,6 +331,140 @@ impl Parser {
         Ok(Stmt::ForEach { items, body: self.block()?, pos })
     }
 
+    // after `match`
+    fn match_arms(&mut self) -> R<ExprKind> {
+        let on = Box::new(self.expr(true)?);
+        self.expect(Tok::LBrace)?;
+        let mut arms = Vec::new();
+        while self.peek() != &Tok::RBrace {
+            let mut pats = Vec::new();
+            self.eat(&Tok::Pipe);
+            loop {
+                let pos = self.pos();
+                pats.push((self.pattern()?, pos));
+                if !self.eat(&Tok::Pipe) {
+                    break;
+                }
+            }
+            if self.peek() == &Tok::If {
+                return err(self.pos(), "a pattern has no condition: write an `if` in the arm");
+            }
+            self.expect(Tok::FatArrow)?;
+            let pos = self.pos();
+            // `{ .. }` ends the arm; anything else needs a `,` before the next one
+            if self.peek() == &Tok::LBrace {
+                let body = Expr { kind: ExprKind::Block(self.block()?), pos };
+                arms.push(Arm { pats, body });
+                self.eat(&Tok::Comma);
+                continue;
+            }
+            let stmt = |s| Expr { kind: ExprKind::Block(Block { stmts: vec![s], tail: None }), pos };
+            let body = match self.peek() {
+                Tok::Break => {
+                    self.bump();
+                    stmt(Stmt::Break(pos))
+                }
+                Tok::Continue => {
+                    self.bump();
+                    stmt(Stmt::Continue(pos))
+                }
+                Tok::Return => {
+                    self.bump();
+                    let v = if matches!(self.peek(), Tok::Comma | Tok::RBrace) { None } else { Some(self.expr(false)?) };
+                    stmt(Stmt::Return(v, pos))
+                }
+                _ => {
+                    let e = self.expr(false)?;
+                    match self.assign_op() {
+                        Some(op) => stmt(Stmt::Assign { target: e, op, value: self.expr(false)?, pos }),
+                        None => e,
+                    }
+                }
+            };
+            arms.push(Arm { pats, body });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RBrace)?;
+        Ok(ExprKind::Match(on, arms))
+    }
+
+    fn pattern(&mut self) -> R<Pattern> {
+        let word = match self.peek() {
+            Tok::Ident(w) => w.clone(),
+            _ => String::new(),
+        };
+        if word == "_" {
+            self.bump();
+            return Ok(Pattern::Any);
+        }
+        if word.is_empty() || self.peek_at(1) != &Tok::ColonColon {
+            let from = self.unary(true)?;
+            let last = self.peek() == &Tok::DotDotEq;
+            if last || self.peek() == &Tok::DotDot {
+                self.bump();
+                return Ok(Pattern::Range(from, self.unary(true)?, last));
+            }
+            return Ok(Pattern::Value(from));
+        }
+        self.bump();
+        self.bump();
+        let mut v = VariantPat { ty: word, name: self.ident()?, form: Form::Unit, names: Vec::new(), rest: false };
+        let end = match self.peek() {
+            Tok::LParen => Tok::RParen,
+            Tok::LBrace => Tok::RBrace,
+            _ => return Ok(Pattern::Variant(v)),
+        };
+        v.form = if end == Tok::RParen { Form::Tuple } else { Form::Named };
+        self.bump();
+        while self.peek() != &end {
+            if self.eat(&Tok::DotDot) {
+                v.rest = true;
+                break;
+            }
+            let pos = self.pos();
+            let mut mutable = self.eat(&Tok::Mut);
+            let mut name = self.pattern_name()?;
+            let mut field = v.names.len().to_string();
+            if v.form == Form::Named {
+                // `x`, or `x: name`
+                field = name.clone();
+                if !mutable && self.eat(&Tok::Colon) {
+                    mutable = self.eat(&Tok::Mut);
+                    name = self.pattern_name()?;
+                }
+            }
+            v.names.push(PatName { field, name: (name != "_").then_some(name), mutable, pos });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(end)?;
+        Ok(Pattern::Variant(v))
+    }
+
+    fn pattern_name(&mut self) -> R<String> {
+        if !matches!(self.peek(), Tok::Ident(_)) || self.peek_at(1) == &Tok::ColonColon {
+            return err(self.pos(), "a value in a pattern gets a name, or `_`: look at it with a `match` in the arm");
+        }
+        self.ident()
+    }
+
+    // `=`, `+=`, ..
+    fn assign_op(&mut self) -> Option<Option<BinOp>> {
+        let op = match self.peek() {
+            Tok::Eq => None,
+            Tok::PlusEq => Some(BinOp::Add),
+            Tok::MinusEq => Some(BinOp::Sub),
+            Tok::StarEq => Some(BinOp::Mul),
+            Tok::SlashEq => Some(BinOp::Div),
+            _ => return None,
+        };
+        self.bump();
+        Some(op)
+    }
+
     fn block(&mut self) -> R<Block> {
         self.expect(Tok::LBrace)?;
         let mut stmts = Vec::new();
@@ -342,16 +515,7 @@ impl Parser {
                 }
                 _ => {
                     let e = self.expr(false)?;
-                    let op = match self.peek() {
-                        Tok::Eq => Some(None),
-                        Tok::PlusEq => Some(Some(BinOp::Add)),
-                        Tok::MinusEq => Some(Some(BinOp::Sub)),
-                        Tok::StarEq => Some(Some(BinOp::Mul)),
-                        Tok::SlashEq => Some(Some(BinOp::Div)),
-                        _ => None,
-                    };
-                    if let Some(op) = op {
-                        self.bump();
+                    if let Some(op) = self.assign_op() {
                         let value = self.expr(false)?;
                         self.expect(Tok::Semi)?;
                         stmts.push(Stmt::Assign { target: e, op, value, pos });
@@ -360,7 +524,7 @@ impl Parser {
                     } else if self.peek() == &Tok::RBrace {
                         tail = Some(Box::new(e));
                         break;
-                    } else if matches!(e.kind, ExprKind::If { .. } | ExprKind::Block(_)) {
+                    } else if matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_)) {
                         stmts.push(Stmt::Expr(e));
                     } else {
                         return err(self.pos(), format!("expected `;`, found {:?}", self.peek()));
@@ -467,7 +631,7 @@ impl Parser {
                 }
                 // `obj.v.Method(..)`, `table[i](..)`, `get()(..)`; not after `if {}` / `{}`,
                 // where `(` starts the next statement
-                Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Block(_)) => {
+                Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_)) => {
                     self.bump();
                     let args = self.call_args()?;
                     let kind = match e.kind {
@@ -493,6 +657,48 @@ impl Parser {
         }
         self.expect(Tok::RParen)?;
         Ok(args)
+    }
+
+    // does `{ field: value }` start here?
+    fn at_fields(&self) -> bool {
+        self.peek() == &Tok::LBrace
+            && (matches!(self.peek_at(1), Tok::RBrace | Tok::DotDot) || matches!((self.peek_at(1), self.peek_at(2)), (Tok::Ident(_), Tok::Colon)))
+    }
+
+    // `{ a: x, b: y, .. }`; true: there is a `..`
+    fn fields(&mut self) -> R<(Vec<(String, Expr)>, bool)> {
+        self.expect(Tok::LBrace)?;
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while self.peek() != &Tok::RBrace {
+            // `..` last: every field not written is zero
+            if self.eat(&Tok::DotDot) {
+                rest = true;
+                break;
+            }
+            let f = self.ident()?;
+            self.expect(Tok::Colon)?;
+            fields.push((f, self.expr(false)?));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::RBrace)?;
+        Ok((fields, rest))
+    }
+
+    // after `ty::name`
+    fn variant(&mut self, ty: String, name: String, ns: bool) -> R<ExprKind> {
+        let (form, fields, rest) = if self.eat(&Tok::LParen) {
+            let args = self.call_args()?;
+            (Form::Tuple, args.into_iter().enumerate().map(|(k, a)| (k.to_string(), a)).collect(), false)
+        } else if !ns && self.at_fields() {
+            let (fields, rest) = self.fields()?;
+            (Form::Named, fields, rest)
+        } else {
+            (Form::Unit, Vec::new(), false)
+        };
+        Ok(ExprKind::Variant(Box::new(VariantLit { ty, name, form, fields, rest })))
     }
 
     fn primary(&mut self, ns: bool) -> R<Expr> {
@@ -547,6 +753,12 @@ impl Parser {
                 };
                 ExprKind::If { cond: Box::new(cond), then, els }
             }
+            Tok::Match => self.match_arms()?,
+            Tok::Ident(name) if self.peek() == &Tok::ColonColon && matches!(self.peek_at(1), Tok::Ident(_)) => {
+                self.bump();
+                let variant = self.ident()?;
+                self.variant(name, variant, ns)?
+            }
             Tok::Ident(name) => {
                 // call: name(...) or name::<T>(...)
                 let mut type_arg = None;
@@ -562,24 +774,8 @@ impl Parser {
                 if self.eat(&Tok::LParen) {
                     let args = self.call_args()?;
                     ExprKind::Call { name, type_arg, args }
-                } else if !ns && self.peek() == &Tok::LBrace && (matches!(self.peek_at(1), Tok::RBrace | Tok::DotDot) || matches!((self.peek_at(1), self.peek_at(2)), (Tok::Ident(_), Tok::Colon))) {
-                    self.bump();
-                    let mut fields = Vec::new();
-                    let mut rest = false;
-                    while self.peek() != &Tok::RBrace {
-                        // `..` last: every field not written is zero
-                        if self.eat(&Tok::DotDot) {
-                            rest = true;
-                            break;
-                        }
-                        let f = self.ident()?;
-                        self.expect(Tok::Colon)?;
-                        fields.push((f, self.expr(false)?));
-                        if !self.eat(&Tok::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(Tok::RBrace)?;
+                } else if !ns && self.at_fields() {
+                    let (fields, rest) = self.fields()?;
                     ExprKind::StructLit { name, fields, rest }
                 } else {
                     ExprKind::Var(name)
