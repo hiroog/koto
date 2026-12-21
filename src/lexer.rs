@@ -7,10 +7,18 @@ pub struct Pos {
     pub file: u32, // 0: the program, n: the n-th file it uses
 }
 
+// how an integer is written
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Digits {
+    Decimal,
+    Hex,
+    Char, // 'a'
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     Ident(String),
-    Int(i64, Option<String>, bool), // value, optional suffix (u8, i32, f32...), written in hex
+    Int(i64, Option<String>, Digits), // value, optional suffix (u8, i32, f32...)
     Float(f64, Option<String>), // value, optional suffix (f32, f64)
     Str(Vec<u8>),               // "..." with escapes resolved
     // keywords
@@ -117,7 +125,7 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
             }
             col += (i - start) as u32;
             match u64::from_str_radix(&digits, 16) {
-                Ok(v) => out.push((Tok::Int(v as i64, suffix, true), pos)),
+                Ok(v) => out.push((Tok::Int(v as i64, suffix, Digits::Hex), pos)),
                 Err(_) => return err(pos, format!("hex literal `0x{digits}` does not fit in 64 bits")),
             }
             continue;
@@ -172,7 +180,7 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
                 }
             } else {
                 match num.parse::<i64>() {
-                    Ok(v) => out.push((Tok::Int(v, suffix, false), pos)),
+                    Ok(v) => out.push((Tok::Int(v, suffix, Digits::Decimal), pos)),
                     Err(_) => return err(pos, format!("bad integer literal `{num}`")),
                 }
             }
@@ -208,6 +216,30 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
             }
             col += (i - start) as u32;
             out.push((Tok::Str(bytes), pos));
+            continue;
+        }
+        if c == b'\'' {
+            // character literal, one byte: 'a' '\n' '\'' '\x1b'
+            i += 1;
+            let byte = match b.get(i) {
+                None | Some(b'\n' | b'\r') => return err(pos, "unterminated character literal"),
+                Some(b'\'') if b.get(i + 1) == Some(&b'\'') => return err(pos, "write `'\\''` for the character `'`"),
+                Some(b'\'') => return err(pos, "a character literal has one character"),
+                Some(b'\\') => escape(src, &mut i, pos)?,
+                Some(ch) if !ch.is_ascii() => {
+                    return err(pos, "a character literal is one byte, and this character has more in UTF-8: write it in a string");
+                }
+                Some(&ch) => {
+                    i += 1;
+                    ch
+                }
+            };
+            if b.get(i) != Some(&b'\'') {
+                return err(pos, "a character literal is one character and a `'` (a string is written \"..\")");
+            }
+            i += 1;
+            col += (i - start) as u32;
+            out.push((Tok::Int(byte as i64, None, Digits::Char), pos));
             continue;
         }
         if b[i..].starts_with(b"..=") {
@@ -286,6 +318,7 @@ fn escape(src: &str, i: &mut usize, pos: Pos) -> Result<u8, CompileError> {
         b'0' => 0,
         b'\\' => b'\\',
         b'"' => b'"',
+        b'\'' => b'\'',
         b'x' => {
             let hex = src.get(*i..*i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
             *i += 2;

@@ -23,7 +23,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use crate::ast::*;
 use crate::debug::{self, Code};
 use crate::format::{self, Piece, Spec};
-use crate::lexer::{err, CompileError, Pos};
+use crate::lexer::{err, CompileError, Digits, Pos};
 
 type R<T> = Result<T, CompileError>;
 
@@ -326,16 +326,16 @@ impl Types {
     fn const_expr(&self, e: &Expr, exp: Option<&Ty>) -> R<(Ty, Const)> {
         let suffix = |suf: &Option<String>| suf.as_ref().map(|s| self.resolve(&TypeAst::Named(s.clone(), e.pos))).transpose();
         let float = |t: Ty, x: f64| if t == Ty::F32 { (t, Const::Float(x as f32 as f64)) } else { (t, Const::Float(x)) };
-        let int = |v: i64, suf: &Option<String>, hex: bool| {
-            let t = suffix(suf)?.or(exp.filter(|t| t.is_int()).cloned()).unwrap_or(Ty::I64);
+        let int = |v: i64, suf: &Option<String>, digits: Digits| {
+            let t = suffix(suf)?.or(exp.filter(|t| t.is_int()).cloned()).unwrap_or(own_type(digits));
             let (bits, signed) = t.int_bits().unwrap();
-            match int_literal(v, bits, signed, hex) {
+            match int_literal(v, bits, signed, digits) {
                 Some(x) => Ok((t.clone(), Const::Int(wrap(x, &t)))),
                 None => err(e.pos, format!("{v} does not fit in {}", self.show(&t))),
             }
         };
         match &e.kind {
-            ExprKind::Int(v, suf, hex) => int(*v, suf, *hex),
+            ExprKind::Int(v, suf, digits) => int(*v, suf, *digits),
             ExprKind::Float(v, suf) => Ok(float(suffix(suf)?.or(exp.filter(|t| t.is_float()).cloned()).unwrap_or(Ty::F64), *v)),
             ExprKind::Bool(b) => Ok((Ty::Bool, Const::Bool(*b))),
             ExprKind::Var(n) if self.untyped.contains_key(n) => {
@@ -365,8 +365,8 @@ impl Types {
                 Ok((self.enum_ty(i), Const::Int(self.tags[i].variants[k].1)))
             }
             ExprKind::Unary(op, x) => {
-                if let (UnOp::Neg, ExprKind::Int(v, suf, false)) = (op, &x.kind) {
-                    return int(v.wrapping_neg(), suf, false);
+                if let (UnOp::Neg, ExprKind::Int(v, suf, Digits::Decimal)) = (op, &x.kind) {
+                    return int(v.wrapping_neg(), suf, Digits::Decimal);
                 }
                 let (t, v) = self.const_expr(x, exp)?;
                 Ok(match (op, v) {
@@ -1409,7 +1409,7 @@ impl StaticImage<'_> {
 
 // ---------------------------------------------------------------- per-function lowering
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct V {
     ty: Ty,
     vals: Vec<Value>,
@@ -1449,6 +1449,7 @@ struct Elements {
     ro: Option<String>, // names an immutable array
 }
 
+#[derive(Clone, PartialEq)]
 enum Place {
     Vars { ty: Ty, vars: Vec<Variable>, mutable: bool, name: String },
     // memory at addr + off; `ro` names an immutable local kept in memory (not assignable)
@@ -2416,7 +2417,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(self.read(&p.unwrap()));
         }
         match &e.kind {
-            ExprKind::Int(v, suf, hex) => self.int_lit(*v, suf.as_deref(), *hex, exp, e.pos),
+            ExprKind::Int(v, suf, digits) => self.int_lit(*v, suf.as_deref(), *digits, exp, e.pos),
             ExprKind::Float(v, suf) => {
                 if let (None, Some(vt @ Ty::Vec(Lane::F32, _))) = (suf, exp) {
                     let x = self.b.ins().f32const(*v as f32);
@@ -2517,8 +2518,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             ExprKind::Unary(op, inner) => {
                 // `-128` is one literal (so it fits in i8), not the negation of 128
-                if let (UnOp::Neg, ExprKind::Int(v, suf, false)) = (op, &inner.kind) {
-                    return self.int_lit(v.wrapping_neg(), suf.as_deref(), false, exp, e.pos);
+                if let (UnOp::Neg, ExprKind::Int(v, suf, Digits::Decimal)) = (op, &inner.kind) {
+                    return self.int_lit(v.wrapping_neg(), suf.as_deref(), Digits::Decimal, exp, e.pos);
                 }
                 let v = val!(self, inner, exp);
                 if let Ty::Vec(l, _) = v.ty {
@@ -2631,17 +2632,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
     }
 
-    fn int_lit(&mut self, v: i64, suf: Option<&str>, hex: bool, exp: Option<&Ty>, pos: Pos) -> R<V> {
+    fn int_lit(&mut self, v: i64, suf: Option<&str>, digits: Digits, exp: Option<&Ty>, pos: Pos) -> R<V> {
         let ty = match suf {
             Some(sf) => self.types.resolve(&TypeAst::Named(sf.to_string(), pos))?,
             None => match exp {
                 Some(t) if t.is_int() => t.clone(),
                 Some(Ty::Vec(Lane::I32, _)) => Ty::I32, // splat below
-                _ => Ty::I64,
+                _ => own_type(digits),
             },
         };
         let (bits, signed) = ty.int_bits().unwrap();
-        let Some(x) = int_literal(v, bits, signed, hex) else {
+        let Some(x) = int_literal(v, bits, signed, digits) else {
             return err(pos, format!("{v} does not fit in {}", self.show(&ty)));
         };
         let it = Types::scalar_ir(&ty).unwrap();
@@ -2788,7 +2789,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
             // an arm without names of its own
             ExprKind::Match(_, arms) => arms
                 .iter()
-                .filter(|a| !matches!(&a.pats[0].0, Pattern::Variant(v) if !v.names.is_empty()) && !self.flexible(&a.body))
+                .filter(|a| {
+                    let mut named = false;
+                    a.pat.names(&mut |_, _| named = true);
+                    !named && !self.flexible(&a.body)
+                })
                 .find_map(|a| self.type_of(&a.body)),
             ExprKind::ArrayLit(xs) => {
                 let t = self.type_of(xs.iter().find(|x| !self.flexible(x))?)?;
@@ -3775,8 +3780,9 @@ fn mem_uses(body: &Block, consts: &Consts) -> MemUses {
             }
         }
         ExprKind::Match(on, arms) => {
-            let named = |p: &Pattern| matches!(p, Pattern::Variant(v) if v.names.iter().any(|b| b.mutable));
-            if arms.iter().flat_map(|a| &a.pats).any(|p| named(&p.0)) {
+            let mut places = false;
+            arms.iter().for_each(|a| a.pat.names(&mut |_, mutable| places |= mutable));
+            if places {
                 if let Some((n, mut p)) = root_path(on) {
                     p.push(Step::Payload);
                     out.entry(n).or_default().push(p);
@@ -3893,13 +3899,19 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 // The bits of an integer literal for a `bits`-wide type (zero-extended, as Cranelift's
 // iconst wants), or None if it does not fit. A hex literal is a bit pattern, so
 // 0xFFFF_FFFF is -1 as an i32 (C flags and handles); a decimal one must be in range.
-fn int_literal(v: i64, bits: u32, signed: bool, hex: bool) -> Option<i64> {
+fn int_literal(v: i64, bits: u32, signed: bool, digits: Digits) -> Option<i64> {
+    let hex = digits != Digits::Decimal;
     if bits == 64 {
         return (signed || hex || v >= 0).then_some(v);
     }
     let (lo, hi) = if signed { (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1) } else { (0, (1i64 << bits) - 1) };
     let ok = (lo..=hi).contains(&v) || (hex && (0..1i64 << bits).contains(&v));
     ok.then_some(v & ((1i64 << bits) - 1))
+}
+
+// the type of an integer literal where nothing else decides it
+fn own_type(digits: Digits) -> Ty {
+    if digits == Digits::Char { Ty::U8 } else { Ty::I64 }
 }
 
 // ---------------------------------------------------------------- AST queries

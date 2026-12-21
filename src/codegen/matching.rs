@@ -6,7 +6,6 @@
 // the machine type of the values in it, or it is an integer that holds their bits.
 // An enum in which no variant has values is just its tag, one integer.
 use super::*;
-use std::fmt::Write;
 
 // what is known of an enum before anything is laid out
 pub(super) struct EnumTag {
@@ -158,6 +157,105 @@ impl Types {
     }
 }
 
+// Where a value is inside the matched one: (variant, value of it), from the outside in.
+type Path = Vec<(usize, usize)>;
+
+// A pattern with its types looked up. A name takes every value, like `_` (see `Named`).
+enum Pat {
+    Any,
+    Range(i128, i128),                 // integers and `bool`: first and last
+    Variant(usize, Vec<(usize, Pat)>), // its number, and the values of it that matter
+    Or(Vec<(Pat, Pos)>),
+}
+
+impl Pat {
+    // the patterns joined by `|`
+    fn alternatives<'p>(&'p self, at: Option<Pos>, out: &mut Vec<(&'p Pat, Option<Pos>)>) {
+        match self {
+            Pat::Or(ps) => ps.iter().for_each(|p| p.0.alternatives(Some(p.1), out)),
+            p => out.push((p, at)),
+        }
+    }
+}
+
+// a name in a pattern
+struct Named {
+    name: String,
+    mutable: bool,
+    ty: Ty,
+    path: Path,
+    pos: Pos,
+}
+
+// What is left to test for an arm, left to right. `used`: the patterns that lead to it.
+#[derive(Clone)]
+struct Row<'p> {
+    tests: Vec<(Path, &'p Pat)>,
+    arm: usize,
+    used: Vec<Pos>,
+}
+
+// the enums found on the way, with the pointers to them followed
+type Known = Vec<(Path, Place)>;
+
+// what the comparisons so far say, for the message about a missing arm
+type Facts = Vec<(Path, Fact)>;
+
+#[derive(Clone)]
+enum Fact {
+    Variant(usize, usize),
+    Value(String),
+}
+
+// A block that goes on with these rows.
+struct Node<'p> {
+    block: ir::Block,
+    rows: Vec<Row<'p>>,
+    known: Known, // on every way to it
+    facts: Facts,
+}
+
+// a `match` while its comparisons are emitted
+struct Tree<'p> {
+    nodes: Vec<Node<'p>>,
+    emitted: usize, // the first nodes: their code is there
+    pos: Pos,
+    blocks: Vec<ir::Block>,    // of the arms
+    known: Vec<Option<Known>>, // on every way into the arm
+    used: HashSet<(u32, u32)>, // line and column of the patterns that some value reaches
+    missing: Vec<String>,
+}
+
+impl<'p> Tree<'p> {
+    // a way into the arm of `row`
+    fn arrive(&mut self, row: &Row, known: &Known) -> ir::Block {
+        self.used.extend(row.used.iter().map(|p| (p.line, p.col)));
+        match &mut self.known[row.arm] {
+            // the same address on both ways was found before they parted
+            Some(k) => k.retain(|x| known.contains(x)),
+            k => *k = Some(known.clone()),
+        }
+        self.blocks[row.arm]
+    }
+
+    // a node with the same rows that can be used when this is known as well
+    fn shared(&mut self, rows: &[Row], known: &Known) -> Option<ir::Block> {
+        let test = |a: &(Path, &Pat), b: &(Path, &Pat)| a.0 == b.0 && std::ptr::eq(a.1, b.1);
+        let row = |a: &Row, b: &Row| a.arm == b.arm && a.used == b.used && a.tests.len() == b.tests.len() && a.tests.iter().zip(&b.tests).all(|(a, b)| test(a, b));
+        for (k, n) in self.nodes.iter_mut().enumerate() {
+            if n.rows.len() == rows.len() && n.rows.iter().zip(rows).all(|(a, b)| row(a, b)) {
+                if k >= self.emitted {
+                    n.known.retain(|x| known.contains(x));
+                }
+                if n.known.iter().all(|x| known.contains(x)) {
+                    return Some(n.block);
+                }
+            }
+        }
+        None
+    }
+}
+
 // one value or range of values, and where to go for it
 #[derive(Clone, Copy)]
 struct Case {
@@ -269,7 +367,7 @@ impl FnCx<'_, '_> {
     // ---- match
 
     // The arms are written once each, and each is entered from one place: the values are
-    // compared first (see `dispatch`), then the names of the arm get their values.
+    // compared first (see `decide`), then the names of the arm get their values.
     pub(super) fn match_expr(&mut self, on: &Expr, arms: &[Arm], exp: Option<&Ty>, pos: Pos) -> R<V> {
         let place = if Self::is_place(on) {
             self.place(on)?
@@ -286,54 +384,55 @@ impl FnCx<'_, '_> {
             _ => place,
         };
         let ty = place.ty().clone();
-        let (x, tag) = match &ty {
-            Ty::Enum(i, _) => (self.read_tag(&place), self.types.tags[*i].ty.clone()),
-            t if t.is_int() || *t == Ty::Bool => (self.read(&place).vals[0], t.clone()),
-            t => return err(on.pos, format!("`match` works on enums, integers and `bool`, found `{}`", self.show(t))),
-        };
+        if !(matches!(ty, Ty::Enum(..) | Ty::Bool) || ty.is_int()) {
+            return err(on.pos, format!("`match` works on enums, integers and `bool`, found `{}`", self.show(&ty)));
+        }
 
-        let blocks: Vec<ir::Block> = arms.iter().map(|_| self.b.create_block()).collect();
-        let (mut cases, mut any): (Vec<Case>, Option<ir::Block>) = (Vec::new(), None);
-        for (arm, &to) in arms.iter().zip(&blocks) {
-            for (p, at) in &arm.pats {
-                if any.is_some() {
-                    return err(*at, "never reached: the `_` above takes every value");
-                }
-                let Some((lo, hi)) = self.pattern(p, &ty, *at)? else {
-                    any = Some(to);
-                    continue;
-                };
-                if cases.iter().any(|c| c.lo <= hi && lo <= c.hi) {
-                    return err(*at, "a value here is already taken by a pattern above");
-                }
-                cases.push(Case { lo, hi, to });
+        let (mut pats, mut names, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        for arm in arms {
+            let mut found = Vec::new();
+            if !matches!(arm.pat, Pattern::Or(_)) {
+                marks.push(arm.pos);
             }
+            pats.push(self.pattern(&arm.pat, &ty, arm.pos, &mut Vec::new(), &mut found, &mut marks)?);
+            names.push(found);
         }
-        if any.is_none() {
-            self.all_handled(&ty, &cases, pos)?;
-        }
-        // Without `_` all values are handled, so what is not any of the others is the last.
-        // With --debug the tag of an enum is checked: memory may hold anything.
-        let invalid = (any.is_none() && self.host.checks.is_some() && ty != Ty::Bool).then(|| self.b.create_block());
-        let default = invalid.or(any).unwrap_or(*blocks.last().unwrap());
-        cases.retain(|c| c.to != default);
-        self.dispatch(x, &tag, cases, default);
-        if let (Some(block), Some(c)) = (invalid, &self.host.checks) {
-            let failed = c.match_failed;
-            self.b.set_cold_block(block);
+        let blocks: Vec<ir::Block> = arms.iter().map(|_| self.b.create_block()).collect();
+        let mut tree = Tree { nodes: Vec::new(), emitted: 0, pos, blocks, known: vec![None; arms.len()], used: HashSet::new(), missing: Vec::new() };
+        let rows = pats
+            .iter()
+            .enumerate()
+            .map(|(arm, p)| Row {
+                tests: if matches!(p, Pat::Any) { Vec::new() } else { vec![(Vec::new(), p)] },
+                arm,
+                used: if matches!(p, Pat::Or(_)) { Vec::new() } else { vec![arms[arm].pos] },
+            })
+            .collect();
+        self.decide(&mut tree, rows, vec![(Vec::new(), place)], Vec::new())?;
+        while let Some(n) = tree.nodes.get(tree.emitted) {
+            let (block, rows, known, facts) = (n.block, n.rows.clone(), n.known.clone(), n.facts.clone());
+            tree.emitted += 1;
             self.b.switch_to_block(block);
-            let x = self.widen(&tag, x);
-            self.call_host(failed, &[x]);
-            self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
+            self.at_line(pos);
+            self.decide(&mut tree, rows, known, facts)?;
+        }
+        if let Some(at) = marks.iter().find(|p| !tree.used.contains(&(p.line, p.col))) {
+            return err(*at, "never reached: the patterns above take all of its values");
+        }
+        if !tree.missing.is_empty() {
+            let more = tree.missing.len() > 12;
+            tree.missing.truncate(12);
+            let list: Vec<String> = tree.missing.iter().map(|m| format!("`{m}`")).collect();
+            return err(pos, format!("this `match` does not handle {}{} (`_ => ..` takes all others)", list.join(", "), if more { ", .." } else { "" }));
         }
 
-        let exp = exp.cloned().or_else(|| self.type_of_arms(arms, &ty));
+        let exp = exp.cloned().or_else(|| self.type_of_arms(arms, &names));
         let mut result: Option<Ty> = None;
         let merge = self.b.create_block();
-        for (arm, &block) in arms.iter().zip(&blocks) {
-            self.enter(block);
-            self.at_line(arm.pats[0].1);
-            let names = self.arm_names(arm, &place)?;
+        for (k, arm) in arms.iter().enumerate() {
+            self.enter(tree.blocks[k]);
+            self.at_line(arm.pos);
+            let names = self.arm_names(&names[k], tree.known[k].take().unwrap())?;
             self.scopes.push(names);
             let v = self.expr(&arm.body, result.as_ref().or(exp.as_ref()))?;
             self.scopes.pop();
@@ -374,15 +473,23 @@ impl FnCx<'_, '_> {
         }
     }
 
-    // the values that a pattern takes (None: all), as numbers in the order of the type
-    fn pattern(&self, p: &Pattern, ty: &Ty, pos: Pos) -> R<Option<(i128, i128)>> {
+    // the number of a variant, in the order of the type of the tag
+    fn tag_number(&self, i: usize, k: usize) -> i128 {
+        let t = &self.types.tags[i];
+        if t.ty == Ty::U64 { t.variants[k].1 as u64 as i128 } else { t.variants[k].1 as i128 }
+    }
+
+    // Look up the types in a pattern for the value at `path`, and collect the names in it.
+    fn pattern(&self, p: &Pattern, ty: &Ty, pos: Pos, path: &mut Path, names: &mut Vec<Named>, marks: &mut Vec<Pos>) -> R<Pat> {
         let types = self.types;
-        let number = |x: i64| if *ty == Ty::U64 { x as u64 as i128 } else { x as i128 };
         let constant = |e: &Expr| -> R<i128> {
             if let ExprKind::Var(n) = &e.kind {
                 if !types.consts.contains_key(n) {
                     return err(e.pos, format!("`{n}` is not a constant (`_` takes every other value)"));
                 }
+            }
+            if !(ty.is_int() || matches!(ty, Ty::Bool | Ty::Enum(_, Some(_)))) {
+                return err(e.pos, format!("a pattern cannot compare a `{}`: give it a name, and look at it in the arm", self.show(ty)));
             }
             self.no_hidden_const(e)?;
             let (t, v) = types.const_expr(e, Some(ty))?;
@@ -390,16 +497,34 @@ impl FnCx<'_, '_> {
                 return err(e.pos, format!("pattern: expected `{}`, found `{}`", self.show(ty), self.show(&t)));
             }
             Ok(match v {
-                Const::Int(x) => number(x),
+                Const::Int(x) if *ty == Ty::U64 => x as u64 as i128,
+                Const::Int(x) => x as i128,
                 Const::Bool(b) => b as i128,
-                Const::Float(_) => unreachable!("not matched on"),
+                Const::Float(_) => unreachable!("not compared"),
             })
         };
-        Ok(Some(match p {
-            Pattern::Any => return Ok(None),
+        Ok(match p {
+            Pattern::Any => Pat::Any,
+            Pattern::Name(n, false) if types.consts.contains_key(n) && self.lookup(n).is_none() => {
+                let e = Expr { kind: ExprKind::Var(n.clone()), pos };
+                self.pattern(&Pattern::Value(e), ty, pos, path, names, marks)?
+            }
+            Pattern::Name(n, mutable) => {
+                if names.iter().any(|x| x.name == *n) {
+                    return err(pos, format!("`{n}` is there twice in this pattern"));
+                }
+                names.push(Named { name: n.clone(), mutable: *mutable, ty: ty.clone(), path: path.clone(), pos });
+                Pat::Any
+            }
             Pattern::Value(e) => {
                 let x = constant(e)?;
-                (x, x)
+                match ty {
+                    Ty::Enum(i, _) => {
+                        let k = types.tags[*i].variants.iter().position(|v| v.1 as i128 == x);
+                        Pat::Variant(k.expect("a constant is one of the variants"), Vec::new())
+                    }
+                    _ => Pat::Range(x, x),
+                }
             }
             Pattern::Range(a, b, last) => {
                 if !ty.is_int() {
@@ -409,55 +534,302 @@ impl FnCx<'_, '_> {
                 if lo > hi {
                     return err(pos, "this range is empty");
                 }
-                (lo, hi)
+                Pat::Range(lo, hi)
             }
             Pattern::Variant(v) => {
                 let (i, k) = types.variant(&v.ty, &v.name, pos)?;
-                if *ty != types.enum_ty(i) {
+                let to = match ty {
+                    Ty::Ptr(t) => &**t,
+                    t => t,
+                };
+                if *to != types.enum_ty(i) {
                     return err(pos, format!("pattern: expected `{}`, found `{}`", self.show(ty), types.tags[i].name));
                 }
-                self.check_names(v, &types.enums[i].variants[k], pos)?;
-                let x = types.tags[i].variants[k].1;
-                let x = if types.tags[i].ty == Ty::U64 { x as u64 as i128 } else { x as i128 };
-                (x, x)
+                let info = &types.enums[i].variants[k];
+                self.check_fields(v, info, pos)?;
+                let mut fields = Vec::new();
+                for (name, p, at) in &v.fields {
+                    let f = info.fields.iter().position(|f| f.name == *name).unwrap();
+                    path.push((k, f));
+                    let p = self.pattern(p, &info.fields[f].ty, *at, path, names, marks)?;
+                    path.pop();
+                    if !matches!(p, Pat::Any) {
+                        fields.push((f, p));
+                    }
+                }
+                Pat::Variant(k, fields)
             }
-        }))
+            Pattern::Or(ps) => {
+                let before = names.len();
+                let mut all = Vec::new();
+                for (p, at) in ps {
+                    marks.push(*at);
+                    all.push((self.pattern(p, ty, *at, path, names, marks)?, *at));
+                    if names.len() > before {
+                        return err(*at, "patterns joined by `|` cannot name their values (write `_`, or an arm for each)");
+                    }
+                }
+                Pat::Or(all)
+            }
+        })
     }
 
-    fn check_names(&self, p: &VariantPat, info: &StructInfo, pos: Pos) -> R<()> {
+    fn check_fields(&self, p: &VariantPat, info: &StructInfo, pos: Pos) -> R<()> {
         self.types.check_form(info, p.form, pos)?;
         let n = info.fields.len();
-        if p.form == Form::Tuple && (p.names.len() > n || p.names.len() < n && !p.rest) {
-            return err(pos, format!("`{}` has {n} value(s), {} named (`..` leaves out the last ones)", info.name, p.names.len()));
+        if p.form == Form::Tuple && (p.fields.len() > n || p.fields.len() < n && !p.rest) {
+            return err(pos, format!("`{}` has {n} value(s), {} named (`..` leaves out the last ones)", info.name, p.fields.len()));
         }
-        for (k, b) in p.names.iter().enumerate() {
-            if !info.fields.iter().any(|f| f.name == b.field) {
-                return err(b.pos, format!("`{}` has no field `{}`", info.name, b.field));
+        for (k, (name, _, at)) in p.fields.iter().enumerate() {
+            if !info.fields.iter().any(|f| f.name == *name) {
+                return err(*at, format!("`{}` has no field `{name}`", info.name));
             }
-            if p.names[..k].iter().any(|o| o.field == b.field || o.name == b.name && b.name.is_some()) {
-                return err(b.pos, format!("`{}` is there twice in this pattern", b.name.as_ref().unwrap_or(&b.field)));
+            if p.fields[..k].iter().any(|o| o.0 == *name) {
+                return err(*at, format!("`{name}` is there twice in this pattern"));
             }
         }
-        match info.fields.iter().find(|f| !p.rest && !p.names.iter().any(|b| b.field == f.name)) {
+        match info.fields.iter().find(|f| !p.rest && !p.fields.iter().any(|b| b.0 == f.name)) {
             Some(f) => err(pos, format!("field `{}` of `{}` is not in the pattern (`..` leaves out the others)", f.name, info.name)),
             None => Ok(()),
         }
     }
 
-    fn all_handled(&self, ty: &Ty, cases: &[Case], pos: Pos) -> R<()> {
-        let all: Vec<(String, i128)> = match ty {
-            Ty::Enum(i, _) => {
-                let t = &self.types.tags[*i];
-                t.variants.iter().map(|v| (format!("{}::{}", t.name, v.0), if t.ty == Ty::U64 { v.1 as u64 as i128 } else { v.1 as i128 })).collect()
-            }
-            Ty::Bool => vec![("false".into(), 0), ("true".into(), 1)],
-            _ => return err(pos, format!("a `match` on `{}` needs an arm `_ => ..` for all other values", self.show(ty))),
+    // Emit the comparisons that find the first row whose tests all hold. What the first row
+    // looks at first is compared once, for all rows; then each outcome goes on with the rows
+    // that are left. So a value is read only if the ones before it did not settle the arm,
+    // and no value is compared twice on the same way. Ways that are left with the same rows
+    // meet again.
+    fn decide<'p>(&mut self, tree: &mut Tree<'p>, rows: Vec<Row<'p>>, mut known: Known, facts: Facts) -> R<()> {
+        let Some((path, _)) = rows[0].tests.first().cloned() else {
+            let to = tree.arrive(&rows[0], &known);
+            self.b.ins().jump(to, &[]);
+            return Ok(());
         };
-        let mut missing = String::new();
-        for (name, _) in all.iter().filter(|x| !cases.iter().any(|c| (c.lo..=c.hi).contains(&x.1))) {
-            write!(missing, "{}`{name}`", if missing.is_empty() { "" } else { ", " }).unwrap();
+        let place = self.look(&mut known, &path, Some(tree.pos));
+        let ty = place.ty().clone();
+        let looks: Vec<Vec<(&'p Pat, Option<Pos>)>> = rows
+            .iter()
+            .map(|r| {
+                let mut out = Vec::new();
+                r.tests.iter().filter(|t| t.0 == path).for_each(|t| t.1.alternatives(None, &mut out));
+                out
+            })
+            .collect();
+        // the rows that are left when the value is one that `takes`
+        let left = |takes: &dyn Fn(&Pat) -> bool| -> Vec<Row<'p>> {
+            let mut out = Vec::new();
+            for (row, alternatives) in rows.iter().zip(&looks) {
+                if alternatives.is_empty() {
+                    out.push(row.clone());
+                }
+                for &(p, at) in alternatives.iter().filter(|a| matches!(a.0, Pat::Any) || takes(a.0)) {
+                    let mut tests = Vec::new();
+                    for t in &row.tests {
+                        match p {
+                            _ if t.0 != path => tests.push(t.clone()),
+                            Pat::Variant(k, fields) => tests.extend(fields.iter().map(|(f, p)| {
+                                let mut at = path.clone();
+                                at.push((*k, *f));
+                                (at, p)
+                            })),
+                            _ => {}
+                        }
+                    }
+                    let mut used = row.used.clone();
+                    used.extend(at);
+                    out.push(Row { tests, arm: row.arm, used });
+                    if !matches!(p, Pat::Variant(_, fields) if !fields.is_empty()) {
+                        break; // it takes the value whatever is in it
+                    }
+                }
+            }
+            out
+        };
+        let with = |fact: Fact| {
+            let mut all = facts.clone();
+            all.push((path.clone(), fact));
+            all
+        };
+
+        // the outcomes, in the order in which they are written, and one of the values of no outcome
+        let mut ways: Vec<(Vec<(i128, i128)>, Vec<Row<'p>>, Facts)> = Vec::new();
+        let mut others: Vec<Facts> = Vec::new();
+        if let Ty::Enum(i, _) = ty {
+            let mut seen = Vec::new();
+            for (p, _) in looks.iter().flatten() {
+                if let Pat::Variant(k, _) = p {
+                    if !seen.contains(k) {
+                        seen.push(*k);
+                        let x = self.tag_number(i, *k);
+                        ways.push((vec![(x, x)], left(&|p| matches!(p, Pat::Variant(n, _) if n == k)), with(Fact::Variant(i, *k))));
+                    }
+                }
+            }
+            others.extend((0..self.types.tags[i].variants.len()).filter(|k| !seen.contains(k)).map(|k| with(Fact::Variant(i, k))));
+        } else {
+            // cut the numbers where a pattern starts or ends
+            let ranges: Vec<(i128, i128)> = looks.iter().flatten().filter_map(|(p, _)| if let Pat::Range(lo, hi) = p { Some((*lo, *hi)) } else { None }).collect();
+            let mut cuts: Vec<i128> = ranges.iter().flat_map(|r| [r.0, r.1 + 1]).collect();
+            cuts.sort();
+            cuts.dedup();
+            let takes = |r: &(i128, i128), x: i128| r.0 <= x && x <= r.1;
+            let mut parts: Vec<(usize, i128, i128)> =
+                cuts.windows(2).filter_map(|w| Some((ranges.iter().position(|r| takes(r, w[0]))?, w[0], w[1] - 1))).collect();
+            parts.sort();
+            let mut same: Vec<Vec<usize>> = Vec::new(); // the rows that take each way
+            for (_, lo, hi) in parts {
+                let takes = |p: &Pat| matches!(p, Pat::Range(a, b) if takes(&(*a, *b), lo));
+                let key: Vec<usize> = (0..rows.len()).filter(|&r| looks[r].iter().any(|a| takes(a.0))).collect();
+                let rest = left(&takes);
+                match same.iter().position(|k| *k == key) {
+                    Some(w) => {
+                        ways[w].0.push((lo, hi));
+                        ways[w].1.iter_mut().zip(rest).for_each(|(a, b)| a.used.extend(b.used));
+                    }
+                    None => {
+                        same.push(key);
+                        ways.push((vec![(lo, hi)], rest, with(Fact::Value(self.number(&ty, lo)))));
+                    }
+                }
+            }
+            let free = |x: &i128| !ranges.iter().any(|r| takes(r, *x));
+            if ty == Ty::Bool {
+                others.extend([0, 1].iter().filter(|x| free(x)).map(|&x| with(Fact::Value(self.number(&ty, x)))));
+            } else {
+                // an example (all numbers are never listed: an integer always needs a `_`)
+                let (bits, signed) = ty.int_bits().unwrap();
+                let (lo, hi) = if signed { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) } else { (0, (1i128 << bits) - 1) };
+                let x = [0].into_iter().chain(cuts.iter().flat_map(|&c| [c, c - 1])).find(|x| (lo..=hi).contains(x) && free(x));
+                others.push(with(Fact::Value(x.map_or("_".into(), |x| self.number(&ty, x)))));
+            }
         }
-        if missing.is_empty() { Ok(()) } else { err(pos, format!("this `match` does not handle {missing} (`_ => ..` takes all others)")) }
+
+        let mut cases = Vec::new();
+        for (ranges, rows, facts) in ways {
+            let to = self.way(tree, rows, &known, facts);
+            cases.extend(ranges.into_iter().map(|(lo, hi)| Case { lo, hi, to }));
+        }
+        let rest = left(&|_| false);
+        let any = match (rest.first(), others.is_empty()) {
+            // a last `_` also takes what is no variant
+            (Some(r), done) if !done || r.tests.is_empty() => {
+                // `A | B`: all that is left for these rows
+                let here = |f: &Facts| self.missing(&path, f);
+                let fact = Fact::Value(others.iter().map(here).collect::<Vec<_>>().join(" | "));
+                Some(self.way(tree, rest, &known, with(fact)))
+            }
+            (_, true) => None,
+            (_, false) if path.is_empty() && ty.is_int() => {
+                return err(tree.pos, format!("a `match` on `{}` needs an arm `_ => ..` for all other values", self.show(&ty)));
+            }
+            (_, false) => {
+                others.iter().for_each(|f| tree.missing.push(self.missing(&Vec::new(), f)));
+                None
+            }
+        };
+        // Without `_` all values are handled, so what is not any of the others is the last.
+        // With --debug the tag of an enum is checked: memory may hold anything.
+        let invalid = (any.is_none() && self.host.checks.is_some() && ty != Ty::Bool).then(|| self.b.create_block());
+        let default = invalid.or(any).unwrap_or(cases.last().unwrap().to);
+        cases.retain(|c| c.to != default);
+        let (x, tag) = match &ty {
+            Ty::Enum(i, _) => (self.read_tag(&place), self.types.tags[*i].ty.clone()),
+            t => (self.read(&place).vals[0], t.clone()),
+        };
+        self.dispatch(x, &tag, cases, default);
+        if let (Some(block), Some(c)) = (invalid, &self.host.checks) {
+            let failed = c.match_failed;
+            self.b.set_cold_block(block);
+            self.b.switch_to_block(block);
+            let x = self.widen(&tag, x);
+            self.call_host(failed, &[x]);
+            self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
+        }
+        Ok(())
+    }
+
+    // Where to go with these rows: into the arm of the first if it has no tests left,
+    // otherwise to a block that goes on with them.
+    fn way<'p>(&mut self, tree: &mut Tree<'p>, rows: Vec<Row<'p>>, known: &Known, facts: Facts) -> ir::Block {
+        if rows[0].tests.is_empty() {
+            return tree.arrive(&rows[0], known);
+        }
+        if let Some(block) = tree.shared(&rows, known) {
+            return block;
+        }
+        let block = self.b.create_block();
+        tree.nodes.push(Node { block, rows, known: known.clone(), facts });
+        block
+    }
+
+    // The value at `path`; of a pointer to an enum: the enum. `check`: with --debug, check
+    // the pointers on the way (not needed again once they were followed).
+    fn look(&mut self, known: &mut Known, path: &[(usize, usize)], check: Option<Pos>) -> Place {
+        if let Some(k) = known.iter().find(|k| k.0 == path) {
+            return k.1.clone();
+        }
+        let (&at, up) = path.split_last().expect("the whole value is known");
+        let from = self.look(known, up, check);
+        let place = self.value_in(&from, at);
+        let place = match (place.ty().clone(), check) {
+            (Ty::Ptr(t), Some(pos)) if matches!(*t, Ty::Enum(..)) => self.follow(place, pos),
+            (Ty::Ptr(t), None) if matches!(*t, Ty::Enum(..)) => Place::Mem { ty: *t, addr: self.read(&place).vals[0], off: 0, ro: None },
+            _ => place,
+        };
+        if matches!(place.ty(), Ty::Enum(..)) {
+            known.push((path.to_vec(), place.clone()));
+        }
+        place
+    }
+
+    // one value of a variant (`at`: its number, and the one of the value)
+    fn value_in(&mut self, from: &Place, at: (usize, usize)) -> Place {
+        let types = self.types;
+        let &Ty::Enum(i, _) = from.ty() else { unreachable!("values are in enums") };
+        let f = &types.enums[i].variants[at.0].fields[at.1];
+        match from {
+            Place::Mem { addr, off, ro, .. } => Place::Mem { ty: f.ty.clone(), addr: *addr, off: off + f.offset, ro: ro.clone() },
+            p => {
+                let slots = self.read(p).vals.split_off(1);
+                let mut leaves = Vec::new();
+                types.leaves(&f.ty, f.offset, &mut leaves);
+                let vals = leaves.into_iter().map(|(off, t)| self.unpack(i, &slots, off, t)).collect();
+                Place::Val(V { ty: f.ty.clone(), vals })
+            }
+        }
+    }
+
+    fn number(&self, ty: &Ty, x: i128) -> String {
+        if *ty == Ty::Bool { (x != 0).to_string() } else { x.to_string() }
+    }
+
+    // a pattern for what no arm handles
+    fn missing(&self, path: &Path, facts: &Facts) -> String {
+        let (i, k) = match facts.iter().find(|f| f.0 == *path) {
+            None => return "_".into(),
+            Some((_, Fact::Value(x))) => return x.clone(),
+            Some((_, Fact::Variant(i, k))) => (*i, *k),
+        };
+        let info = &self.types.enums[i].variants[k];
+        let mut parts = Vec::new();
+        let mut looked = false;
+        for (f, field) in info.fields.iter().enumerate() {
+            let mut at = path.clone();
+            at.push((k, f));
+            let known = facts.iter().any(|x| x.0 == at);
+            looked |= known;
+            let value = self.missing(&at, facts);
+            if field.name.starts_with(|c: char| c.is_ascii_digit()) {
+                parts.push(value);
+            } else if known {
+                parts.push(format!("{}: {value}", field.name));
+            }
+        }
+        match info.fields.first() {
+            Some(f) if looked && f.name == "0" => format!("{}({})", info.name, parts.join(", ")),
+            Some(_) if looked => format!("{} {{ {}{} }}", info.name, parts.join(", "), if parts.len() < info.fields.len() { ", .." } else { "" }),
+            _ => info.name.clone(),
+        }
     }
 
     // Go to the block of the case that x is in. Four or more targets whose values lie close
@@ -522,67 +894,40 @@ impl FnCx<'_, '_> {
         self.b.ins().jump(default, &[]);
     }
 
-    // The names in the pattern of an arm. A plain name gets the value that is there when the
-    // arm starts; `mut name` is the place itself, so that assigning to it changes the enum.
-    fn arm_names(&mut self, arm: &Arm, place: &Place) -> R<HashMap<String, Local>> {
-        let mut names = HashMap::new();
-        let [(Pattern::Variant(v), pos)] = &arm.pats[..] else {
-            for (p, pos) in &arm.pats {
-                if matches!(p, Pattern::Variant(v) if v.names.iter().any(|b| b.name.is_some())) {
-                    return err(*pos, "an arm with several patterns cannot name their values (write `_`, or an arm for each)");
+    // The names of an arm. A plain name gets the value that is there when the arm starts;
+    // `mut name` is the place itself, so that assigning to it changes the enum.
+    fn arm_names(&mut self, names: &[Named], mut known: Known) -> R<HashMap<String, Local>> {
+        let mut out = HashMap::new();
+        for n in names {
+            let (&at, up) = n.path.split_last().expect("names are inside a variant");
+            let from = self.look(&mut known, up, None);
+            let local = match self.value_in(&from, at) {
+                Place::Mem { ro: Some(v), .. } if n.mutable => {
+                    return err(n.pos, format!("`{}` cannot be `mut`: declare `{v}` with `{}`", n.name, self.how_mutable(&v)));
                 }
-            }
-            return Ok(names);
-        };
-        let types = self.types;
-        let (i, k) = types.variant(&v.ty, &v.name, *pos)?;
-        let info = &types.enums[i].variants[k];
-        for b in &v.names {
-            let Some(name) = &b.name else { continue };
-            let f = info.fields.iter().find(|f| f.name == b.field).unwrap();
-            let local = match place {
-                Place::Mem { ro: Some(n), .. } if b.mutable => {
-                    return err(b.pos, format!("`{name}` cannot be `mut`: declare `{n}` with `{}`", self.how_mutable(n)));
+                Place::Mem { addr, off, .. } if n.mutable => {
+                    let addr = self.b.ins().iadd_imm_s(addr, off as i64);
+                    Local { ty: n.ty.clone(), vars: Vec::new(), mutable: true, mem: Some(addr), element: true }
                 }
-                Place::Mem { addr, off, .. } if b.mutable => {
-                    let addr = self.b.ins().iadd_imm_s(*addr, (off + f.offset) as i64);
-                    Local { ty: f.ty.clone(), vars: Vec::new(), mutable: true, mem: Some(addr), element: true }
-                }
-                _ if b.mutable => return err(b.pos, format!("`{name}` cannot be `mut`: the value of this `match` is not in a variable")),
-                Place::Mem { addr, off, .. } => {
-                    let v = self.read(&Place::Mem { ty: f.ty.clone(), addr: *addr, off: off + f.offset, ro: None });
-                    self.bind(name, &f.ty, &v.vals, false)
-                }
+                _ if n.mutable => return err(n.pos, format!("`{}` cannot be `mut`: the value of this `match` is not in a variable", n.name)),
                 p => {
-                    let slots = self.read(p).vals.split_off(1);
-                    let mut leaves = Vec::new();
-                    types.leaves(&f.ty, f.offset, &mut leaves);
-                    let vals: Vec<Value> = leaves.into_iter().map(|(off, t)| self.unpack(i, &slots, off, t)).collect();
-                    self.bind(name, &f.ty, &vals, false)
+                    let v = self.read(&p);
+                    self.bind(&n.name, &n.ty, &v.vals, false)
                 }
             };
-            names.insert(name.clone(), local);
+            out.insert(n.name.clone(), local);
         }
-        Ok(names)
+        Ok(out)
     }
 
     // The type of the first arm that has one of its own, when nothing is expected.
-    fn type_of_arms(&mut self, arms: &[Arm], on: &Ty) -> Option<Ty> {
+    fn type_of_arms(&mut self, arms: &[Arm], names: &[Vec<Named>]) -> Option<Ty> {
         if arms.first().is_none_or(|a| !self.flexible(&a.body)) {
             return None; // the first arm gives it
         }
-        let types = self.types;
-        for arm in arms.iter().filter(|a| !matches!(&a.body.kind, ExprKind::Block(b) if !b.stmts.is_empty())) {
-            let mut names = HashMap::new();
-            if let ([(Pattern::Variant(v), pos)], Ty::Enum(i, _)) = (&arm.pats[..], on) {
-                let (_, k) = types.variant(&v.ty, &v.name, *pos).ok()?;
-                for b in &v.names {
-                    if let (Some(n), Some(f)) = (&b.name, types.enums[*i].variants[k].fields.iter().find(|f| f.name == b.field)) {
-                        names.insert(n.clone(), Local { ty: f.ty.clone(), vars: Vec::new(), mutable: false, mem: None, element: false });
-                    }
-                }
-            }
-            self.scopes.push(names);
+        for (arm, names) in arms.iter().zip(names).filter(|(a, _)| !matches!(&a.body.kind, ExprKind::Block(b) if !b.stmts.is_empty())) {
+            let local = |n: &Named| (n.name.clone(), Local { ty: n.ty.clone(), vars: Vec::new(), mutable: false, mem: None, element: false });
+            self.scopes.push(names.iter().map(local).collect());
             let t = if self.flexible(&arm.body) { None } else { self.type_of(&arm.body) };
             self.scopes.pop();
             if t.is_some() {

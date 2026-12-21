@@ -120,6 +120,24 @@ impl Names {
         b.tail.iter().for_each(|e| self.expr(e));
     }
 
+    fn pattern(&mut self, p: &Pattern, pos: Pos) {
+        match p {
+            Pattern::Any => {}
+            // a constant of a header, or a new name: told apart by how they are written
+            Pattern::Name(n, false) if !n.contains(|c: char| c.is_ascii_lowercase()) => self.vars.push((n.clone(), pos)),
+            Pattern::Name(n, _) => {
+                self.locals.insert(n.clone());
+            }
+            Pattern::Value(x) => self.expr(x),
+            Pattern::Range(x, y, _) => {
+                self.expr(x);
+                self.expr(y);
+            }
+            Pattern::Variant(v) => v.fields.iter().for_each(|f| self.pattern(&f.1, f.2)),
+            Pattern::Or(ps) => ps.iter().for_each(|x| self.pattern(&x.0, x.1)),
+        }
+    }
+
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) => {}
@@ -166,17 +184,7 @@ impl Names {
             ExprKind::Match(on, arms) => {
                 self.expr(on);
                 for a in arms {
-                    for (p, _) in &a.pats {
-                        match p {
-                            Pattern::Value(x) => self.expr(x),
-                            Pattern::Range(x, y, _) => {
-                                self.expr(x);
-                                self.expr(y);
-                            }
-                            Pattern::Variant(v) => self.locals.extend(v.names.iter().filter_map(|b| b.name.clone())),
-                            Pattern::Any => {}
-                        }
-                    }
+                    self.pattern(&a.pat, a.pos);
                     self.expr(&a.body);
                 }
             }

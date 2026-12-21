@@ -337,15 +337,9 @@ impl Parser {
         self.expect(Tok::LBrace)?;
         let mut arms = Vec::new();
         while self.peek() != &Tok::RBrace {
-            let mut pats = Vec::new();
             self.eat(&Tok::Pipe);
-            loop {
-                let pos = self.pos();
-                pats.push((self.pattern()?, pos));
-                if !self.eat(&Tok::Pipe) {
-                    break;
-                }
-            }
+            let at = self.pos();
+            let pat = self.pattern(false)?;
             if self.peek() == &Tok::If {
                 return err(self.pos(), "a pattern has no condition: write an `if` in the arm");
             }
@@ -354,7 +348,7 @@ impl Parser {
             // `{ .. }` ends the arm; anything else needs a `,` before the next one
             if self.peek() == &Tok::LBrace {
                 let body = Expr { kind: ExprKind::Block(self.block()?), pos };
-                arms.push(Arm { pats, body });
+                arms.push(Arm { pat, pos: at, body });
                 self.eat(&Tok::Comma);
                 continue;
             }
@@ -381,7 +375,7 @@ impl Parser {
                     }
                 }
             };
-            arms.push(Arm { pats, body });
+            arms.push(Arm { pat, pos: at, body });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -390,7 +384,25 @@ impl Parser {
         Ok(ExprKind::Match(on, arms))
     }
 
-    fn pattern(&mut self) -> R<Pattern> {
+    // `inside`: for a value of a variant, where a word is a name for the value
+    fn pattern(&mut self, inside: bool) -> R<Pattern> {
+        let pos = self.pos();
+        let first = self.one_pattern(inside)?;
+        if self.peek() != &Tok::Pipe {
+            return Ok(first);
+        }
+        let mut all = vec![(first, pos)];
+        while self.eat(&Tok::Pipe) {
+            let pos = self.pos();
+            all.push((self.one_pattern(inside)?, pos));
+        }
+        Ok(Pattern::Or(all))
+    }
+
+    fn one_pattern(&mut self, inside: bool) -> R<Pattern> {
+        if inside && self.eat(&Tok::Mut) {
+            return Ok(Pattern::Name(self.ident()?, true));
+        }
         let word = match self.peek() {
             Tok::Ident(w) => w.clone(),
             _ => String::new(),
@@ -400,6 +412,10 @@ impl Parser {
             return Ok(Pattern::Any);
         }
         if word.is_empty() || self.peek_at(1) != &Tok::ColonColon {
+            if inside && matches!(self.peek_at(1), Tok::Comma | Tok::Pipe | Tok::RParen | Tok::RBrace) && !word.is_empty() {
+                self.bump();
+                return Ok(Pattern::Name(word, false));
+            }
             let from = self.unary(true)?;
             let last = self.peek() == &Tok::DotDotEq;
             if last || self.peek() == &Tok::DotDot {
@@ -410,7 +426,7 @@ impl Parser {
         }
         self.bump();
         self.bump();
-        let mut v = VariantPat { ty: word, name: self.ident()?, form: Form::Unit, names: Vec::new(), rest: false };
+        let mut v = VariantPat { ty: word, name: self.ident()?, form: Form::Unit, fields: Vec::new(), rest: false };
         let end = match self.peek() {
             Tok::LParen => Tok::RParen,
             Tok::LBrace => Tok::RBrace,
@@ -424,31 +440,24 @@ impl Parser {
                 break;
             }
             let pos = self.pos();
-            let mut mutable = self.eat(&Tok::Mut);
-            let mut name = self.pattern_name()?;
-            let mut field = v.names.len().to_string();
-            if v.form == Form::Named {
-                // `x`, or `x: name`
-                field = name.clone();
-                if !mutable && self.eat(&Tok::Colon) {
-                    mutable = self.eat(&Tok::Mut);
-                    name = self.pattern_name()?;
-                }
-            }
-            v.names.push(PatName { field, name: (name != "_").then_some(name), mutable, pos });
+            let (field, p) = if v.form == Form::Tuple {
+                (v.fields.len().to_string(), self.pattern(true)?)
+            } else if self.eat(&Tok::Mut) {
+                // `mut x`, `x`, or `x: pattern`
+                let x = self.ident()?;
+                (x.clone(), Pattern::Name(x, true))
+            } else {
+                let x = self.ident()?;
+                let p = if self.eat(&Tok::Colon) { self.pattern(true)? } else { Pattern::Name(x.clone(), false) };
+                (x, p)
+            };
+            v.fields.push((field, p, pos));
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(end)?;
         Ok(Pattern::Variant(v))
-    }
-
-    fn pattern_name(&mut self) -> R<String> {
-        if !matches!(self.peek(), Tok::Ident(_)) || self.peek_at(1) == &Tok::ColonColon {
-            return err(self.pos(), "a value in a pattern gets a name, or `_`: look at it with a `match` in the arm");
-        }
-        self.ident()
     }
 
     // `=`, `+=`, ..

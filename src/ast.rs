@@ -1,5 +1,5 @@
 // Syntax tree. Kept deliberately small: every node maps to an obvious piece of machine code.
-use crate::lexer::Pos;
+use crate::lexer::{Digits, Pos};
 
 #[derive(Debug, Clone)]
 pub enum TypeAst {
@@ -55,37 +55,44 @@ pub struct VariantLit {
     pub rest: bool, // ends with `..` (other fields are zero)
 }
 
-// `pattern | pattern => body`
+// `pattern => body`
 #[derive(Debug, Clone)]
 pub struct Arm {
-    pub pats: Vec<(Pattern, Pos)>,
+    pub pat: Pattern,
+    pub pos: Pos,
     pub body: Expr,
 }
 
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Any,                     // `_`
+    Name(String, bool),      // `x`, `mut x` (true): inside a variant; a constant if `x` is one
     Value(Expr),             // a constant
     Range(Expr, Expr, bool), // `a..b`, `a..=b` (true)
     Variant(VariantPat),
+    Or(Vec<(Pattern, Pos)>), // `a | b`
 }
 
-// like VariantLit, with names for the values
+// like VariantLit, with patterns for the values
 #[derive(Debug, Clone)]
 pub struct VariantPat {
     pub ty: String,
     pub name: String,
     pub form: Form,
-    pub names: Vec<PatName>,
+    pub fields: Vec<(String, Pattern, Pos)>,
     pub rest: bool, // ends with `..` (other fields are left out)
 }
 
-#[derive(Debug, Clone)]
-pub struct PatName {
-    pub field: String,
-    pub name: Option<String>, // None: `_`
-    pub mutable: bool,
-    pub pos: Pos,
+impl Pattern {
+    // visit the names in it, and whether they are `mut`
+    pub fn names(&self, f: &mut dyn FnMut(&str, bool)) {
+        match self {
+            Pattern::Name(n, mutable) => f(n, *mutable),
+            Pattern::Variant(v) => v.fields.iter().for_each(|x| x.1.names(f)),
+            Pattern::Or(ps) => ps.iter().for_each(|x| x.0.names(f)),
+            Pattern::Any | Pattern::Value(_) | Pattern::Range(..) => {}
+        }
+    }
 }
 
 // `type NAME = T;`: another name for a type
@@ -220,7 +227,7 @@ pub struct Expr {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
-    Int(i64, Option<String>, bool), // value, suffix, written in hex
+    Int(i64, Option<String>, Digits), // value, suffix
     Float(f64, Option<String>),
     Bool(bool),
     Null, // the zero address; its pointer type comes from the context
