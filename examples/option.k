@@ -93,6 +93,7 @@ fn main() {
     report("x");                                    //= character 120 is no digit
     report("");                                     //= nothing there
     if let Ok(()) = check(sizes[..]) { print("only digits"); } else { print("not only digits"); }           //= not only digits
+    let _ = check(sizes[..]);                       // without `let _ =` this is an error: nothing looks at the `Result`
 
     // The type of `None` comes from where it is used; that of `Some(x)` also from x.
     let mut best = Some(2.5);
@@ -123,6 +124,15 @@ fn main() {
     //= item 1
     //= item 2
     //= item 3
+    // `v.pop()` gives the last element of a `Vec`, or None if it is empty
+    let mut left: Vec<i64> = Vec::new();
+    left.push(12);
+    let mut odd = 0;
+    while let Some(n) = left.pop() {                // halves every number until it is odd
+        if n % 2 == 1 { odd += 1; } else { left.push(n / 2); left.push(n / 2); }
+    }
+    print("{} odd numbers", odd);                   //= 4 odd numbers
+    free(left.ptr);
     print("{} {} {}", size_of::<Option<u8>>(), size_of::<Option<i64>>(), size_of::<Option<[u8]>>());        //= 2 16 24
 
     let Some(n) = number("4x") else { stop("4x is no number"); };   //= stopped: 4x is no number

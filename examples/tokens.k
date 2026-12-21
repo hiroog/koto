@@ -113,6 +113,39 @@ fn functions(tokens: [Token]) {
     }
 }
 
+// Does every bracket have its partner? Those that are open wait on a stack; `pop` takes the last one.
+struct Open { sign: u8, at: i64 }
+enum Fault { NotOpen(i64), NotClosed(i64), Differ(i64, i64) }       // which tokens
+
+fn pairs(tokens: [Token], open: *Vec<Open>) -> Result<(), Fault> {
+    for t in tokens, i in 0.. {
+        let Token::Sign(c) = t else { continue; };
+        let partner = match c {
+            '(' | '[' | '{' => { open.push(Open { sign: c, at: i }); continue; }
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => continue,
+        };
+        let Some(last) = open.pop() else { return Err(Fault::NotOpen(i)); };
+        if last.sign != partner { return Err(Fault::Differ(last.at, i)); }
+    }
+    if let Some(last) = open.pop() { Err(Fault::NotClosed(last.at)) } else { Ok(()) }
+}
+
+fn check(source: *u8) {
+    let tokens = tokens_of(source);
+    let mut open: Vec<Open> = Vec::new();
+    match pairs(tokens[..], &open) {
+        Ok(()) => print("the brackets match"),
+        Err(Fault::NotOpen(i)) => print("token {} closes nothing", i),
+        Err(Fault::NotClosed(i)) => print("token {} is not closed", i),
+        Err(Fault::Differ(i, k)) => print("token {} is closed by token {}, another bracket", i, k),
+    }
+    free(open.ptr);
+    free(tokens.ptr);
+}
+
 static program: *u8 = """
     // the greatest common divisor
     fn gcd(a: i64, b: i64) -> i64 {
@@ -139,4 +172,9 @@ fn main() {
     //=   calls gcd
     //=   calls print
     free(tokens.ptr);
+
+    check(program);                         //= the brackets match
+    check("f(a[1], { b)");                  //= token 7 is closed by token 9, another bracket
+    check("f(a[1]");                        //= token 1 is not closed
+    check("f(a)]");                         //= token 4 closes nothing
 }

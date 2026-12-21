@@ -64,13 +64,13 @@ fn main() -> i64 {
         let Some(s) = read_file(path) else { print("cannot read {}", path); return 1; };
         count(&n, s);                   // the names point into the text, so it is not freed
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 987 tokens, 57 different names
-    if let Some(k) = find(&n.names, "print") { print("`print` occurs {} times", n.of[k]); }     //= `print` occurs 6 times
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1349 tokens, 74 different names
+    if let Some(k) = find(&n.names, "print") { print("`print` occurs {} times", n.of[k]); }     //= `print` occurs 10 times
     show(&n, 5);
-    //=    31 Token
+    //=    33 Token
+    //=    30 at
     //=    28 l
-    //=    26 at
     //=    24 n
-    //=    21 t
+    //=    23 t
     0
 }
