@@ -405,10 +405,10 @@ fn init_particles() {
         seed: i32x8(0x2545F491, 0x6C078965, 0x1B873593, 0x5D588B65, 0x7FEE81B9, 0x3C6EF372, 0x05491333, 0x4F1BBCDC),
     };
     // spread the first births over the longest life, below the floor until then
-    for i in 0..BLOCKS {
+    for mut life in particles.life, mut y in particles.y {
         particles.seed = next_seed(particles.seed);
-        particles.life[i] = (unit(particles.seed) + 1.0) * 1.9;
-        particles.y[i] = splat::<f32x8>(-1000.0);
+        life = (unit(particles.seed) + 1.0) * 1.9;
+        y = splat::<f32x8>(-1000.0);
     }
 }
 
@@ -418,13 +418,14 @@ fn update_particles(dt: f32) {
     let p = particles;                              // the slices and the seed, in registers
     let mut seed = p.seed;
     let d = splat::<f32x8>(dt);
-    for i in 0..BLOCKS {
-        let mut x = p.x[i];
-        let mut y = p.y[i];
-        let mut z = p.z[i];
-        let mut vx = p.vx[i] + (-z * 2.2 - x * 1.6) * d;
-        let mut vy = p.vy[i] - d * 6.0;
-        let mut vz = p.vz[i] + (x * 2.2 - z * 1.6) * d;
+    // each p_ name is an element in memory; the others are registers until the end
+    for mut p_x in p.x, mut p_y in p.y, mut p_z in p.z, mut p_vx in p.vx, mut p_vy in p.vy, mut p_vz in p.vz, mut p_life in p.life {
+        let mut x = p_x;
+        let mut y = p_y;
+        let mut z = p_z;
+        let mut vx = p_vx + (-z * 2.2 - x * 1.6) * d;
+        let mut vy = p_vy - d * 6.0;
+        let mut vz = p_vz + (x * 2.2 - z * 1.6) * d;
         x += vx * d;
         y += vy * d;
         z += vz * d;
@@ -432,7 +433,7 @@ fn update_particles(dt: f32) {
         y = select(below, -y, y);
         vy = select(below, -vy * 0.55, vy);
 
-        let mut life = p.life[i] - d;
+        let mut life = p_life - d;
         let dead = life < 0.0;
         if any(dead) {
             let s1 = next_seed(seed);
@@ -448,13 +449,13 @@ fn update_particles(dt: f32) {
             vz = select(dead, unit(s3) * 1.8, vz);
             life = select(dead, unit(seed) * 0.8 + 3.0, life);
         }
-        p.x[i] = x;
-        p.y[i] = y;
-        p.z[i] = z;
-        p.vx[i] = vx;
-        p.vy[i] = vy;
-        p.vz[i] = vz;
-        p.life[i] = life;
+        p_x = x;
+        p_y = y;
+        p_z = z;
+        p_vx = vx;
+        p_vy = vy;
+        p_vz = vz;
+        p_life = life;
     }
     particles.seed = seed;
 }
@@ -530,7 +531,7 @@ fn create_cube() {
             v.pos[c] = if k < 2 { -1.0 } else { 1.0 };
         }
         let quad = [0, 1, 2, 0, 2, 3];
-        for k in 0..6 { indices[f * 6 + k] = (f * 4 + quad[k]) as u16; }
+        for k in 0.., q in quad { indices[f * 6 + k] = (f * 4 + q) as u16; }
     }
     create_buffer(size_of::<[Vertex; VERTICES]>(), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE, &vertices[0], &cube_vertices, 40);
     create_buffer(size_of::<[u16; INDICES]>(), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE, &indices[0], &cube_indices, 41);
@@ -593,7 +594,7 @@ fn draw_cube(world: Mat4, color: [f32; 4]) {
     context.v.DrawIndexed(context, INDICES, 0, 0);
 }
 
-inline fn copy(to: [f32x8], from: [f32x8]) { for i in 0..from.len { to[i] = from[i]; } }
+inline fn copy(to: [f32x8], from: [f32x8]) { for mut t in to, f in from { t = f; } }
 
 fn draw_particles() {
     let c = context;
@@ -601,9 +602,9 @@ fn draw_particles() {
     check(c.v.Map(c, particle_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map), 32);
     let to = (map.pData as *f32x8)[0..PARTICLES * 16 / size_of::<f32x8>()];      // the size of the buffer
     let p = particles;
-    copy(to, p.x);
-    copy(to[BLOCKS..], p.y);
-    copy(to[BLOCKS * 2..], p.z);
+    copy(to[..BLOCKS], p.x);
+    copy(to[BLOCKS..BLOCKS * 2], p.y);
+    copy(to[BLOCKS * 2..BLOCKS * 3], p.z);
     copy(to[BLOCKS * 3..], p.life);
     c.v.Unmap(c, particle_buffer, 0);
 
@@ -662,8 +663,7 @@ fn draw() {
     c.v.OMSetDepthStencilState(c, null, 0);
 
     draw_cube(place(vec3(14.0, 0.1, 14.0), vec3(0.0, -0.1, 0.0)), [0.42, 0.45, 0.52, 0.0]);   // the floor
-    for i in 0..CUBES {
-        let q = &cubes[i];
+    for q in cubes {
         let turn = mul(rotate_x(time * q.tilt), rotate_y(time * q.spin));
         draw_cube(mul(turn, place(vec3(q.size, q.size, q.size), q.at)), q.color);
     }
@@ -831,7 +831,7 @@ fn main() -> i64 {
     // in reverse order of creation; the device goes last
     let objects = [additive, depth_read_only, particle_buffer, object_buffer, frame_buffer, cube_indices, cube_vertices,
                    particle_ps, particle_vs, particle_layout, mesh_ps, mesh_vs, mesh_layout, depth, target];
-    for i in 0..15 { release(objects[i]); }
+    for o in objects { release(o); }
     release(swap);
     release(context);
     release(device);

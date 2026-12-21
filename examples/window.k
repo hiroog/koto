@@ -118,7 +118,7 @@ fn render() {
         let row = (app.pixels + y * w)[0..w];
         let sy = s[(y * 3 + t * 2) & 1023] + s[(y * 2 - t * 3) & 1023];
         let dy = y - cy;
-        for x in 0..w {
+        for mut pixel in row, x in 0i32.. {
             let dx = x - cx;
             let d = (sqrt((dx * dx + dy * dy) as f32) * 12.0) as i32;   // distance, in table steps (12 per pixel)
             let ripple = (s[(d - age * 24) & 1023] - 128) * amp / 256 * 2;
@@ -126,7 +126,7 @@ fn render() {
             let r = s[(v + t * 2) & 1023];
             let g = s[(v * 2 + 340) & 1023] * 3 / 4;
             let b = s[(v + 680 - t) & 1023];
-            row[x] = ((r << 16) | (g << 8) | b) as u32;
+            pixel = ((r << 16) | (g << 8) | b) as u32;
         }
     }
 }
