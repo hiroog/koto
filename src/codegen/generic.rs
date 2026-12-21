@@ -127,6 +127,14 @@ impl Types {
         g.ours.then_some((&g.def.name, args))
     }
 
+    // `Option<T>`, which `v.pop()` gives
+    pub(super) fn option_of(&self, t: Ty, pos: Pos) -> R<Ty> {
+        match self.generic_names.get("Option") {
+            Some(&g) if self.generics[g].ours => self.instance(g, vec![t], pos),
+            _ => err(pos, "`pop` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that"),
+        }
+    }
+
     pub(super) fn add_enum(&self, t: EnumTag) -> usize {
         let mut all = self.enums.borrow_mut();
         all.push(Box::leak(Box::new(t)));

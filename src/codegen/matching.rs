@@ -308,7 +308,7 @@ impl FnCx<'_, '_> {
     }
 
     // the value of the tag and the slots for a variant with these leaves
-    fn pack(&mut self, i: usize, k: usize, leaves: &[(u32, ir::Type)], vals: &[Value]) -> V {
+    pub(super) fn pack(&mut self, i: usize, k: usize, leaves: &[(u32, ir::Type)], vals: &[Value]) -> V {
         let types = self.types;
         let tag = self.const_value(&types.tag(i).ty, Const::Int(types.tag(i).variants[k].1));
         let mut out = vec![tag];
@@ -457,18 +457,24 @@ impl FnCx<'_, '_> {
         Ok(V { ty, vals: self.b.block_params(merge).to_vec() })
     }
 
-    // the value that patterns are compared with; None if the code there does not go on
-    fn matched(&mut self, on: &Expr, pos: Pos) -> R<Option<Place>> {
+    // the value of `on`, not copied if it has a place; None if the code there does not go on
+    fn looked_at(&mut self, on: &Expr) -> R<Option<Place>> {
         let place = if Self::is_place(on) {
             self.place(on)?
+        } else if let Some(v) = self.pop_of(on) {
+            let outer = self.at_line(on.pos);
+            let p = self.popped(v, on.pos)?;
+            self.b.set_srcloc(outer);
+            p.map(|p| Place::Popped(Box::new(p)))
         } else {
-            let v = self.expr(on, None)?;
-            Some(Place::Val(v))
+            Some(Place::Val(self.expr(on, None)?))
         };
-        if self.term {
-            return Ok(None);
-        }
-        let place = place.unwrap();
+        Ok(place.filter(|_| !self.term))
+    }
+
+    // the value that patterns are compared with; None if the code there does not go on
+    fn matched(&mut self, on: &Expr, pos: Pos) -> R<Option<Place>> {
+        let Some(place) = self.looked_at(on)? else { return Ok(None) };
         let place = match place.ty() {
             Ty::Ptr(t) if matches!(**t, Ty::Enum(..)) => self.follow(place, pos),
             _ => place,
@@ -483,6 +489,11 @@ impl FnCx<'_, '_> {
     // Emit the comparisons that lead to the block of the first pattern that takes the value.
     // `other`: the place of an `else`, one more way, for what no pattern takes.
     fn compare(&mut self, place: Place, arms: &[(&Pattern, Pos)], other: Option<Pos>, pos: Pos) -> R<Ways> {
+        let place = match place {
+            // nothing is compared, but the element is taken
+            Place::Popped(p) if matches!(arms[0].0, Pattern::Any) => Place::Val(self.take_popped(&p)),
+            p => p,
+        };
         let ty = place.ty().clone();
         let (mut pats, mut names, mut marks) = (Vec::new(), Vec::new(), Vec::new());
         for &(pat, at) in arms {
@@ -558,11 +569,7 @@ impl FnCx<'_, '_> {
     // function. The code is that of `let Some(v) = x else { return None; };`.
     pub(super) fn try_expr(&mut self, on: &Expr, pos: Pos) -> R<V> {
         let types = self.types;
-        let place = if Self::is_place(on) { self.place(on)? } else { Some(Place::Val(self.expr(on, None)?)) };
-        if self.term {
-            return Ok(V::never());
-        }
-        let place = place.unwrap();
+        let Some(place) = self.looked_at(on)? else { return Ok(V::never()) };
         let Some((name, args)) = types.ours(place.ty()) else {
             return err(pos, format!("`?` works on `Option<T>` and `Result<T, E>`, found `{}`", self.show(place.ty())));
         };
@@ -577,9 +584,13 @@ impl FnCx<'_, '_> {
             return err(pos, format!("`?` returns the error as it is: it is `{}`, and the function returns `{}`", self.show(&args[1]), self.show(&wanted[1])));
         }
         let (go, out) = (self.b.create_block(), self.b.create_block());
-        let tag = self.read_tag(&place);
-        let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, good as i64);
-        self.b.ins().brif(c, go, &[], out, &[]);
+        if let Place::Popped(p) = &place {
+            self.branch_popped(p, go, out);
+        } else {
+            let tag = self.read_tag(&place);
+            let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, good as i64);
+            self.b.ins().brif(c, go, &[], out, &[]);
+        }
         self.enter(out);
         let Ty::Enum(i, _) = *place.ty() else { unreachable!("an enum") };
         let v = if result && types.info(i).slots == types.info(*r).slots {
@@ -882,6 +893,11 @@ impl FnCx<'_, '_> {
                 None
             }
         };
+        if let Place::Popped(p) = &place {
+            let to = |tag| cases.iter().find(|c| c.lo == tag).map(|c| c.to).or(any).unwrap_or(tree.blocks[0]); // (or there is an error)
+            self.branch_popped(p, to(1), to(0));
+            return Ok(());
+        }
         if Self::is_bytes(&ty) {
             let s = self.read(&place);
             let cases: Vec<_> = texts.into_iter().zip(blocks).collect();
@@ -949,6 +965,7 @@ impl FnCx<'_, '_> {
         let &Ty::Enum(i, _) = from.ty() else { unreachable!("values are in enums") };
         let f = &types.info(i).variants[at.0].fields[at.1];
         match from {
+            Place::Popped(p) => Place::Val(self.popped_value(p)),
             Place::Mem { addr, off, ro, .. } => Place::Mem { ty: f.ty.clone(), addr: *addr, off: off + f.offset, ro: ro.clone() },
             p => {
                 let slots = self.read(p).vals.split_off(1);

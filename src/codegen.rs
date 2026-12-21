@@ -1561,6 +1561,8 @@ enum Place {
     Lane { ty: Ty, var: Variable, lane: u8, mutable: bool, name: String },
     // a temporary value (read-only), e.g. `f(x).y`
     Val(V),
+    // `v.pop()`, only while patterns or `?` look at it (see list.rs)
+    Popped(Box<list::Popped>),
 }
 
 impl Place {
@@ -1568,6 +1570,7 @@ impl Place {
         match self {
             Place::Vars { ty, .. } | Place::Mem { ty, .. } | Place::Lane { ty, .. } => ty,
             Place::Val(v) => &v.ty,
+            Place::Popped(p) => &p.ty,
         }
     }
 }
@@ -1616,6 +1619,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 (Ty::Slice(w), Ty::Ptr(g)) if w == g => " (`p[0..n]` is a slice of `n` elements)",
                 (Ty::Slice(w), Ty::List(g)) if w == g => " (`v[..]` is a slice of the elements of a `Vec`)",
                 (Ty::Ptr(w), Ty::Slice(g)) if w == g => " (`s.ptr` is the pointer in a slice `s`)",
+                (w, g) if self.types.ours(g).is_some_and(|of| of.1[0] == *w) => " (get the value out with `?`, `let .. else` or `match`)",
                 _ => "",
             };
             err(pos, format!("{what}: expected `{}`, found `{}`{hint}", self.show(want), self.show(got)))
@@ -2397,7 +2401,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Place::Vars { vars, mutable, name, .. } => Place::Vars { ty: fty, vars: vars[lstart..lstart + n].to_vec(), mutable, name },
             Place::Mem { addr, off, ro, .. } => Place::Mem { ty: fty, addr, off: off + foff, ro },
             Place::Val(v) => Place::Val(V { ty: fty, vals: v.vals[lstart..lstart + n].to_vec() }),
-            Place::Lane { .. } => unreachable!("lanes are scalars"),
+            Place::Lane { .. } | Place::Popped(_) => unreachable!("lanes are scalars"),
         })
     }
 
@@ -2431,7 +2435,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Place::Vars { vars, mutable, name, .. } => Place::Vars { ty: elem, vars: vars[r].to_vec(), mutable, name },
                 Place::Mem { addr, off, ro, .. } => Place::Mem { ty: elem, addr, off: off + k as u32 * es, ro },
                 Place::Val(v) => Place::Val(V { ty: elem, vals: v.vals[r].to_vec() }),
-                Place::Lane { .. } => unreachable!("lanes are scalars"),
+                Place::Lane { .. } | Place::Popped(_) => unreachable!("lanes are scalars"),
             }));
         }
         let Place::Mem { addr, off, ro, .. } = bp else {
@@ -2460,7 +2464,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Place::Vars { vars, mutable, name, .. } => Place::Lane { ty: lty, var: vars[(k / 4) as usize], lane: (k % 4) as u8, mutable, name },
             Place::Mem { addr, off, ro, .. } => Place::Mem { ty: lty, addr, off: off + 4 * k, ro },
             Place::Val(v) => Place::Val(V::one(lty, self.b.ins().extractlane(v.vals[(k / 4) as usize], (k % 4) as u8))),
-            Place::Lane { .. } => unreachable!("lanes are scalars"),
+            Place::Lane { .. } | Place::Popped(_) => unreachable!("lanes are scalars"),
         }
     }
 
@@ -2491,6 +2495,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 V::one(ty.clone(), self.b.ins().extractlane(v, *lane))
             }
             Place::Val(v) => v.clone(),
+            Place::Popped(p) => self.take_popped(p),
         }
     }
 
@@ -2511,7 +2516,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let nv = self.b.ins().insertlane(cur, v.vals[0], *lane);
                 self.b.def_var(*var, nv);
             }
-            Place::Val(_) => unreachable!("checked before write"),
+            Place::Val(_) | Place::Popped(_) => unreachable!("checked before write"),
         }
     }
 
@@ -2637,7 +2642,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     Place::Vars { name, .. } | Place::Lane { name, .. } => {
                         err(e.pos, format!("cannot take the address of `{name}` (a `for` loop variable lives in a register)"))
                     }
-                    Place::Val(_) => err(e.pos, "cannot take the address of a temporary value (a constant or a call result)"),
+                    Place::Val(_) | Place::Popped(_) => err(e.pos, "cannot take the address of a temporary value (a constant or a call result)"),
                 }
             }
             ExprKind::ArrayLit(elems) => {
@@ -2989,13 +2994,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     _ => self.type_of(els.as_ref()?),
                 }
             }
-            ExprKind::CallPtr(f, _) if matches!(&f.kind, ExprKind::Field(b, m) if m == "pop" && self.is_list(b)) => {
-                let ExprKind::Field(b, _) = &f.kind else { unreachable!() };
-                match self.type_of(b)? {
-                    Ty::List(t) => Some(*t),
-                    Ty::Ptr(l) => if let Ty::List(t) = *l { Some(*t) } else { None },
-                    _ => None,
-                }
+            ExprKind::CallPtr(f, _) if self.pop_of(e).is_some() => {
+                let ExprKind::Field(v, _) = &f.kind else { unreachable!("see pop_of") };
+                let elem = match self.type_of(v)? {
+                    Ty::Ptr(l) => *l,
+                    l => l,
+                };
+                let Ty::List(t) = elem else { unreachable!("see is_list") };
+                types.option_of(*t, e.pos).ok()
             }
             ExprKind::CallPtr(f, _) => match self.type_of(f)? {
                 Ty::FnPtr(_, r) => Some(*r),

@@ -7,6 +7,18 @@ use super::*;
 // where the compared text is short, it is compared without a call
 const INLINE_TEXT: usize = 32;
 
+// `v.pop()` before it is known whether there is an element: `Place::Popped`. What looks at the
+// `Option` compares the length once; no tag is made only to be compared again.
+#[derive(Clone, PartialEq)]
+pub(super) struct Popped {
+    pub ty: Ty, // Option<T>
+    elem: Ty,
+    len: Place,
+    n: Value,    // the length
+    last: Value, // n - 1
+    addr: Value, // of the last element, if there is one
+}
+
 impl FnCx<'_, '_> {
     // ---- Vec<T>
 
@@ -50,26 +62,15 @@ impl FnCx<'_, '_> {
         if args.len() != want {
             return err(pos, format!("`{name}` takes {want} argument(s), {} given", args.len()));
         }
-        if !Self::is_place(base) {
-            return err(base.pos, format!("`{name}` needs a variable, a field or an element"));
+        if name == "pop" {
+            return Ok(match self.popped(base, pos)? {
+                Some(p) => self.take_popped(&p),
+                None => V::never(),
+            });
         }
-        let Some(place) = self.place(base)? else { return Ok(V::never()) };
-        let place = if let Ty::Ptr(_) = place.ty() { self.follow(place, pos) } else { place };
-        let Ty::List(elem) = place.ty().clone() else { unreachable!("see is_list") };
-        self.assignable(&place, base.pos, pos)?;
+        let Some((place, elem)) = self.list_place(base, name, pos)? else { return Ok(V::never()) };
         let (size, _) = self.types.size_align(&elem);
         let [ptr, len, cap] = [0, 1, 2].map(|k| Self::list_part(&place, k));
-
-        if name == "pop" {
-            let n = self.read(&len).vals[0];
-            let last = self.b.ins().iadd_imm_s(n, -1);
-            self.check_index(last, n, false, pos);
-            self.write(&len, &V::one(Ty::I64, last));
-            let p = self.read(&ptr).vals[0];
-            let byte = self.b.ins().imul_imm_s(last, size as i64);
-            let addr = self.b.ins().iadd(p, byte);
-            return Ok(self.read(&Place::Mem { ty: *elem, addr, off: 0, ro: None }));
-        }
 
         // the value first: it may use or change the `Vec`
         let x = val!(self, &args[0], Some(&elem));
@@ -100,10 +101,82 @@ impl FnCx<'_, '_> {
         let p = if let Place::Vars { .. } = ptr { self.read(&ptr).vals[0] } else { self.b.block_params(store)[0] };
         let byte = self.b.ins().imul_imm_s(n, size as i64);
         let addr = self.b.ins().iadd(p, byte);
-        self.write(&Place::Mem { ty: *elem, addr, off: 0, ro: None }, &x);
+        self.write(&Place::Mem { ty: elem, addr, off: 0, ro: None }, &x);
         let n = self.b.ins().iadd_imm_s(n, 1);
         self.write(&len, &V::one(Ty::I64, n));
         Ok(V::unit())
+    }
+
+    // the `Vec` that the method `name` changes, and the type of its elements; None if the code
+    // there does not go on
+    fn list_place(&mut self, base: &Expr, name: &str, pos: Pos) -> R<Option<(Place, Ty)>> {
+        if !Self::is_place(base) {
+            return err(base.pos, format!("`{name}` needs a variable, a field or an element"));
+        }
+        let Some(place) = self.place(base)? else { return Ok(None) };
+        let place = if let Ty::Ptr(_) = place.ty() { self.follow(place, pos) } else { place };
+        let Ty::List(elem) = place.ty().clone() else { unreachable!("see is_list") };
+        self.assignable(&place, base.pos, pos)?;
+        Ok(Some((place, *elem)))
+    }
+
+    // ---- `v.pop()`
+
+    // the `v` of `v.pop()`
+    pub(super) fn pop_of<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let ExprKind::CallPtr(f, args) = &e.kind else { return None };
+        match &f.kind {
+            ExprKind::Field(v, m) if m == "pop" && args.is_empty() && self.is_list(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    // What `v.pop()` gives. Nothing is taken yet: see `branch_popped`.
+    pub(super) fn popped(&mut self, v: &Expr, pos: Pos) -> R<Option<Popped>> {
+        let Some((place, elem)) = self.list_place(v, "pop", pos)? else { return Ok(None) };
+        let ty = self.types.option_of(elem.clone(), pos)?;
+        let (size, _) = self.types.size_align(&elem);
+        let [ptr, len] = [0, 1].map(|k| Self::list_part(&place, k));
+        let n = self.read(&len).vals[0];
+        let p = self.read(&ptr).vals[0];
+        let last = self.b.ins().iadd_imm_s(n, -1);
+        let byte = self.b.ins().imul_imm_s(last, size as i64);
+        let addr = self.b.ins().iadd(p, byte);
+        Ok(Some(Popped { ty, elem, len, n, last, addr }))
+    }
+
+    // Go to `some` with one element less, or to `none` if there is none.
+    pub(super) fn branch_popped(&mut self, p: &Popped, some: ir::Block, none: ir::Block) {
+        let take = self.b.create_block();
+        self.b.ins().brif(p.n, take, &[], none, &[]);
+        self.b.switch_to_block(take);
+        self.write(&p.len, &V::one(Ty::I64, p.last));
+        self.b.ins().jump(some, &[]);
+    }
+
+    // the element (in the code that `some` leads to)
+    pub(super) fn popped_value(&mut self, p: &Popped) -> V {
+        self.read(&Place::Mem { ty: p.elem.clone(), addr: p.addr, off: 0, ro: None })
+    }
+
+    // the whole `Option<T>` as a value
+    pub(super) fn take_popped(&mut self, p: &Popped) -> V {
+        let Ty::Enum(i, _) = p.ty else { unreachable!("an Option") };
+        let [some, none, done] = [(); 3].map(|_| self.b.create_block());
+        for (_, t) in self.types.leaf_list(&p.ty) {
+            self.b.append_block_param(done, t);
+        }
+        self.branch_popped(p, some, none);
+        for (k, block) in [none, some].into_iter().enumerate() {
+            self.b.switch_to_block(block);
+            let v = if k == 1 { self.popped_value(p).vals } else { Vec::new() };
+            let leaves = self.types.variant_leaves(&self.types.info(i).variants[k]);
+            let v = self.pack(i, k, &leaves, &v);
+            let args: Vec<BlockArg> = v.vals.into_iter().map(BlockArg::Value).collect();
+            self.b.ins().jump(done, &args);
+        }
+        self.b.switch_to_block(done);
+        V { ty: p.ty.clone(), vals: self.b.block_params(done).to_vec() }
     }
 
     // one of the three values
@@ -112,7 +185,7 @@ impl FnCx<'_, '_> {
             Place::Vars { vars, mutable, name, .. } => Place::Vars { ty: Ty::I64, vars: vec![vars[k]], mutable: *mutable, name: name.clone() },
             Place::Mem { addr, off, ro, .. } => Place::Mem { ty: Ty::I64, addr: *addr, off: off + 8 * k as u32, ro: ro.clone() },
             Place::Val(v) => Place::Val(V::one(Ty::I64, v.vals[k])),
-            Place::Lane { .. } => unreachable!("lanes are scalars"),
+            Place::Lane { .. } | Place::Popped(_) => unreachable!("no `Vec`"),
         }
     }
 

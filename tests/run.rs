@@ -951,7 +951,7 @@ fn main() {
     for i in 0..100 { v.push(i); }
     print("{} {} {}", v.len, v.cap, total(v[..]));
     let mut r: Vec<i64> = Vec::new(); fill(&r, 1000); print(total(r[..])); print(r[999]); print(r[10..13].len);
-    print(r.pop()); print(r.pop() + r.pop()); print(r.len); r[0] = 7; print(r[0]); r.len = 0; print(total(r[..])); r.push(r.cap); print(r[0]); free(r.ptr);
+    if let Some(x) = r.pop() { print(x); } while r.len > 997 { r.pop(); } print(r.len); r[0] = 7; print(r[0]); r.len = 0; print(total(r[..])); r.push(r.cap); print(r[0]); free(r.ptr);
     let mut l = Lex { .. };
     for i in 0..9 { l.out.push(P { x: 1.5, y: i }); l.names.push("n"); } l.names.push("last");
     let q = &l; q.out.push(P { x: 0.25, y: -1 }); print(q.out.len); print(l.out[9].x); print(l.names[9]); print("[{:6}] [{}]", l.names[0], l.names[9]);
@@ -965,7 +965,7 @@ fn main() {
     let a = [1, 2, 3]; let b = [1, 2, 3]; print(a[..] == b[..]); print(a[0..2] == b[1..3]); print(a[..] != b[0..2]);
     let s: [u8] = if a[0] == 1 { "yes" } else { "no" }; print(s); print("{}|{}|", s[1..3], words[1]);
 }
-"##, "0 0 0 100 128 4950 332833500 998001 3 998001 1990013 997 7 0 1024 10 0.25 last [n ] [last] 42 19 abcdefghijklmnopqrst 1 21 5 7 6 0 1 2 3 4 5 6 7 8 9 10 10 -1 -1 -1 -1 -1 -1 1 1 0 1 1 1 0 1 0 1 yes es||");
+"##, "0 0 0 100 128 4950 332833500 998001 3 998001 997 7 0 1024 10 0.25 last [n ] [last] 42 19 abcdefghijklmnopqrst 1 21 5 7 6 0 1 2 3 4 5 6 7 8 9 10 10 -1 -1 -1 -1 -1 -1 1 1 0 1 1 1 0 1 0 1 yes es||");
 }
 
 #[test]
@@ -996,11 +996,105 @@ fn vec_and_text_errors() {
 fn debug_vec() {
     for (k, (line, message)) in [
         ("print(v[1]);", "index 1 is out of bounds: the length is 1"),
-        ("v.pop(); v.pop();", "index -1 is out of bounds: the length is 0"),
+        ("v.pop(); v.pop(); print(v[v.len - 1]);", "index -1 is out of bounds: the length is 0"),
         ("let p = &v[0]; for i in 0..20 { v.push(i); } print(p[0]);", "index 0 of memory that was freed (it had 8 elements)"),
     ].into_iter().enumerate() {
         let code = format!("fn main() {{\n    let mut v: Vec<i64> = Vec::new(); v.push(5);\n    {line}\n}}\n");
         crash_with(&format!("debug_vec{k}"), &code, &["--debug"], 3, &format!("koto: {message}\n  at main (t.k:3)\n"));
+    }
+}
+
+// `v.pop()` gives an `Option`: looked at by patterns and `?`, and as a value
+#[test]
+fn vec_pop() {
+    let code = r##"
+enum T { A(i64), B([u8]), C, D { x: f32, y: i32 } }
+struct P { x: f32, y: i64, on: bool }
+struct S { k: i32, stack: Vec<P>, ways: Vec<*T> }
+static mut all: Vec<u8>;
+fn sum(v: *Vec<i64>) -> i64 { let mut t = 0; while let Some(x) = v.pop() { if x == 2 { continue; } if x == 100 { break; } t += x; } t }
+fn less(v: *Vec<i64>) -> Option<i64> { Some(v.pop()? - v.pop()?) }
+fn or(v: *Vec<i64>, other: i64) -> i64 { let Some(x) = v.pop() else { return other; }; x }
+fn whole(v: *Vec<i64>) -> Option<i64> { v.pop() }
+inline fn top(v: *Vec<i64>) -> Option<i64> { let x = v.pop()?; v.push(x); Some(x) }
+fn show(v: *Vec<T>) {
+    loop {
+        match v.pop() {
+            Some(T::A(1..=3)) => print("small"),
+            Some(T::A(n)) => print("{}", n),
+            Some(T::B("ten" | "zehn")) => print("10"),
+            Some(T::B(s)) => print("{}", s),
+            Some(T::D { x, y: mut n }) => { n += 1; print("{} {}", x, n); }
+            None => break,
+            _ => print("other"),
+        }
+    }
+    print("end {}", v.len);
+}
+fn grow(v: *Vec<i64>) -> i64 {      // changes the `Vec` while the element is in use
+    let mut n = 0;
+    while let Some(x) = v.pop() { n += 1; if x > 0 { v.push(x - 1); v.push(x - 1); v.len -= 1; } }
+    n
+}
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    print("{} {}", or(&v, -1), v.len);
+    for i in 0..5 { v.push(i); }
+    print("{} {}", sum(&v), v.len);
+    v.push(5); v.push(100); v.push(7);
+    print("{} {}", sum(&v), v.len);
+    v.push(11); print(match less(&v) { Some(x) => x, None => 0 }); print(match less(&v) { Some(x) => x, None => -7 });
+    v.push(3); print(match less(&v) { Some(x) => x, None => -8 }); print(v.len);
+    v.push(6); v.push(8);
+    if let Some(x) = top(&v) { print("{} {}", x, v.len); }
+    let a = v.pop(); let b: Option<i64> = whole(&v); let mut c = v.pop();
+    match a { Some(x) => print(x), None => print("-") } match b { Some(x) => print(x), None => print("-") } match c { Some(x) => print(x), None => print("-") }
+    v.push(1); c = v.pop(); if let Some(mut x) = c { x += 1; } if let Some(x) = c { print(x); }
+    v.push(20); v.push(30); if let Some(mut x) = v.pop() { x += 1; print(x); } print(v[0]);
+    print(match v.pop() { None => 1, Some(20) => 2, Some(_) => 3 });
+    v.push(40); match v.pop() { _ => print(v.len) } match v.pop() { None | Some(_) => print(v.len) } v.push(50); match v.pop() { Some(1) | None => print("no"), _ => print(v.len) }
+    v.push(9); let n = 1 + match v.pop() { Some(x) => x, None => 0 } * 2; print(n);
+    v.push(4); print(grow(&v)); free(v.ptr);
+
+    let mut t: Vec<T> = Vec::new();
+    t.push(T::A(2)); t.push(T::A(44)); t.push(T::B("ten")); t.push(T::B("word")); t.push(T::C); t.push(T::D { x: 0.5, y: 6 });
+    show(&t);
+    let mut s = S { k: 1, .. };
+    let q = &s; let mut leaf = T::A(5);
+    q.ways.push(&leaf); q.stack.push(P { x: 1.5, y: 2, on: true }); s.stack.push(P { x: 2.5, y: 3, on: false });
+    while let Some(p) = q.stack.pop() { print("{} {} {}", p.x, p.y, p.on); }
+    if let Some(T::A(mut n)) = s.ways.pop() { n = 77; }         // through the pointer: `leaf` itself
+    match &leaf { T::A(n) => print(n), _ => {} }
+    all.push('a'); all.push('b'); while let Some(c) = all.pop() { print(c); } print(all.len);
+    let mut o: Vec<Option<i32>> = Vec::new(); o.push(None); o.push(Some(3));
+    while let Some(x) = o.pop() { print(match x { Some(n) => n, None => -1 }); }
+    let mut w: Vec<f32x4> = Vec::new(); w.push(f32x4(1.0, 2.0, 3.0, 4.0)); if let Some(x) = w.pop() { print(hsum(x)); }
+    let mut nested: Vec<Vec<i64>> = Vec::new(); nested.push(Vec::new()); nested[0].push(12); nested[0].push(13);
+    print(match nested[0].pop() { Some(x) => x, None => 0 }); if let Some(mut inner) = nested.pop() { inner.push(1); print(inner.len); } print(nested.len);
+}
+"##;
+    let want = "-1 0\n8 0\n7 1\n6\n-7\n-8\n0\n8 2\n8\n6\n-\n2\n31\n20\n2\n0\n0\n0\n19\n5\n0.5 7\nother\nword\n10\n44\nsmall\nend 0\n2.5 3 0\n1.5 2 1\n77\n98\n97\n0\n3\n-1\n10\n13\n2\n0\n";
+    let d = dir("vec_pop");
+    let src = source(&d, "pop.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"], &["--opt=none", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr), o.status.code()), (want.to_string(), String::new(), Some(0)));
+        }
+    }
+    for (code, want) in [
+        ("fn f(v: *Vec<i32>) -> i32 { v.pop() }", "must return `i32`, but its body ends with `Option<i32>`"),
+        ("fn f(v: *Vec<i32>) { let x: i32 = v.pop(); }", "initializer of `x`: expected `i32`, found `Option<i32>` (get the value out with `?`, `let .. else` or `match`)"),
+        ("fn f(v: *Vec<i32>) { v.pop()?; }", "`?` on `Option` needs a function that returns `Option`, this one returns nothing"),
+        ("fn f(v: *Vec<i32>) { v.pop(1); }", "`pop` takes 0 argument(s), 1 given"),
+        ("fn f(v: Vec<i32>) { while let Some(x) = v.pop() { } }", "cannot assign to `v`"),
+        ("fn f(v: *Vec<i32>) { match v.pop() { Some(0) => {} None => {} } }", "does not handle `Some("),
+        ("fn f(v: *Vec<i32>) { match v.pop() { Some(_) => {} } }", "does not handle `None`"),
+        ("fn f(v: *Vec<i32>) { match v.pop() { Some(_) => {} Some(_) => {} None => {} } }", "never reached"),
+        ("fn f(v: *Vec<Result<i32, i32>>) -> Option<()> { v.pop()?; None }", "nothing looks at it"),
+        ("enum Option { A } fn f(v: *Vec<i32>) { v.pop(); }", "this one defines an `Option` of its own"),
+    ] {
+        let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
+        assert!(e.contains(want), "{code}: {e}");
     }
 }
 
