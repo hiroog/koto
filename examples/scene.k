@@ -378,9 +378,9 @@ static mut dragging: bool;
 static mut vsync: bool = true;
 
 struct Particles {
-    x: *f32x8, y: *f32x8, z: *f32x8,
-    vx: *f32x8, vy: *f32x8, vz: *f32x8,
-    life: *f32x8,                                   // seconds left
+    x: [f32x8], y: [f32x8], z: [f32x8],
+    vx: [f32x8], vy: [f32x8], vz: [f32x8],
+    life: [f32x8],                                  // seconds left
     seed: i32x8,
 }
 static mut particles: Particles;
@@ -395,11 +395,13 @@ static mut time: f32;                               // seconds the scene has run
 inline fn next_seed(s: i32x8) -> i32x8 { s * 1664525 + 1013904223 }
 inline fn unit(s: i32x8) -> f32x8 { s as f32x8 * 0.00000000046566129 }
 
+fn blocks() -> [f32x8] { alloc::<f32x8>(BLOCKS)[0..BLOCKS] }
+
 fn init_particles() {
     particles = Particles {
-        x: alloc::<f32x8>(BLOCKS), y: alloc::<f32x8>(BLOCKS), z: alloc::<f32x8>(BLOCKS),
-        vx: alloc::<f32x8>(BLOCKS), vy: alloc::<f32x8>(BLOCKS), vz: alloc::<f32x8>(BLOCKS),
-        life: alloc::<f32x8>(BLOCKS),
+        x: blocks(), y: blocks(), z: blocks(),
+        vx: blocks(), vy: blocks(), vz: blocks(),
+        life: blocks(),
         seed: i32x8(0x2545F491, 0x6C078965, 0x1B873593, 0x5D588B65, 0x7FEE81B9, 0x3C6EF372, 0x05491333, 0x4F1BBCDC),
     };
     // spread the first births over the longest life, below the floor until then
@@ -413,7 +415,7 @@ fn init_particles() {
 // A fountain at the origin: gravity, a swirl around the y axis, a bounce on the floor. A
 // particle whose life is over starts again at the origin.
 fn update_particles(dt: f32) {
-    let p = particles;                              // the pointers and the seed, in registers
+    let p = particles;                              // the slices and the seed, in registers
     let mut seed = p.seed;
     let d = splat::<f32x8>(dt);
     for i in 0..BLOCKS {
@@ -488,7 +490,7 @@ fn compile(source: *u8, entry: *u8, model: *u8, step: u32) -> *Blob {
 }
 
 // compiles `vs` and `ps` of one source, and the input layout that goes with them
-fn create_shaders(source: *u8, desc: *D3D11_INPUT_ELEMENT_DESC, ndesc: u32,
+fn create_shaders(source: *u8, desc: [D3D11_INPUT_ELEMENT_DESC],
                   layout: **Unknown, vertex: **Unknown, pixel: **Unknown, step: u32) {
     let vs = compile(source, "vs", "vs_4_0", step);
     let ps = compile(source, "ps", "ps_4_0", step + 1);
@@ -496,7 +498,7 @@ fn create_shaders(source: *u8, desc: *D3D11_INPUT_ELEMENT_DESC, ndesc: u32,
     let size = vs.v.GetBufferSize(vs);
     check(device.v.CreateVertexShader(device, code, size, null, vertex), step + 2);
     check(device.v.CreatePixelShader(device, ps.v.GetBufferPointer(ps), ps.v.GetBufferSize(ps), null, pixel), step + 3);
-    check(device.v.CreateInputLayout(device, desc, ndesc, code, size, layout), step + 4);
+    check(device.v.CreateInputLayout(device, desc.ptr, desc.len as u32, code, size, layout), step + 4);
     release(vs);
     release(ps);
 }
@@ -567,8 +569,8 @@ fn init(hwnd: i64) {
     check(hr, 10);
     create_target();
 
-    create_shaders(mesh_hlsl, &mesh_layout_desc[0], 2, &mesh_layout, &mesh_vs, &mesh_ps, 50);
-    create_shaders(particle_hlsl, &particle_layout_desc[0], 4, &particle_layout, &particle_vs, &particle_ps, 60);
+    create_shaders(mesh_hlsl, mesh_layout_desc[..], &mesh_layout, &mesh_vs, &mesh_ps, 50);
+    create_shaders(particle_hlsl, particle_layout_desc[..], &particle_layout, &particle_vs, &particle_ps, 60);
     create_cube();
     create_buffer(size_of::<FrameConsts>(), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, null, &frame_buffer, 42);
     create_buffer(size_of::<ObjectConsts>(), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, null, &object_buffer, 43);
@@ -591,16 +593,18 @@ fn draw_cube(world: Mat4, color: [f32; 4]) {
     context.v.DrawIndexed(context, INDICES, 0, 0);
 }
 
+inline fn copy(to: [f32x8], from: [f32x8]) { for i in 0..from.len { to[i] = from[i]; } }
+
 fn draw_particles() {
     let c = context;
     let mut map = D3D11_MAPPED_SUBRESOURCE { .. };
     check(c.v.Map(c, particle_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map), 32);
-    let to = map.pData as *f32x8;
+    let to = (map.pData as *f32x8)[0..PARTICLES * 16 / size_of::<f32x8>()];      // the size of the buffer
     let p = particles;
-    for i in 0..BLOCKS { to[i] = p.x[i]; }
-    for i in 0..BLOCKS { to[BLOCKS + i] = p.y[i]; }
-    for i in 0..BLOCKS { to[BLOCKS * 2 + i] = p.z[i]; }
-    for i in 0..BLOCKS { to[BLOCKS * 3 + i] = p.life[i]; }
+    copy(to, p.x);
+    copy(to[BLOCKS..], p.y);
+    copy(to[BLOCKS * 2..], p.z);
+    copy(to[BLOCKS * 3..], p.life);
     c.v.Unmap(c, particle_buffer, 0);
 
     let b = particle_buffer;
@@ -709,7 +713,7 @@ fn show_stats(hwnd: i64, now: f64) {
     let n = stats.frames as f64;
     let seconds = now - stats.since;
     let mut text: [u8; 200] = [0; 200];
-    format(&text[0], 200, "koto scene - {:.2} ms ({:.0} fps, longest {:.2} ms) - {} particles: update {:.1} us - draw calls {:.1} us - vsync {}",
+    format(text[..], "koto scene - {:.2} ms ({:.0} fps, longest {:.2} ms) - {} particles: update {:.1} us - draw calls {:.1} us - vsync {}",
            seconds / n * 1000.0, n / seconds, stats.longest * 1000.0, PARTICLES,
            stats.update / n * 1000000.0, stats.submit / n * 1000000.0, if vsync { "on" } else { "off" });
     print(&text[0]);

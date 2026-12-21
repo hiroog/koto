@@ -2,10 +2,10 @@
 fn main() -> i64 {
     let n = 1_000_000;
     let steps = 200;
-    let px = alloc::<f32>(n);
-    let py = alloc::<f32>(n);
-    let vx = alloc::<f32>(n);
-    let vy = alloc::<f32>(n);
+    let px = alloc::<f32>(n)[0..n];
+    let py = alloc::<f32>(n)[0..n];
+    let vx = alloc::<f32>(n)[0..n];
+    let vy = alloc::<f32>(n)[0..n];
     for i in 0..n {
         px[i] = (i % 1000) as f32 * 0.01;
         py[i] = (i % 777) as f32 * 0.1 + 1.0;
@@ -32,6 +32,6 @@ fn main() -> i64 {
     for i in 0..n { sum += px[i] as f64 + py[i] as f64; }
     print(sum);
     print((t1 - t0) * 1000.0);
-    free(px); free(py); free(vx); free(vy);
+    free(px.ptr); free(py.ptr); free(vx.ptr); free(vy.ptr);
     0
 }
