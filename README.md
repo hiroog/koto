@@ -12,9 +12,10 @@ target\release\koto.exe build examples\window.k --gui -o window.exe  # ウィン
 target\release\koto.exe build examples\scene.k --gui -o scene.exe   # 3D シーンのデモ
 target\release\koto.exe examples\nbody.k --asm                 # 生成された機械語を見る
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
+target\release\koto.exe examples\basics.k --debug              # デバッグビルド: 添字の範囲を検査する(build でも同じ)
 cargo test --release                                           # tests\run.rs(JIT と exe の両方で動かして確かめる)
 ```
-オプション: `--opt=none|speed`(既定 speed)、`--verify`(Cranelift IR 検証を有効化)、`--linker=msvc|lld`(exe 出力時。既定は msvc)、
+オプション: `--opt=none|speed`(既定 speed)、`--debug`(添字を検査する。v0.15)、`--verify`(Cranelift IR 検証を有効化)、`--linker=msvc|lld`(exe 出力時。既定は msvc)、
 `--gui`(exe 出力時。Windows サブシステムで、コンソールウィンドウを出さない。開始点は同じ `main`)
 
 ### exe 出力(v0.4)
@@ -89,7 +90,7 @@ v0.5 の回避策(`i32` 8個の詰め物、2つの `u16` を1つの `i32` に詰
   16進はビットパターンなので、`i16` の文脈の `0xFFFF` は -1 になる。`print` は `u64` を符号なしで表示する
 - **固定長配列** `[T; N]`: メモリでは C と同じく要素が並ぶ(構造体のフィールドにもなる)。値としては N 個ぶんのレジスタで、関数に渡したり返したりできる。
   リテラルは `[a, b, c]` と `[x; N]`。添字が定数(リテラルか `const`)なら、範囲外はコンパイルエラーになる。
-  定数ならレジスタを1つ選ぶか固定オフセットになり、変数ならアドレス計算になる(範囲は検査しない。ポインタの添字と同じ)
+  定数ならレジスタを1つ選ぶか固定オフセットになり、変数ならアドレス計算になる(範囲は `--debug` のときだけ検査する。ポインタの添字と同じ)
 - **`&`**: `&x`、`&s.field`、`&a[i]`、`&p.field`(ポインタ経由)で、その場所のアドレス(`*T`)を返す
 - **ローカル変数がメモリに置かれる条件**: ローカル変数はふだんレジスタにある(下の「書いた通り」の約束)。次の2つの場合だけ、その名前の変数がスタックに置かれる。
   - 関数のどこかでアドレスを取られる(`&x`、`&x.f`)
@@ -370,12 +371,69 @@ koto: crashed: access violation reading address 0x0 (null pointer)
 `print` / `format` で文字列や小数の書式を使うと、書式化のコードが加わる(書き直した scene.k の exe は 80 KB)。
 
 **まだ足りないもの**:
-- 範囲外の読み書きは、落ちなければ分からない(添字の検査がない)。落ちた場所が、壊した場所とは限らない
+- (`--debug` の検査が v0.15 で入った。下記)`--debug` なしでは、範囲外の読み書きは落ちなければ分からない。落ちた場所が、壊した場所とは限らない
 - 落ちたときの変数の値は出ない。デバッガで行や変数を見るための情報(PDB)もない
 - `inline fn` を展開した行(呼んだ側の行)は出ない
 - `--gui` の exe を `KOTO_LOG` なしで起動して落ちたときは、デバッガ出力にしか残らない
 - ヒープの破壊などで Windows がプロセスをすぐに止めたときは、報告が出ない
 - 構造体、配列、ベクトルをそのまま `print` できない。`f32` の `{}` は `f64` に直した値になる(`0.1f32` は `0.10000000149011612`。桁を指定すればよい)
+
+### 添字の検査(v0.15)
+`--debug` を付けると(`koto run` でも `koto build` でも)、範囲外の添字をその行で止める。最適化はふつうのビルドと同じ。
+付けなければ検査は一切入らず、機械語は v0.14 と同じ。
+```
+koto: index 10 is out of bounds: the length is 10
+  at sum (demo.k:3)
+  at main (demo.k:9)
+```
+報告の出方は落ちたときと同じ(標準エラー出力、`KOTO_LOG`、デバッガ出力)で、終了コードは 3。範囲外の読み書きをする前に止まる。
+
+| 検査するもの | 出るもの |
+|---|---|
+| 配列 `[T; N]` の `a[i]`(ローカル、グローバル、フィールド、入れ子) | `index 10 is out of bounds: the length is 10` |
+| `alloc` した領域への `p[i]` と `p.x` | 同じ。`p` が途中を指すなら `index 3 is out of bounds: the pointer is at element 7 of 10` |
+| `free` した領域への `p[i]` と `p.x` | `index 2 of memory that was freed (it had 10 elements)` |
+| 二重の `free`、`alloc` したものでない `free`(領域の途中など) | `free of memory that was already freed` など |
+
+- `&a[n]` と `&p[n]`(最後の要素の次のアドレス)は、読み書きしないので通る。領域の途中を指すポインタの負の添字も、領域の中なら通る
+- `p.x` は `p[0].x` なので、構造体全体が領域に入っている必要がある。要素の型を変えたポインタで割り切れないときは、バイト単位で出る
+- 仕組み: 配列は長さが型にあるので、比べるだけ。ポインタは長さを持たないので、`--debug` の `alloc` は 64 GB のアドレス範囲(使う分だけメモリになる)の中に置き、
+  64 KB ごとの表から「このアドレスはどの領域か」を引く。ポインタの大きさも関数の呼び方も変わらない(`rt/bounds.rs`)
+- `free` した領域のアドレスは、範囲を一周するまで使い回さない。小さな `alloc` も 4 KB 以上のメモリを使う
+
+**速さ**(exe、Pコアに固定、交互に各5回の最良値。scene は vsync なしで各 24 回の中央値):
+
+| プログラム | ふつう | `--debug` | 比 |
+|---|---|---|---|
+| vec_math(添字なし) | 312 ms | 311 ms | 1.0 |
+| nbody | 83 ms | 107 ms | 1.3 |
+| vec3_batch | 193 ms | 444 ms | 2.3 |
+| particles_simd8 | 71 ms | 187 ms | 2.6 |
+| particles_aos | 153 ms | 453 ms | 3.0 |
+| vec3_batch_inline | 84 ms | 411 ms | 4.9 |
+| particles_soa(ほぼ添字だけのループ) | 168 ms | 1212 ms | 7.2 |
+| scene: 粒子の更新(1フレーム) | 7.6 µs | 17.9 µs | 2.4 |
+| scene: 描画の呼び出し(1フレーム) | 68 µs | 61 µs | ぶれの範囲 |
+| scene: フレーム全体 | 1.75 ms | 1.61 ms | ぶれの範囲 |
+
+**ビルド時間**(解析+コード生成 / リンク込みの合計、各 60 回の中央値):
+
+| プログラム | v0.14 | v0.15 | v0.15 `--debug` |
+|---|---|---|---|
+| vec_math | 1.242 / 29.1 ms | 1.239 / 29.3 ms | 1.240 / 29.7 ms |
+| nbody | 1.319 / 30.1 ms | 1.336 / 29.8 ms | 2.248 / 30.7 ms |
+| globals | 1.553 / 30.4 ms | 1.555 / 30.2 ms | 1.810 / 30.9 ms |
+| window | 2.861 / 31.8 ms | 2.889 / 32.2 ms | 3.763 / 33.0 ms |
+| scene | 7.393 / 36.3 ms | 7.492 / 36.6 ms | 12.593 / 41.2 ms |
+
+サンプル 31 本の機械語は v0.14 と同じ。コンソールのサンプル 28 本の出力は、`--debug` を付けても計測時間の行を除いて同じ。
+exe の大きさはふつうのビルドでは変わらず(差は 512 バイト以内)、`--debug` では最大 21 KB(scene)大きくなる。
+
+**検査しないもの**:
+- `alloc` 以外を指すポインタ: `&a[0]` で渡した配列、グローバル、文字列、C や Direct3D から受け取ったメモリ(scene.k の `Map` で得た頂点バッファなど)
+- C の関数の中と、組み込み関数がポインタから読み書きする分(`format` に渡した大きさなど)
+- 構造体の中の配列をはみ出しても、ポインタにしてからの添字なら、同じ `alloc` の領域の中にいる限り分からない
+- 64 GB のアドレス範囲を使い切ると、それより後の `alloc` はふつうのメモリになり、検査されない
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
@@ -408,7 +466,7 @@ koto: crashed: access violation reading address 0x0 (null pointer)
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで)→ cranelift-jit
-`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告
+`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
 `.\bench\run.ps1` で再現できる。ハイブリッドCPUで固定しないと、Pコアで走るかEコアで走るかで最大3倍ずれる。
