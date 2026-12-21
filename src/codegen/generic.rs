@@ -408,7 +408,7 @@ impl<'a> FnCx<'a, '_> {
 
     // The function that a call of `f`, which has types as parameters, means, and the values of
     // the arguments, in written order. None: the code there does not go on.
-    pub(super) fn instance_of_fn(&mut self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Option<(&'static FnInfo, Vec<Arg<'a>>)>> {
+    pub(super) fn instance_of_fn(&mut self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Option<(&'static FnInfo, Vec<Arg>)>> {
         let types = self.types;
         let def = &self.prog.fns[f.idx];
         let name = &def.name;
@@ -448,12 +448,12 @@ impl<'a> FnCx<'a, '_> {
             let holes = vec![".."; def.types.len()].join(", ");
             return err(pos, format!("the type `{p}` in `{name}<{}>` is not known here: write it, `{name}::<{holes}>(..)`", def.types.join(", ")));
         }
-        Ok(Some((self.make_fn(f, def, known, pos)?, values)))
+        Ok(Some((self.make_fn(f, def, known, Vec::new(), pos)?, values)))
     }
 
     // An argument of an `inline fn` that is the name of a koto function: which one it is. `t` is
     // the type of the parameter as it is written, and `want` what that is, if it is known.
-    pub(super) fn function_arg(&mut self, a: &Expr, t: &TypeAst, known: &Args, want: Option<&Ty>) -> R<Option<Arg<'a>>> {
+    pub(super) fn function_arg(&mut self, a: &Expr, t: &TypeAst, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
         let ExprKind::Var(name) = &a.kind else { return Ok(None) };
         if !matches!((t, want), (TypeAst::Fn(..), _) | (_, Some(Ty::FnPtr(..)))) {
             return Ok(None);
@@ -480,16 +480,18 @@ impl<'a> FnCx<'a, '_> {
             if let Some((p, _)) = args.iter().find(|x| x.1.is_none()) {
                 return err(a.pos, format!("the type `{p}` in `{name}<{}>` is not known here", def.types.join(", ")));
             }
-            func = self.make_fn(func, def, args, a.pos)?;
+            func = self.make_fn(func, def, args, Vec::new(), a.pos)?;
         }
         let ty = Ty::FnPtr(func.params.clone(), Box::new(func.ret.clone()));
         Ok(Some(Arg { v: V { ty, vals: Vec::new() }, func: Some(func) }))
     }
 
-    // `def` with these types; made by the first call that needs it
-    fn make_fn(&mut self, f: &FnInfo, def: &FnDef, type_args: Vec<(String, Option<Ty>)>, pos: Pos) -> R<&'static FnInfo> {
+    // `def` with these types, and with these functions for its parameters (see `FnInfo::given`);
+    // made by the first call that needs it
+    fn make_fn(&mut self, f: &FnInfo, def: &FnDef, type_args: Vec<(String, Option<Ty>)>, given: Vec<Option<&'static FnInfo>>, pos: Pos) -> R<&'static FnInfo> {
         let types = self.types;
-        if let Some(m) = self.made.borrow().iter().find(|m| m.idx == f.idx && m.type_args == type_args) {
+        let same = |m: &FnInfo| m.given.len() == given.len() && (0..given.len()).all(|k| m.given[k].map(std::ptr::from_ref) == given[k].map(std::ptr::from_ref));
+        if let Some(m) = self.made.borrow().iter().find(|m| m.idx == f.idx && m.type_args == type_args && same(m)) {
             return Ok(m);
         }
         let list: Vec<Ty> = type_args.iter().flat_map(|a| a.1.clone()).collect();
@@ -501,6 +503,7 @@ impl<'a> FnCx<'a, '_> {
             idx: f.idx,
             open: false,
             type_args,
+            given,
             used: String::new(),
             inline: f.inline,
             has_return: block_has_return(&def.body),
@@ -515,7 +518,7 @@ impl<'a> FnCx<'a, '_> {
         let ret = def.ret.as_ref().map_or(Ok(Ty::Unit), known)?;
         (info.params, info.ret) = (params, ret);
         if !f.inline {
-            let sig = types.koto_sig(self.module, &info.params, &info.ret);
+            let sig = info.koto_sig(types, self.module);
             info.id = declare_fn(self.module, &info.name, &sig);
             // the way to the first use, up to a few steps
             let outer = self.inline_stack.iter().rev().map(|&(f, pos)| used_at(f, self.prog, pos)).collect::<String>() + self.used;

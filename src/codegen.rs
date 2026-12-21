@@ -1001,6 +1001,9 @@ struct FnInfo {
     // function is made of it (see `instance_of_fn`), and `type_args` says what they are.
     open: bool,
     type_args: Vec<(String, Option<Ty>)>,
+    // For each parameter: the koto function that was given for it. It is known here, so there is
+    // no value for it, and it is not in the signature. Empty: none was given.
+    given: Vec<Option<&'static FnInfo>>,
     used: String, // of one that was made: where, to be added to an error in it
     inline: bool,
     has_return: bool,
@@ -1019,7 +1022,17 @@ impl FnInfo {
     }
 
     fn no_code(name: &str, idx: usize) -> FnInfo {
-        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
+        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
+    }
+
+    // the koto function that was given for parameter k
+    fn given(&self, k: usize) -> Option<&'static FnInfo> {
+        self.given.get(k).copied().flatten()
+    }
+
+    fn koto_sig(&self, types: &Types, module: &dyn Module) -> ir::Signature {
+        let passed: Vec<Ty> = self.params.iter().enumerate().filter(|x| self.given(x.0).is_none()).map(|x| x.1.clone()).collect();
+        types.koto_sig(module, &passed, &self.ret)
     }
 }
 
@@ -1285,7 +1298,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             return err(f.pos, "`main` cannot be `inline`");
         }
         let idx = fns.len();
-        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
         sigs.push(sig);
     }
     // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
@@ -1300,12 +1313,14 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         };
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
-        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
     }
+    // kept until the compiler ends, like those that are made for types: they refer to these
+    let fns: &'static HashMap<String, FnInfo> = Box::leak(Box::new(fns));
     if let Some(c) = prog.consts.iter().find(|c| fns.contains_key(&c.name)) {
         return err(c.pos, format!("`{}` defined twice", c.name));
     }
-    let statics = define_statics(module, prog, &types, &fns)?;
+    let statics = define_statics(module, prog, &types, fns)?;
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
         _ => return err(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"),
@@ -1341,7 +1356,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 if info.inline {
                     continue;
                 }
-                (&prog.fns[info.idx], types.koto_sig(module, &info.params, &info.ret), info)
+                (&prog.fns[info.idx], info.koto_sig(&types, module), info)
             }
         };
         if info.open {
@@ -1358,7 +1373,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let mut cx = FnCx {
                 b,
                 types: &types,
-                fns: &fns,
+                fns,
                 made: &made,
                 used: &info.used,
                 statics: &statics,
@@ -1647,7 +1662,7 @@ impl V {
     }
 }
 
-struct Local<'a> {
+struct Local {
     ty: Ty,
     vars: Vec<Variable>,
     mutable: bool,
@@ -1658,13 +1673,19 @@ struct Local<'a> {
     element: bool,
     // A koto function that was given to the `inline fn` that is being expanded. It is known here,
     // so there is no value for it: a call is a call of that function.
-    func: Option<&'a FnInfo>,
+    func: Option<&'static FnInfo>,
+}
+
+impl Local {
+    fn function(ty: Ty, func: &'static FnInfo) -> Local {
+        Local { ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: Some(func) }
+    }
 }
 
 // An argument of an `inline fn`: a value, or a koto function (then `v` has only its type).
-struct Arg<'a> {
+struct Arg {
     v: V,
-    func: Option<&'a FnInfo>,
+    func: Option<&'static FnInfo>,
 }
 
 // What `x[..]` and `for _ in x` go over: `n` or `len` elements at addr + off (neither is
@@ -1727,7 +1748,7 @@ enum Exit {
 struct FnCx<'a, 'f> {
     b: FunctionBuilder<'f>,
     types: &'a Types,
-    fns: &'a HashMap<String, FnInfo>,
+    fns: &'static HashMap<String, FnInfo>,
     made: &'a RefCell<Vec<&'static FnInfo>>, // of those with types as parameters; kept until the compiler ends
     statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
@@ -1738,7 +1759,7 @@ struct FnCx<'a, 'f> {
     host: &'a Host,
     module: &'a mut dyn Module,
     refs: HashMap<FuncId, ir::FuncRef>,
-    scopes: Vec<HashMap<String, Local<'a>>>,
+    scopes: Vec<HashMap<String, Local>>,
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
     defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
@@ -1794,7 +1815,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // A new local holding `vals`. It lives in registers (one SSA variable per leaf) unless
     // the function takes its address or indexes an array in it by a variable: then it gets
     // a stack slot, decided per name before the function is compiled (see mem_uses).
-    fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local<'a> {
+    fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local {
         let in_mem = self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
             let (size, align) = self.types.size_align(ty);
@@ -1811,7 +1832,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None }
     }
 
-    fn lookup(&self, name: &str) -> Option<&Local<'a>> {
+    fn lookup(&self, name: &str) -> Option<&Local> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
@@ -1827,7 +1848,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.mem_uses = mem_uses(&f.body, &self.types.consts);
         let mut scope = HashMap::new();
         let mut k = 0;
-        for (p, ty) in f.params.iter().zip(&info.params) {
+        for (i, (p, ty)) in f.params.iter().zip(&info.params).enumerate() {
+            if let Some(func) = info.given(i) {
+                scope.insert(p.name.clone(), Local::function(ty.clone(), func));
+                continue;
+            }
             let n = self.types.nleaves(ty);
             let mut local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
             if let (true, Ty::FnPtr(ps, r)) = (f.inline, ty) {
@@ -2206,7 +2231,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // while counters[0] < end { names(); body; add 1 to all counters }
-    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local<'a>>) -> R<()> {
+    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local>) -> R<()> {
         let header = self.b.create_block();
         let body_b = self.b.create_block();
         let inc = self.b.create_block();
@@ -3657,7 +3682,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn koto_call(&mut self, f: &FnInfo, args: &[Value]) -> V {
         let c = if f.id == FnInfo::no_id() {
             // the unknown function in an `inline fn` that is only checked: this code is not kept
-            let sig = self.types.koto_sig(self.module, &f.params, &f.ret);
+            let sig = f.koto_sig(self.types, self.module);
             let sig = self.b.import_signature(sig);
             let to = self.b.ins().iconst(types::I64, 0);
             self.b.ins().call_indirect(sig, to, args)
@@ -4251,7 +4276,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // Expand the body of an `inline fn` at the call site. The callee sees only its own
     // parameters (fresh variables bound to the evaluated arguments), exactly as in a call.
-    fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<Arg<'a>>, pos: Pos) -> R<V> {
+    fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<Arg>, pos: Pos) -> R<V> {
         let def = &self.prog.fns[f.idx];
         if self.inline_stack.iter().any(|x| x.0.idx == f.idx) {
             return err(pos, format!("`inline fn {}` calls itself; recursive functions cannot be inline", def.name));
@@ -4268,7 +4293,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let mut scope = HashMap::new();
         for (p, a) in def.params.iter().zip(args) {
             let local = match a.func {
-                Some(_) => Local { ty: a.v.ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: a.func },
+                Some(f) => Local::function(a.v.ty, f),
                 None => self.bind(&p.name, &a.v.ty, &a.v.vals, p.mutable),
             };
             scope.insert(p.name.clone(), local);

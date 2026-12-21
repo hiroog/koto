@@ -1080,7 +1080,7 @@ impl<'a> FnCx<'a, '_> {
     // The names of an arm. A plain name gets the value that is there when the arm starts;
     // `mut name` is the place itself, so that assigning to it changes the enum; with `copies`
     // it is a variable of its own.
-    fn arm_names(&mut self, names: &[Named], mut known: Known, copies: bool) -> R<HashMap<String, Local<'a>>> {
+    fn arm_names(&mut self, names: &[Named], mut known: Known, copies: bool) -> R<HashMap<String, Local>> {
         let mut out = HashMap::new();
         for n in names {
             let (&at, up) = n.path.split_last().expect("names are inside a variant");
