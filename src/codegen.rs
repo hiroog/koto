@@ -131,7 +131,7 @@ fn chunk_ir(l: Lane) -> ir::Type {
 
 // what types are laid out from (needed until all structs are done)
 struct Defs<'d> {
-    structs: &'d [StructDef],
+    structs: &'d [StructDef], // those without parameters
     enums: &'d [&'d EnumDef], // those without parameters
 }
 
@@ -140,6 +140,13 @@ struct FieldInfo {
     ty: Ty,
     offset: u32,
     leaf_start: usize,
+}
+
+// what is known of a struct before it is laid out
+struct StructTag {
+    name: String,
+    opaque: bool, // `struct X;`
+    info: OnceCell<StructInfo>, // set when it is laid out
 }
 
 struct StructInfo { // or a variant of an enum
@@ -175,7 +182,7 @@ impl StructInfo {
 }
 
 pub struct Types {
-    structs: Vec<OnceCell<StructInfo>>, // set when it is laid out
+    structs: RefCell<Vec<&'static StructTag>>, // may grow, like `enums`
     by_name: HashMap<String, usize>,
     // Those without parameters come first; one with types for its parameters is added when
     // the first use of it is found, also while functions are compiled. They are kept until
@@ -187,7 +194,6 @@ pub struct Types {
     pending: RefCell<Vec<usize>>, // enums that were added and are not laid out yet
     active: RefCell<Vec<Ty>>,     // what is being laid out right now
     laid_out: bool, // are the sizes known?
-    opaque: HashSet<usize>,            // `struct X;`
     aliases: HashMap<String, TypeAst>, // `type X = T;`
     consts: Consts,
     // `const X = 5;`: used like the expression itself, so its type comes from the context.
@@ -241,9 +247,8 @@ impl Types {
                 return err(d.pos, format!("type `{}` defined twice", d.name));
             }
         }
-        let opaque = (0..defs.len()).filter(|&i| defs[i].opaque).collect();
         let mut t = Types {
-            structs: defs.iter().map(|_| OnceCell::new()).collect(),
+            structs: RefCell::default(),
             by_name,
             enums: RefCell::default(),
             enum_names,
@@ -252,11 +257,13 @@ impl Types {
             pending: RefCell::default(),
             active: RefCell::default(),
             laid_out: false,
-            opaque,
             aliases,
             consts: HashMap::new(),
             untyped: HashMap::new(),
         };
+        for d in defs {
+            t.add_struct(StructTag { name: d.name.clone(), opaque: d.opaque, info: OnceCell::new() });
+        }
         for d in type_defs {
             if t.names_itself(&d.ty, &d.name, type_defs.len()) {
                 return err(d.pos, format!("type `{}` is defined by itself", d.name));
@@ -316,7 +323,7 @@ impl Types {
         active.pop();
         if ready {
             let Some(ty) = &c.ty else {
-                let (ty, v) = self.const_expr(&c.value, None)?;
+                let (ty, v) = self.const_expr(&c.value, None, &[])?;
                 let known = |n: &str| self.untyped.contains_key(n);
                 if !is_flexible(&c.value, &|_| false, &known, &|_| false) || !(ty.is_int() || ty.is_float()) {
                     return err(c.pos, format!("write the type: `const {}: {} = ..` (without one, only numbers without a type can be the value)", c.name, self.show(&ty)));
@@ -337,7 +344,7 @@ impl Types {
 
     // the value of a constant expression that must have type `want`
     fn constant(&self, e: &Expr, want: &Ty) -> R<Const> {
-        let (t, v) = self.const_expr(e, Some(want))?;
+        let (t, v) = self.const_expr(e, Some(want), &[])?;
         if t != *want {
             return err(e.pos, format!("constant: expected `{}`, found `{}`", self.show(want), self.show(&t)));
         }
@@ -345,8 +352,8 @@ impl Types {
     }
 
     // the N of `[T; N]`: any integer type
-    fn array_len(&self, e: &Expr) -> R<u32> {
-        match self.const_expr(e, None)? {
+    fn array_len(&self, e: &Expr, args: &generic::Args) -> R<u32> {
+        match self.const_expr(e, None, args)? {
             (t, Const::Int(n)) if (1..=1 << 24).contains(&n) && t.is_int() => Ok(n as u32),
             (t, Const::Int(n)) if t.is_int() => err(e.pos, format!("array length must be from 1 to 16777216, found {n}")),
             (t, _) => err(e.pos, format!("array length must be an integer, found `{}`", self.show(&t))),
@@ -354,7 +361,8 @@ impl Types {
     }
 
     // Evaluate a constant expression, by the typing and the arithmetic of run-time code.
-    fn const_expr(&self, e: &Expr, exp: Option<&Ty>) -> R<(Ty, Const)> {
+    // `args`: what the types that are parameters stand for where it is written.
+    fn const_expr(&self, e: &Expr, exp: Option<&Ty>, args: &generic::Args) -> R<(Ty, Const)> {
         let suffix = |suf: &Option<String>| suf.as_ref().map(|s| self.resolve(&TypeAst::Named(s.clone(), e.pos))).transpose();
         let float = |t: Ty, x: f64| if t == Ty::F32 { (t, Const::Float(x as f32 as f64)) } else { (t, Const::Float(x)) };
         let int = |v: i64, suf: &Option<String>, digits: Digits| {
@@ -370,7 +378,7 @@ impl Types {
             ExprKind::Float(v, suf) => Ok(float(suffix(suf)?.or(exp.filter(|t| t.is_float()).cloned()).unwrap_or(Ty::F64), *v)),
             ExprKind::Bool(b) => Ok((Ty::Bool, Const::Bool(*b))),
             ExprKind::Var(n) if self.untyped.contains_key(n) => {
-                self.const_expr(&self.untyped[n], exp).map_err(|x| CompileError { pos: e.pos, msg: x.msg })
+                self.const_expr(&self.untyped[n], exp, &[]).map_err(|x| CompileError { pos: e.pos, msg: x.msg })
             }
             ExprKind::Var(n) => match self.consts.get(n) {
                 Some(c) => Ok(c.clone()),
@@ -379,11 +387,11 @@ impl Types {
                 }
                 None => err(e.pos, format!("`{n}` is not a constant")),
             },
-            ExprKind::Call { name, type_arg: Some(t), args } if name == "size_of" && args.is_empty() => {
+            ExprKind::Call { name, type_arg: Some(t), args: given } if name == "size_of" && given.is_empty() => {
                 if !self.laid_out {
                     return err(e.pos, "the length of an array in a struct cannot use `size_of`");
                 }
-                let t = self.resolve(t)?;
+                let t = self.resolve_in(t, args)?;
                 let it = exp.filter(|t| t.is_int()).cloned().unwrap_or(Ty::I64);
                 let size = wrap(self.size_align(&t).0 as i64, &it);
                 Ok((it, Const::Int(size)))
@@ -398,7 +406,7 @@ impl Types {
                 if let (UnOp::Neg, ExprKind::Int(v, suf, Digits::Decimal)) = (op, &x.kind) {
                     return int(v.wrapping_neg(), suf, Digits::Decimal);
                 }
-                let (t, v) = self.const_expr(x, exp)?;
+                let (t, v) = self.const_expr(x, exp, args)?;
                 Ok(match (op, v) {
                     _ if matches!(t, Ty::Enum(..)) => return err(e.pos, format!("cannot apply {:?} to `{}`", op, self.show(&t))),
                     (UnOp::Neg, Const::Int(x)) => { let r = wrap(x.wrapping_neg(), &t); (t, Const::Int(r)) }
@@ -409,8 +417,8 @@ impl Types {
                 })
             }
             ExprKind::Cast(x, to) => {
-                let to = self.resolve(to)?;
-                let (mut from, v) = self.const_expr(x, None)?;
+                let to = self.resolve_in(to, args)?;
+                let (mut from, v) = self.const_expr(x, None, args)?;
                 if let (Ty::Enum(i, _), true) = (&from, to.is_int()) {
                     from = self.tag(*i).ty.clone(); // its number
                 }
@@ -442,11 +450,11 @@ impl Types {
                 let size_of = |n: &str| n == "size_of";
                 let untyped = |n: &str| self.untyped.contains_key(n);
                 if is_flexible(l, &size_of, &untyped, &|_| false) && !is_flexible(r, &size_of, &untyped, &|_| false) {
-                    (rt, rv) = self.const_expr(r, exp)?;
-                    (lt, lv) = self.const_expr(l, Some(&rt))?;
+                    (rt, rv) = self.const_expr(r, exp, args)?;
+                    (lt, lv) = self.const_expr(l, Some(&rt), args)?;
                 } else {
-                    (lt, lv) = self.const_expr(l, exp)?;
-                    (rt, rv) = self.const_expr(r, Some(&lt))?;
+                    (lt, lv) = self.const_expr(l, exp, args)?;
+                    (rt, rv) = self.const_expr(r, Some(&lt), args)?;
                 }
                 if lt != rt {
                     return err(e.pos, format!("operands of {:?} differ: `{}` vs `{}` (use `as` to convert)", op, self.show(&lt), self.show(&rt)));
@@ -530,7 +538,7 @@ impl Types {
     // infinite size).
     fn lay_out(&self, t: &Ty, defs: &Defs) -> R<()> {
         let done = match t {
-            Ty::Struct(i) => self.structs[*i].get().is_some(),
+            Ty::Struct(i) => self.struct_tag(*i).info.get().is_some(),
             Ty::Enum(i, _) => self.tag(*i).info.get().is_some(),
             _ => true,
         };
@@ -556,7 +564,7 @@ impl Types {
             Ty::Struct(i) => {
                 let d = &defs.structs[*i];
                 let s = self.lay_out_fields(d.name.clone(), &d.fields, d.pos, 0, defs, &[])?;
-                let _ = self.structs[*i].set(StructInfo { opaque: d.opaque, ..s });
+                let _ = self.struct_tag(*i).info.set(StructInfo { opaque: d.opaque, ..s });
             }
             Ty::Enum(i, _) => {
                 let (tag, d) = (self.tag(*i), self.enum_def(*i, defs));
@@ -639,8 +647,18 @@ impl Types {
         }
     }
 
-    fn struct_info(&self, i: usize) -> &StructInfo {
-        self.structs[i].get().expect("laid out")
+    fn add_struct(&self, t: StructTag) -> usize {
+        let mut all = self.structs.borrow_mut();
+        all.push(Box::leak(Box::new(t)));
+        all.len() - 1
+    }
+
+    fn struct_tag(&self, i: usize) -> &'static StructTag {
+        self.structs.borrow()[i]
+    }
+
+    fn struct_info(&self, i: usize) -> &'static StructInfo {
+        self.struct_tag(i).info.get().expect("laid out")
     }
 
     fn tag(&self, i: usize) -> &'static EnumTag {
@@ -656,11 +674,11 @@ impl Types {
         self.resolve_in(t, &[])
     }
 
-    // the same, inside an enum with these types for its parameters
+    // the same, where these types stand for the parameters
     fn resolve_in(&self, t: &TypeAst, args: &generic::Args) -> R<Ty> {
         let ty = self.resolve_any(t, args)?;
         match (&ty, t) {
-            (Ty::Struct(i), TypeAst::Named(n, pos)) if self.opaque.contains(i) => {
+            (Ty::Struct(i), TypeAst::Named(n, pos)) if self.struct_tag(*i).opaque => {
                 err(*pos, format!("only the name of `{n}` is known (`struct {n};`): it can only be used as `*{n}`"))
             }
             _ => Ok(ty),
@@ -672,7 +690,7 @@ impl Types {
         Ok(match t {
             TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve_any(inner, args)?)),
-            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve_in(e, args)?), self.array_len(n)?),
+            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve_in(e, args)?), self.array_len(n, args)?),
             TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve_in(e, args)?)),
             TypeAst::List(e) => Ty::List(Box::new(self.resolve_in(e, args)?)),
             TypeAst::Fn(ps, r) => {
@@ -824,7 +842,7 @@ impl Types {
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
             Ty::Ptr(t) => format!("*{}", self.show(t)),
-            Ty::Struct(i) => self.by_name.iter().find(|x| x.1 == i).unwrap().0.clone(), // it may not be laid out yet
+            Ty::Struct(i) => self.struct_tag(*i).name.clone(),
             Ty::Enum(i, _) => self.tag(*i).name.clone(),
             Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
             Ty::Array(e, n) => format!("[{}; {n}]", self.show(e)),
@@ -1282,6 +1300,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 loops: Vec::new(),
                 address_only: false,
                 ret: info.ret.clone(),
+                type_args: &[],
                 term: false,
             };
             cx.function(f, &info.params)?;
@@ -1480,7 +1499,7 @@ impl StaticImage<'_> {
                 Ok(())
             }
             (ExprKind::ArrayRepeat(x, m), Ty::Array(t, n)) => {
-                let m = self.types.array_len(m)?;
+                let m = self.types.array_len(m, &[])?;
                 if m != *n {
                     return err(e.pos, format!("expected {n} elements, found {m}"));
                 }
@@ -1597,6 +1616,7 @@ struct FnCx<'a, 'f> {
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
     ret: Ty,
+    type_args: &'a generic::Args, // what the types that are parameters of the function stand for
     address_only: bool, // the place being evaluated is the operand of `&`: no access, only its address
     term: bool, // current block already ended (return/break/continue)
 }
@@ -1608,6 +1628,11 @@ fn mem() -> MemFlagsData {
 impl<'a, 'f> FnCx<'a, 'f> {
     fn show(&self, t: &Ty) -> String {
         self.types.show(t)
+    }
+
+    // a type that is written in the function
+    fn resolve(&self, t: &TypeAst) -> R<Ty> {
+        self.types.resolve_in(t, self.type_args)
     }
 
     fn expect_ty(&self, pos: Pos, want: &Ty, got: &Ty, what: &str) -> R<()> {
@@ -1780,7 +1805,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         match s {
             Stmt::Let { name, mutable, ty, init, pos } => {
                 let declared = match ty {
-                    Some(t) => Some(self.types.resolve(t)?),
+                    Some(t) => Some(self.resolve(t)?),
                     None => None,
                 };
                 let v = self.expr(init, declared.as_ref())?;
@@ -2560,7 +2585,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             if self.is_untyped(n) {
                 // like a literal: in all lanes where a vector is wanted
                 let lane = exp.and_then(|t| t.lane_ty());
-                let (ty, c) = self.types.const_expr(e, lane.as_ref().or(exp))?;
+                let (ty, c) = self.types.const_expr(e, lane.as_ref().or(exp), &[])?;
                 let v = self.const_value(&ty, c);
                 return Ok(match exp {
                     Some(vt) if lane == Some(ty.clone()) => self.splat(vt.clone(), v),
@@ -2678,7 +2703,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     self.expect_ty(x.pos, t, &v.ty, "array element")?;
                 }
                 self.no_hidden_const(n)?;
-                let n = self.types.array_len(n)?;
+                let n = self.types.array_len(n, self.type_args)?;
                 let vals = (0..n).flat_map(|_| v.vals.iter().copied()).collect();
                 Ok(V { ty: Ty::Array(Box::new(v.ty), n), vals })
             }
@@ -2709,12 +2734,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, exp, e.pos),
             ExprKind::Cast(inner, t) => {
-                let to = self.types.resolve(t)?;
+                let to = self.resolve(t)?;
                 let v = val!(self, inner, if matches!(inner.kind, ExprKind::Null) { Some(&to) } else { None });
                 self.cast(v, to, e.pos)
             }
             ExprKind::StructLit { name, fields, rest } => {
-                let Some(si) = self.types.struct_named(name).filter(|i| !self.types.opaque.contains(i)) else {
+                let Some(si) = self.types.struct_named(name).filter(|&i| !self.types.struct_tag(i).opaque) else {
                     return err(e.pos, format!("unknown struct `{name}`"));
                 };
                 let types = self.types;
@@ -2770,7 +2795,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return err(pos, "a `*void` has no elements: convert it first (`p as *T`)");
         }
         if let Ty::Struct(i) = elem {
-            if self.types.opaque.contains(i) {
+            if self.types.struct_tag(*i).opaque {
                 return err(pos, format!("the size of `{}` is not known (`struct {0};`)", self.show(elem)));
             }
         }
@@ -2964,7 +2989,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     _ => side(),
                 }
             }
-            ExprKind::Cast(_, t) => types.resolve(t).ok(),
+            ExprKind::Cast(_, t) => self.resolve(t).ok(),
             ExprKind::StructLit { name, .. } => types.struct_named(name).map(Ty::Struct),
             ExprKind::Variant(x) => match types.variant(&x.ty, &x.name, None, e.pos).ok()? {
                 Which::Known(i, _) => Some(types.enum_ty(i)),
@@ -2983,7 +3008,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let t = self.type_of(xs.iter().find(|x| !self.flexible(x))?)?;
                 Some(Ty::Array(Box::new(t), xs.len() as u32))
             }
-            ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.type_of(x)?), types.array_len(n).ok()?)),
+            ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.type_of(x)?), types.array_len(n, self.type_args).ok()?)),
             // the tail of a block may name the block's own variables
             ExprKind::Block(b) if b.stmts.is_empty() => self.type_of(b.tail.as_ref()?),
             ExprKind::Block(_) => None,
@@ -3016,7 +3041,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     };
                 }
                 let arg = |k: usize| args.get(k).filter(|a| !self.flexible(a)).and_then(|a| self.type_of(a));
-                let named = type_arg.as_ref().and_then(|t| types.resolve(t).ok());
+                let named = type_arg.as_ref().and_then(|t| self.resolve(t).ok());
                 match name.as_str() {
                     "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
                     "splat" => named,
@@ -3467,7 +3492,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             if !args.is_empty() {
                 return err(pos, "`size_of` takes no arguments");
             }
-            let t = self.types.resolve(t)?;
+            let t = self.resolve(t)?;
             let (size, _) = self.types.size_align(&t);
             let it = match exp {
                 Some(t) if t.is_int() => t.clone(),
@@ -3529,7 +3554,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let Some(t) = type_arg else {
                 return err(pos, "write `alloc::<T>(count)`");
             };
-            let elem = self.types.resolve(t)?;
+            let elem = self.resolve(t)?;
             let n = val!(self, &args[0], Some(&Ty::I64));
             if !n.ty.is_int() {
                 return err(args[0].pos, format!("alloc count must be an integer, found `{}`", self.show(&n.ty)));
@@ -3843,7 +3868,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             "splat" => {
                 // splat::<f32x8>(x): every lane = x
                 let vt = match type_arg {
-                    Some(t) => self.types.resolve(t)?,
+                    Some(t) => self.resolve(t)?,
                     None => match exp {
                         Some(t @ Ty::Vec(..)) => t.clone(),
                         _ => return err(pos, "write `splat::<f32x4>(x)` (vector type unknown here)"),
@@ -3946,6 +3971,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
+        let saved_types = std::mem::replace(&mut self.type_args, &[]);
 
         let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, &self.types.consts));
         let mut scope = HashMap::new();
@@ -3992,6 +4018,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.inline_ret = saved_iret;
         self.mem_uses = saved_mem;
         self.ret = saved_ret;
+        self.type_args = saved_types;
         self.loops = saved_loops;
         self.scopes = saved_scopes;
         self.inline_stack.pop();

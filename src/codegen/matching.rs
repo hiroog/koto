@@ -545,7 +545,7 @@ impl FnCx<'_, '_> {
         let place = match &l.ty {
             None => self.matched(&l.init, l.pos)?,
             Some(t) => {
-                let want = self.types.resolve(t)?;
+                let want = self.resolve(t)?;
                 let v = self.expr(&l.init, Some(&want))?;
                 self.expect_ty(l.init.pos, &want, &v.ty, "initializer")?;
                 (!self.term).then_some(Place::Val(v))
@@ -640,7 +640,7 @@ impl FnCx<'_, '_> {
                 return err(e.pos, format!("a pattern cannot compare a `{}`: give it a name, and look at it in the arm", self.show(ty)));
             }
             self.no_hidden_const(e)?;
-            let (t, v) = types.const_expr(e, Some(ty))?;
+            let (t, v) = types.const_expr(e, Some(ty), self.type_args)?;
             if t != *ty {
                 return err(e.pos, format!("pattern: expected `{}`, found `{}`", self.show(ty), self.show(&t)));
             }
