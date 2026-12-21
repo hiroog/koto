@@ -1,4 +1,4 @@
-// Splits koto source into tokens and counts them: the first step of a compiler, written in koto.
+// Splits koto source into tokens, keeps them in a `Vec` and looks at them: the first step of a compiler, written in koto.
 // A token is an enum whose variants carry what the parser would need.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
 enum Word { Fn, Let, If, Else, While, Return }
@@ -15,19 +15,16 @@ enum Token {
 
 struct Lexer { text: *u8, at: i64 }
 
-fn same(a: [u8], b: *u8) -> bool {
-    for x in a, i in 0.. { if b[i] != x { return false; } }
-    b[a.len] == 0
-}
-
 fn word(s: [u8]) -> Token {
-    if same(s, "fn") { Token::Key(Word::Fn) }
-    else if same(s, "let") { Token::Key(Word::Let) }
-    else if same(s, "if") { Token::Key(Word::If) }
-    else if same(s, "else") { Token::Key(Word::Else) }
-    else if same(s, "while") { Token::Key(Word::While) }
-    else if same(s, "return") { Token::Key(Word::Return) }
-    else { Token::Name(s) }
+    match s {
+        "fn" => Token::Key(Word::Fn),
+        "let" => Token::Key(Word::Let),
+        "if" => Token::Key(Word::If),
+        "else" => Token::Key(Word::Else),
+        "while" => Token::Key(Word::While),
+        "return" => Token::Key(Word::Return),
+        _ => Token::Name(s),
+    }
 }
 
 fn in_name(c: u8) -> bool { match c { '0'..='9' | 'A'..='Z' | '_' | 'a'..='z' => true, _ => false } }
@@ -73,14 +70,24 @@ fn next(l: *Lexer) -> Token {
     }
 }
 
-struct Count { names: i64, keys: i64, returns: i64, numbers: i64, total: i64, text: i64, signs: i64, arrows: i64 }
-
-fn count(source: *u8) -> Count {
-    let mut n = Count { .. };
+// all tokens of a text; the last one is End
+fn tokens_of(source: *u8) -> Vec<Token> {
+    let mut all: Vec<Token> = Vec::new();
     let mut l = Lexer { text: source, at: 0 };
     loop {
-        match next(&l) {
-            Token::End => return n,
+        let t = next(&l);
+        all.push(t);
+        match t { Token::End => return all, _ => {} }
+    }
+}
+
+struct Count { names: i64, keys: i64, returns: i64, numbers: i64, total: i64, text: i64, signs: i64, arrows: i64 }
+
+fn count(tokens: [Token]) -> Count {
+    let mut n = Count { .. };
+    for t in tokens {
+        match t {
+            Token::End => {}
             Token::Name(_) => n.names += 1,
             Token::Key(Word::Return) => { n.keys += 1; n.returns += 1; }
             Token::Key(_) => n.keys += 1,
@@ -88,6 +95,24 @@ fn count(source: *u8) -> Count {
             Token::Text(s) => n.text += s.len,
             Token::Sign(_) => n.signs += 1,
             Token::Arrow => n.arrows += 1,
+        }
+    }
+    n
+}
+
+// A name before a `(` is a call, or a definition if there is a `fn` before the name.
+// This looks at the tokens around one, so it needs all of them.
+fn functions(tokens: [Token]) {
+    for i in 1..tokens.len - 1 {
+        match tokens[i] {
+            Token::Name(name) => match tokens[i + 1] {
+                Token::Sign('(') => match tokens[i - 1] {
+                    Token::Key(Word::Fn) => print("fn {}", name),
+                    _ => print("  calls {}", name),
+                },
+                _ => {}
+            },
+            _ => {}
         }
     }
 }
@@ -105,8 +130,17 @@ static program: *u8 = """
     """;
 
 fn main() {
-    let n = count(program);
+    let tokens = tokens_of(program);
+    print("{} tokens", tokens.len);                                                 //= 59 tokens
+    let n = count(tokens[..]);
     print("{} names, {} keywords ({} return)", n.names, n.keys, n.returns);         //= 17 names, 6 keywords (2 return)
     print("{} numbers, their sum is {}", n.numbers, n.total);                       //= 3 numbers, their sum is 84
     print("{} characters of text, {} signs, {} arrow", n.text, n.signs, n.arrows);  //= 3 characters of text, 30 signs, 1 arrow
+    functions(tokens[..]);
+    //= fn gcd
+    //=   calls gcd
+    //= fn main
+    //=   calls gcd
+    //=   calls print
+    free(tokens.ptr);
 }
