@@ -30,8 +30,8 @@ cargo test --release                                           # tests\run.rs(JI
 - 必要なもの: Visual Studio(Build Tools)の C++ ワークロード(link.exe と Windows SDK)
 
 ## 言語(v0)
-- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、`Option<T>`(v0.24)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
-- 関数、`let` / `let mut`、`let .. else`(v0.24)、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
+- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、`Option<T>`(v0.24)、`Result<T, E>`(v0.25)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
+- 関数、`let` / `let mut`、`let .. else`(v0.24)、`if let` / `while let` と `x?`(v0.25)、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
 - 暗黙の型変換なし(例外は `*T` から `*void` だけ)。`as` で明示。リテラルは文脈から型が決まり、`1.0f32` のように接尾辞でも指定できる
 - 組み込み関数: `print format sqrt abs floor min max clock args alloc::<T>(n) free(p) size_of::<T>()`
 
@@ -661,7 +661,7 @@ window.k、triangle.k、scene.k の `wndproc` は、並んだ `if msg == ..` を
 
 **できないこと**:
 - パターンの入れ子(v0.20 で入った。下記)と、条件付きのアーム(`x if x > 0`)。アームの中に `if` を書く
-- `if let`、`|` で並べたパターンの中の名前、`f32` / `f64` の `match`(文字列は v0.21 で入った。下記)
+- `if let`(v0.25 で入った。下記)、`|` で並べたパターンの中の名前、`f32` / `f64` の `match`(文字列は v0.21 で入った。下記)
 - 値のある列挙型どうしの `==` と、C の関数への値渡し(ポインタなら渡せる)
 - `'a'` のような文字のリテラル(v0.20 で入った。下記)
 - 型を引数に取る列挙型(`Option<T>` など。v0.24 で入った。下記)
@@ -829,7 +829,7 @@ koto build examples\count_names.k -o count_names.exe; .\count_names.exe examples
 **書いてみて困った所**(次に足す候補。上ほど効く):
 1. (v0.23 で入った。下記)**関数を別のファイルに置けない**。`use` は宣言だけなので、字句解析もファイル読み込みも表も、使うプログラムごとに写すことになる(`tokens.k` と `count_names.k` は `next` がほぼ同じ)
 2. (v0.24 で入った。下記)**失敗を返す型を毎回作る**。`enum File { Missing, Text([u8]) }` のような列挙型が関数ごとに要る。`Option<T>` と、合わなければ抜ける `let .. else` がほしい
-3. **戻らない関数がない**。`exit(1)` を `match` のアームに書くと型が合わない。`main` なら `return 1` で済むが、奥の関数からは終われない
+3. (v0.25 で入った。下記)**戻らない関数がない**。`exit(1)` を `match` のアームに書くと型が合わない。`main` なら `return 1` で済むが、奥の関数からは終われない
 4. 文字列を組み立てる手段が `format`(大きさの決まったバッファ)と `push` しかない。スライスをまとめて足す `v.append(s)` がほしい
 5. 並べ替えと、文字列の大小の比較がない。例では、一番多いものを探すのを繰り返している
 6. 小さなこと: `entry(m, s).count += 1`(関数が返すポインタの先への代入)はエラーで、`let` に受ける必要がある。`print` で文字を右にそろえられない
@@ -868,14 +868,13 @@ exe は、増えないか、512〜1024 バイト大きい(報告のコードと�
 **できないこと**: 名前空間、ファイルの中だけの名前、使わない関数を省くこと、検索パス(いつも、書いたファイルからの相対パス)
 
 ### `Option<T>`、型を引数に取る列挙型、`let .. else`(v0.24)
-`examples/option.k` が確かめるテスト。
 ```
 fn find(m: *Names, text: [u8]) -> Option<i64> { .. None .. Some(k) .. }
 
 let Some(s) = read_file(path) else { print("cannot read {}", path); return 1; };
 count(&n, s);                                   // s はここから後ろで使える
 
-enum Result<T, E> { Ok(T), Err(E) }             // 自分でも定義できる
+enum Result<T, E> { Ok(T), Err(E) }             // 自分でも定義できる(v0.25 からは最初からある)
 fn digit(s: [u8]) -> Result<i32, Fault> { .. Result::Ok(7) .. Result::Err(Fault::Empty) .. }
 ```
 **型を引数に取る列挙型**: `enum 名前<T, E> { .. }`。使うときは `Result<i32, Fault>` のように型を書く。
@@ -927,12 +926,87 @@ leaq  1(%rcx), %rax
 同じソースの解析は約 0.01 ms(1〜2 %)増えた(各 60 回の中央値。scene 1.047 → 1.058 ms)。書き換え後のソースは別のフォルダーに置いて測ったので、解析の時間は比べられない。
 
 **書いてみて困った所**(次に足す候補。上ほど効く):
-1. **失敗をそのまま上に返すのが長い**。`option.k` の `area` は、4行のうち3行が `let Some(..) = .. else { return None; };`。`?` と、理由も返せる組み込みの `Result<T, E>` がほしい
-2. **戻らない関数がない**(v0.22 から)。`else { exit(1); }` は「抜けていない」というエラーになり、`main` 以外では、使わない `return` が要る。`-> !` がほしい
-3. **`if let` がない**。`Some` のときだけ何かするのにも、`match` と `None => {}` が要る。`while let` も同じで、`v.pop()` が `Option` を返すなら要る(今の `pop` は、空だと `--debug` でだけ止まる)
+1. (v0.25 で入った。下記)**失敗をそのまま上に返すのが長い**。`option.k` の `area` は、4行のうち3行が `let Some(..) = .. else { return None; };`。`?` と、理由も返せる組み込みの `Result<T, E>` がほしい
+2. (v0.25 で入った。下記)**戻らない関数がない**(v0.22 から)。`else { exit(1); }` は「抜けていない」というエラーになり、`main` 以外では、使わない `return` が要る。`-> !` がほしい
+3. (v0.25 で入った。下記)**`if let` がない**。`Some` のときだけ何かするのにも、`match` と `None => {}` が要る。`while let` も同じで、`v.pop()` が `Option` を返すなら要る(今の `pop` は、空だと `--debug` でだけ止まる)
 4. **関数と構造体が型を引数に取れない**。`Option` があっても、`unwrap_or` は中身の型ごとに書く(`option.k` の `or`)
 5. `match` のいちばん外で、残りの値に名前を付けられない。`match n { 0 => .., k => .. }` は「`k` は定数ではない」となる
 6. `for s in ["a", "b"]` と書けない。型を書いた変数(`let a: [[u8]; 2] = ["a", "b"];`)に入れてから回す
+
+### `?`、`Result<T, E>`、戻らない関数 `-> !`、`if let` と `while let`(v0.25)
+`examples/option.k` と `examples/expr_tree.k` が確かめるテスト。
+```
+fn area(s: [u8]) -> Option<i64> {
+    let at = position(s, 'x')?;                 // None なら、area も None を返す
+    Some(number(s[0..at])? * number(s[at + 1..s.len])?)
+}
+fn check(all: [[u8]]) -> Result<(), Fault> { for s in all { digits(s)?; } Ok(()) }
+
+extern fn exit(code: i32) -> !;
+let Some(n) = number(s) else { exit(1) };
+
+if let Some(k) = find(&names, "print") { .. } else { .. }
+while let List::Item(x, rest) = l { print(x); l = rest; }
+```
+**`Result<T, E>`** は `enum Result<T, E> { Ok(T), Err(E) }` として、`Option` と同じくどのプログラムにもある。
+- `Ok` と `Err` は前置きなしで書け、変数や関数の名前には使えない。同じ名前の型を自分で定義すれば、そちらが優先される
+- 返す値がなければ `Result<(), E>` と `Ok(())`。`()` は列挙型の引数にだけ書ける型で、場所を取らない(`Result<(), i32>` は 8 バイト)
+- `Ok` の番号は 0 なので、`static` や `S { .. }` の中の 0 は `Ok(0)` になる
+
+**`x?`** は、`Some` / `Ok` の中身。`None` / `Err` なら、それを関数の戻り値にして抜ける。
+- `Option` の `?` は `Option` を返す関数、`Result` の `?` は `Result` を返す関数の中でだけ使える
+- **エラーの型は同じでなければならない**(Rust の `From` による変換はない)。違うときは `match` で作り直す
+- `inline fn` の中では、その `inline fn` から戻る
+
+**`-> !`**: 戻らない関数。`fn`、`inline fn`、`extern fn`、関数ポインタの型に書ける。
+- 呼び出しの後ろには進まないので、`let .. else` の `else`、`match` のアーム、値の要る `if` の片方を終わらせられる
+- 本体の終わりに着く可能性があればエラー。呼び出しの直後には `ud2` を置く(C の関数が約束に反して戻ったら、そこで止まる)
+- `koto bind` は、ヘッダーに `noreturn` とある C 関数を `-> !` で書き出す(`ExitProcess`)
+
+**`if let パターン = 式 { .. } else { .. }`** は、`match 式 { パターン => .., _ => .. }` と同じ。`while let` は、合わなくなったら終わる繰り返し。
+- `mut` も `match` と同じで、変数の中の値なら元の場所を指す。式が変数でなければ、新しい変数になる(`match` でも書けるようにした。v0.24 ではエラー)
+- `let` は `if` / `while` の直後に1つだけ。`&&` でほかの条件とつなげない
+
+**機械語**: `let x = f()?;` は、`let Some(x) = f() else { return None; };` や、`Err(e) => return Err(e)` と書いた `match` と同じ大きさか、小さい。
+`Err` が両方の型で同じレジスターに入るなら、作り直さずにそのまま返す。`expr_tree.k` の `product(p)?`:
+```
+call   product                al = 番号、rcx, rdx = 中身
+testb  %al, %al
+jz     label2; j label1       label1: 保存したレジスターを戻して retq
+```
+`-> !` の呼び出しは、戻る道がなくなって関数の後ろに置かれる(`call *%r8; ud2`)。
+
+**サンプルの書き換え**:
+| サンプル | 変えた所 | 機械語 |
+|---|---|---|
+| `expr_tree.k` | 構文解析が `Result<*Expr, Fault>` を返し、誤りの位置を言う(前は黙って通していた)。`?` は7か所 | 2689 → 3429 バイト(誤りの検査と表示を含む) |
+| `tokens.k` | `match t { Token::End => return all, _ => {} }` を `if let` に | どの関数も1命令も変わらない |
+| `count_names.k` | `find` の結果を `if let` で見る(見つからないときの表示はやめた) | `main` 1194 → 1167 バイト |
+| `scene.k`、`triangle.k` | ソースは同じ。`ExitProcess` が `-> !` になった | 2つの関数が `ud2` と配置の分 +2、+5 バイト |
+| `option.k` | `?`、組み込みの `Result`、`-> !`、`while let` の例 | |
+
+`count_names.k` と `tokens.k` には、`?` を使う所がなかった。失敗する関数が1つだけで、`main` が直接呼ぶため。効くのは、失敗する関数が何段も重なる `expr_tree.k` のような所。
+
+解析の速さ(`2 * (3 + x) - -4 / 8 + (7 - x) * (1 + 2 * x)` を1回。`node` は配列から取る。60 回の最良値の、9回の中央値): 125.7 → 131.2 ns(測るたびに 127〜131 ns)。
+
+**影響**: v0.24 のサンプル(`main` のある 38 本)の CLIF と機械語は、`--debug` の有無のどちらでも v0.24 と完全に同じ。exe の大きさと、コンソールのサンプルの出力も同じ。
+
+| プログラム(Pコアに固定、各 21 回の中央値。解析 / コード生成 / リンク込みの合計) | v0.24 | v0.25(同じソース) | v0.25(書き換え後) | 機械語 |
+|---|---|---|---|---|
+| tokens | 0.22 / 2.24 / 31.7 ms | 0.23 / 2.28 / 32.5 ms | 0.22 / 2.29 / 31.6 ms | 2824 バイトのまま |
+| count_names | 0.49 / 3.65 / 33.0 ms | 0.50 / 3.73 / 33.0 ms | 0.43 / 3.74 / 33.8 ms | 5231 → 5204 バイト |
+| expr_tree | 0.24 / 2.27 / 31.8 ms | 0.24 / 2.34 / 31.7 ms | 0.27 / 2.64 / 31.5 ms | 2689 → 3429 バイト |
+| scene | 1.07 / 6.61 / 37.5 ms | 1.08 / 6.79 / 37.2 ms | 1.03 / 6.71 / 37.4 ms | 21224 → 21231 バイト |
+
+同じソースでも、解析が 0.01〜0.02 ms、コード生成が約 2 %(0.04〜0.11 ms)増えた(各 80 回の中央値。scene 6.613 → 6.725 ms)。原因は突き止めていない。
+
+**書いてみて困った所**(次に足す候補。上ほど効く):
+1. **`Result` を捨てても何も言われない**。`check(x);` と `?` を書き忘れると、失敗が消える。使わない `Result` はエラーにしたい
+2. **`v.pop()` が `Option` を返さない**。`while let` が入ったので、`while let Some(x) = v.pop() { .. }` と書きたくなる
+3. **数の型が、後の使われ方から決まらない**。`let mut sum = 0;` は `i64` に決まり、`sum += f()?`(`i32`)でエラーになる。今回だけで2回書き直した
+4. **関数と構造体が型を引数に取れない**(v0.24 から)。`unwrap_or` や、エラーの型を変えて渡す `map_err` を、型ごとに書くことになる
+5. `print` が `Option` と `Result` を表示できない。試すたびに `match` が要る
+6. その場で作った配列のスライス(`check([1, 2][..])`)が書けない。変数に入れてから渡す
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
