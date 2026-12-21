@@ -788,6 +788,7 @@ struct Checks {
     index_failed: FuncId,
     check_pointer: FuncId,
     range_failed: FuncId,
+    lengths_failed: FuncId,
     check_range: FuncId,
     heap: DataId,
 }
@@ -856,6 +857,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
         jb.symbol("koto_range_failed", crate::rt::koto_range_failed as *const u8);
+        jb.symbol("koto_lengths_failed", crate::rt::koto_lengths_failed as *const u8);
         jb.symbol("koto_check_range", crate::rt::koto_check_range as *const u8);
         jb.symbol("koto_heap", &raw const crate::rt::koto_heap as *const u8);
     }
@@ -916,6 +918,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         index_failed: import(module, "koto_index_failed", &[types::I64; 3], &[]),
         check_pointer: import(module, "koto_check_pointer", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
         range_failed: import(module, "koto_range_failed", &[types::I64; 3], &[]),
+        lengths_failed: import(module, "koto_lengths_failed", &[types::I64; 2], &[]),
         check_range: import(module, "koto_check_range", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
         heap: module.declare_data("koto_heap", Linkage::Import, false, false).unwrap(),
     });
@@ -1296,7 +1299,20 @@ struct Local {
     mutable: bool,
     // Some(address of its stack slot) for a local kept in memory: one whose address is
     // taken, or an array indexed by a variable (see mem_uses). Otherwise it is registers.
+    // The name of an element in a `for` is kept there as well: at the address of the element.
     mem: Option<Value>,
+    element: bool,
+}
+
+// What `x[..]` and `for _ in x` go over: `n` or `len` elements at addr + off (neither is
+// known for a pointer).
+struct Elements {
+    elem: Ty,
+    addr: Value,
+    off: u32,
+    n: Option<i64>,
+    len: Option<Value>,
+    ro: Option<String>, // names an immutable array
 }
 
 enum Place {
@@ -1402,13 +1418,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let addr = self.b.ins().stack_addr(types::I64, ss, 0);
             let place = Place::Mem { ty: ty.clone(), addr, off: 0, ro: None };
             self.write(&place, &V { ty: ty.clone(), vals: vals.to_vec() });
-            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr) };
+            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false };
         }
         let vars = self.new_vars(ty);
         for (var, val) in vars.iter().zip(vals) {
             self.b.def_var(*var, *val);
         }
-        Local { ty: ty.clone(), vars, mutable, mem: None }
+        Local { ty: ty.clone(), vars, mutable, mem: None, element: false }
     }
 
     fn lookup(&self, name: &str) -> Option<&Local> {
@@ -1477,7 +1493,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
-        if let Stmt::Let { pos, .. } | Stmt::Assign { pos, .. } | Stmt::For { pos, .. } | Stmt::Return(_, pos) = s {
+        if let Stmt::Let { pos, .. } | Stmt::Assign { pos, .. } | Stmt::For { pos, .. } | Stmt::ForEach { pos, .. } | Stmt::Return(_, pos) = s {
             self.at_line(*pos);
         }
         match s {
@@ -1513,8 +1529,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     }
                     Place::Val(_) => return err(target.pos, "cannot assign to a temporary value"),
                     Place::Mem { ro: Some(name), .. } => {
-                        let how = if self.lookup(name).is_none() { "static mut" } else { "let mut" };
-                        return err(*pos, format!("cannot assign to `{name}`: declare it with `{how}`"));
+                        return err(*pos, format!("cannot assign to `{name}`: declare it with `{}`", self.how_mutable(name)));
                     }
                     _ => {}
                 }
@@ -1604,34 +1619,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let ity = s.ty.clone();
                 let iv = self.b.declare_var(Types::scalar_ir(&ity).unwrap());
                 self.b.def_var(iv, s.vals[0]);
-                let header = self.b.create_block();
-                let body_b = self.b.create_block();
-                let inc = self.b.create_block();
-                let exit = self.b.create_block();
-                self.b.ins().jump(header, &[]);
-                self.enter(header);
-                let i = self.b.use_var(iv);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
-                let c = self.b.ins().icmp(cc, i, e.vals[0]);
-                self.b.ins().brif(c, body_b, &[], exit, &[]);
-                self.enter(body_b);
-                let mut scope = HashMap::new();
-                scope.insert(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None });
-                self.scopes.push(scope);
-                self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
-                self.block(body, None)?;
-                self.loops.pop();
-                self.scopes.pop();
-                if !self.term {
-                    self.b.ins().jump(inc, &[]);
-                }
-                self.enter(inc);
-                let i = self.b.use_var(iv);
-                let i1 = self.b.ins().iadd_imm_s(i, 1);
-                self.b.def_var(iv, i1);
-                self.b.ins().jump(header, &[]);
-                self.enter(exit);
+                self.count(&[iv], cc, e.vals[0], body, |_| {
+                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false })])
+                })?;
             }
+            Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
             Stmt::Break(pos) | Stmt::Continue(pos) => {
                 let is_break = matches!(s, Stmt::Break(_));
                 let Some(lc) = self.loops.last_mut() else {
@@ -1669,6 +1662,143 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
         }
         Ok(())
+    }
+
+    // while counters[0] < end { names(); body; add 1 to all counters }
+    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local>) -> R<()> {
+        let header = self.b.create_block();
+        let body_b = self.b.create_block();
+        let inc = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.ins().jump(header, &[]);
+        self.enter(header);
+        let i = self.b.use_var(counters[0]);
+        let c = self.b.ins().icmp(cc, i, end);
+        self.b.ins().brif(c, body_b, &[], exit, &[]);
+        self.enter(body_b);
+        let scope = names(self);
+        self.scopes.push(scope);
+        self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
+        self.block(body, None)?;
+        self.loops.pop();
+        self.scopes.pop();
+        if !self.term {
+            self.b.ins().jump(inc, &[]);
+        }
+        self.enter(inc);
+        for &v in counters {
+            let i = self.b.use_var(v);
+            let i1 = self.b.ins().iadd_imm_s(i, 1);
+            self.b.def_var(v, i1);
+        }
+        self.b.ins().jump(header, &[]);
+        self.enter(exit);
+        Ok(())
+    }
+
+    // `for x in xs, mut y in ys, i in 0.. { body }`  ==
+    // `for k in 0..xs.len { body }` where x means xs[k], y means ys[k] and i means 0 + k.
+    // The slices are evaluated once, in written order. The first one says how many times;
+    // with --debug the others must have the same length. The elements need no check then.
+    fn for_each(&mut self, items: &[ForItem], body: &Block) -> R<()> {
+        let mut over = Vec::new(); // in the order of the items; numbers: type, variable, does it start at 0
+        let mut count: Option<(Option<i64>, Value)> = None;
+        let k = self.b.declare_var(types::I64);
+        let mut counters = vec![k];
+        for it in items {
+            if it.number {
+                let v = self.expr(&it.over, None)?;
+                if self.term {
+                    return Ok(());
+                }
+                if !v.ty.is_int() {
+                    return err(it.over.pos, format!("for-range must be over integers, found `{}`", self.show(&v.ty)));
+                }
+                let var = self.b.declare_var(Types::scalar_ir(&v.ty).unwrap());
+                let from_zero = matches!(it.over.kind, ExprKind::Int(0, ..));
+                if !from_zero {
+                    self.b.def_var(var, v.vals[0]);
+                    counters.push(var);
+                }
+                over.push(Err((v.ty, var, from_zero)));
+                continue;
+            }
+            let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
+            let Some(e) = self.elements(base, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
+            self.sized(&e.elem, base.pos)?;
+            if let (true, Some(name)) = (it.mutable, &e.ro) {
+                return err(it.pos, format!("`{}` cannot be `mut`: declare `{name}` with `{}`", it.name, self.how_mutable(name)));
+            }
+            let len = match (e.len, e.n) {
+                (Some(len), _) => len,
+                (None, Some(n)) => self.b.ins().iconst(types::I64, n),
+                (None, None) => return err(base.pos, "a pointer does not know how many elements there are: go over a slice of it (`p[0..n]`)"),
+            };
+            match count {
+                None => count = Some((e.n, len)),
+                Some((Some(first), _)) if e.n.is_some_and(|n| n != first) => {
+                    return err(base.pos, format!("this `for` goes over {first} elements, but here the length is {}", e.n.unwrap()));
+                }
+                Some((first, _)) if first.is_some() && e.n.is_some() => {}
+                Some((_, first)) => self.check_lengths(first, len, base.pos),
+            }
+            over.push(Ok(e));
+        }
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.def_var(k, zero);
+        self.count(&counters, IntCC::SignedLessThan, count.unwrap().1, body, |s| {
+            let k = s.b.use_var(k);
+            let mut names = HashMap::new();
+            for (it, e) in items.iter().zip(over) {
+                let local = match e {
+                    Err((ty, var, from_zero)) => {
+                        // `0..` is the loop's own counter, or its low bits: no second one to keep
+                        if from_zero {
+                            let t = Types::scalar_ir(&ty).unwrap();
+                            let i = if t == types::I64 { k } else { s.b.ins().ireduce(t, k) };
+                            s.b.def_var(var, i);
+                        }
+                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false }
+                    }
+                    Ok(e) => {
+                        let (size, _) = s.types.size_align(&e.elem);
+                        let byte = s.b.ins().imul_imm_s(k, size as i64);
+                        let mut addr = s.b.ins().iadd(e.addr, byte);
+                        if e.off != 0 {
+                            addr = s.b.ins().iadd_imm_s(addr, e.off as i64);
+                        }
+                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true }
+                    }
+                };
+                names.insert(it.name.clone(), local);
+            }
+            names
+        })
+    }
+
+    // With --debug: stop unless both slices of a `for` have the same length.
+    fn check_lengths(&mut self, first: Value, len: Value, pos: Pos) {
+        let Some(c) = &self.host.checks else { return };
+        let failed = c.lengths_failed;
+        let outer = self.at_line(pos);
+        let ok = self.b.ins().icmp(IntCC::Equal, first, len);
+        let (fail, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(fail);
+        self.b.ins().brif(ok, go_on, &[], fail, &[]);
+        self.b.switch_to_block(fail);
+        self.call_host(failed, &[first, len]);
+        self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
+        self.b.switch_to_block(go_on);
+        self.b.set_srcloc(outer);
+    }
+
+    // how to declare the immutable `name` to make it assignable
+    fn how_mutable(&self, name: &str) -> &'static str {
+        match self.lookup(name) {
+            None => "static mut",
+            Some(l) if l.element => "for mut",
+            Some(_) => "let mut",
+        }
     }
 
     // ---- places (things that can be read and assigned)
@@ -1808,39 +1938,49 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.set_srcloc(outer);
     }
 
-    // `x[from..to]`: a slice of an array in memory, of another slice, or of what a pointer
-    // points to (which has no end of its own, so `to` must be given).
-    fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, pos: Pos) -> R<V> {
+    // The elements that `base` has or points to; None if the code there does not go on.
+    // `other` is the error for a value without elements.
+    fn elements(&mut self, base: &Expr, other: &str) -> R<Option<Elements>> {
         let bp = if Self::is_place(base) {
             match self.base_place(base)? {
                 Some(p) => p,
-                None => return Ok(V::never()),
+                None => return Ok(None),
             }
         } else {
-            Place::Val(val!(self, base, None))
+            let v = self.expr(base, None)?;
+            if self.term {
+                return Ok(None);
+            }
+            Place::Val(v)
         };
-        // the address, the elements, and how many there are: a constant or a value
-        let (elem, ptr, n, len) = match bp.ty().clone() {
+        Ok(Some(match bp.ty().clone() {
             Ty::Array(elem, n) => {
-                let Place::Mem { addr, off, .. } = bp else {
+                let Place::Mem { addr, off, ro, .. } = bp else {
                     return err(base.pos, "cannot take a slice of a temporary array (store it in a variable first)");
                 };
-                let ptr = if off == 0 { addr } else { self.b.ins().iadd_imm_s(addr, off as i64) };
-                (*elem, ptr, Some(n as i64), None)
+                Elements { elem: *elem, addr, off, n: Some(n as i64), len: None, ro }
             }
             Ty::Slice(elem) => {
                 let s = self.read(&bp);
-                (*elem, s.vals[0], None, Some(s.vals[1]))
+                Elements { elem: *elem, addr: s.vals[0], off: 0, n: None, len: Some(s.vals[1]), ro: None }
             }
             Ty::Ptr(elem) => {
                 self.sized(&elem, base.pos)?;
-                if to.is_none() {
-                    return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
-                }
-                (*elem, self.read(&bp).vals[0], None, None)
+                Elements { elem: *elem, addr: self.read(&bp).vals[0], off: 0, n: None, len: None, ro: None }
             }
-            t => return err(base.pos, format!("only arrays, slices and pointers have slices, found `{}`", self.show(&t))),
-        };
+            t => return err(base.pos, format!("{other}, found `{}`", self.show(&t))),
+        }))
+    }
+
+    // `x[from..to]`: a slice of an array in memory, of another slice, or of what a pointer
+    // points to (which has no end of its own, so `to` must be given).
+    fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, pos: Pos) -> R<V> {
+        let Some(e) = self.elements(base, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
+        let Elements { elem, addr, off, n, len, .. } = e;
+        if n.is_none() && len.is_none() && to.is_none() {
+            return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
+        }
+        let ptr = if off == 0 { addr } else { self.b.ins().iadd_imm_s(addr, off as i64) };
         // both ends, as a value and, if known at compile time, as a number
         let mut ends = [None; 2];
         for (end, e) in ends.iter_mut().zip([from, to]) {
@@ -3516,6 +3656,10 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 walk_expr(end, f);
                 walk_block(body, f);
             }
+            Stmt::ForEach { items, body, .. } => {
+                items.iter().for_each(|x| walk_expr(&x.over, f));
+                walk_block(body, f);
+            }
             Stmt::Return(Some(e), _) => walk_expr(e, f),
             Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
         }
@@ -3609,6 +3753,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
         Stmt::While { cond, body } => expr_has_return(cond) || block_has_return(body),
         Stmt::Loop { body } => block_has_return(body),
         Stmt::For { start, end, body, .. } => expr_has_return(start) || expr_has_return(end) || block_has_return(body),
+        Stmt::ForEach { items, body, .. } => items.iter().any(|x| expr_has_return(&x.over)) || block_has_return(body),
         Stmt::Break(_) | Stmt::Continue(_) => false,
     }
 }

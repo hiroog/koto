@@ -105,9 +105,21 @@ pub enum Stmt {
     While { cond: Expr, body: Block },
     Loop { body: Block },
     For { var: String, start: Expr, end: Expr, body: Block, pos: Pos },
+    ForEach { items: Vec<ForItem>, body: Block, pos: Pos }, // `for x in xs, mut y in ys, i in 0.. {}`
     Break(Pos),
     Continue(Pos),
     Return(Option<Expr>, Pos),
+}
+
+// One name of a `for` over elements: `[mut] name in slice`, or a number that goes along,
+// `name in start..`.
+#[derive(Debug, Clone)]
+pub struct ForItem {
+    pub name: String,
+    pub mutable: bool,
+    pub over: Expr, // `x[..]` for the elements of x, or the start of a number
+    pub number: bool,
+    pub pos: Pos,
 }
 
 #[derive(Debug, Clone)]

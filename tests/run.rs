@@ -351,6 +351,47 @@ fn debug_arrays() {
 }
 
 #[test]
+fn for_each() {
+    expected_output("for_each.k", &[]);
+    expected_output("for_each.k", &["--debug", "--verify"]);
+}
+
+#[test]
+fn for_each_errors() {
+    let d = dir("for_each_errors");
+    for (line, message) in [
+        ("for x in s { x = 1; }", "cannot assign to `x`: declare it with `for mut`"),
+        ("for mut x in a { }", "`x` cannot be `mut`: declare `a` with `let mut`"),
+        ("for mut x in table { }", "`x` cannot be `mut`: declare `table` with `static mut`"),
+        ("for row in grid { for mut x in row { } }", "`x` cannot be `mut`: declare `row` with `for mut`"),
+        ("for x in a, y in table { }", "this `for` goes over 4 elements, but here the length is 3"),
+        ("for x in &a[0] { }", "a pointer does not know how many elements there are: go over a slice of it (`p[0..n]`)"),
+        ("for x in 5 { }", "a `for` goes over arrays, slices and ranges (`a..b`), found `i64`"),
+        ("for i in 0.. { }", "this `for` has no end: write `a..b`, or go over a slice or an array as well"),
+        ("for i in 0..4, x in a { }", "next to other names, a range has no end: `i in a..` (the elements decide how many there are)"),
+        ("for x in a, i in 0..4 { }", "next to other names, a range has no end: `i in a..` (the elements decide how many there are)"),
+        ("for x in a, mut i in 0.. { }", "`i` counts the elements and cannot be `mut`"),
+        ("for x in a, i in 0.. { i = 2; }", "cannot assign to `i`: declare it with `let mut`"),
+        ("for x in a, i in 0.5.. { }", "for-range must be over integers, found `f64`"),
+        ("for x in a, x in s { }", "`x` is there twice in this `for`"),
+    ] {
+        let e = compile_error(&d, &format!("static table: [i32; 3] = [1, 2, 3];\nstatic mut grid: [[i32; 2]; 2];\nfn main() {{ let a = [1i32, 2, 3, 4]; let s = a[..]; {line} }}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+}
+
+#[test]
+fn debug_for_each() {
+    stops("debug_for_each", &[
+        ("let a = [0; 10]; for x in a, y in a[i - 9..] { }", "this `for` goes over 10 elements, but here the length is 9"),
+        ("for x in table[..], y in table[..2], z in table { }", "this `for` goes over 3 elements, but here the length is 2"),
+        ("let s = table[..2]; for x in table, y in s { }", "this `for` goes over 3 elements, but here the length is 2"),
+        // what the body does with other indices is still checked
+        ("let a = [0; 3]; for x in a, k in 1.. { print(table[k]); if k == 9 { return; } }", "index 3 is out of bounds: the length is 3"),
+    ]);
+}
+
+#[test]
 fn slice_errors() {
     let d = dir("slice_errors");
     for (line, message) in [

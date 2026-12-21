@@ -216,6 +216,43 @@ impl Parser {
         Ok(FnDef { inline, c_abi: false, name, params, ret, body, pos })
     }
 
+    // after `for`: one range `i in a..b`, or names for the elements of slices and arrays that
+    // are gone over side by side, with `i in a..` for a number that goes along
+    fn for_loop(&mut self, pos: Pos) -> R<Stmt> {
+        let mut items: Vec<ForItem> = Vec::new();
+        loop {
+            let at = self.pos();
+            let mutable = self.eat(&Tok::Mut);
+            let name = self.ident()?;
+            self.expect(Tok::In)?;
+            let over = self.expr(true)?;
+            let number = self.eat(&Tok::DotDot);
+            if number && mutable {
+                return err(at, format!("`{name}` counts the elements and cannot be `mut`"));
+            }
+            if number && !matches!(self.peek(), Tok::Comma | Tok::LBrace) {
+                let end = self.expr(true)?;
+                if !items.is_empty() || self.peek() == &Tok::Comma {
+                    return err(at, format!("next to other names, a range has no end: `{name} in a..` (the elements decide how many there are)"));
+                }
+                return Ok(Stmt::For { var: name, start: over, end, body: self.block()?, pos });
+            }
+            if items.iter().any(|x| x.name == name) {
+                return err(at, format!("`{name}` is there twice in this `for`"));
+            }
+            // written as a slice of all of it, so that a local array is kept in memory
+            let over = if number { over } else { Expr { pos: over.pos, kind: ExprKind::SliceOf(Box::new(over), None, None) } };
+            items.push(ForItem { name, mutable, over, number, pos: at });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        if items.iter().all(|x| x.number) {
+            return err(pos, "this `for` has no end: write `a..b`, or go over a slice or an array as well");
+        }
+        Ok(Stmt::ForEach { items, body: self.block()?, pos })
+    }
+
     fn block(&mut self) -> R<Block> {
         self.expect(Tok::LBrace)?;
         let mut stmts = Vec::new();
@@ -246,13 +283,7 @@ impl Parser {
                 }
                 Tok::For => {
                     self.bump();
-                    let var = self.ident()?;
-                    self.expect(Tok::In)?;
-                    let start = self.expr(true)?;
-                    self.expect(Tok::DotDot)?;
-                    let end = self.expr(true)?;
-                    let body = self.block()?;
-                    stmts.push(Stmt::For { var, start, end, body, pos });
+                    stmts.push(self.for_loop(pos)?);
                 }
                 Tok::Break => {
                     self.bump();

@@ -196,6 +196,13 @@ pub extern "C" fn koto_range_failed(from: i64, to: i64, len: i64) -> ! {
     unsafe { ExitProcess(3) }
 }
 
+// `for x in a, y in b` with a different number of elements
+#[unsafe(no_mangle)]
+pub extern "C" fn koto_lengths_failed(first: i64, len: i64) -> ! {
+    report_here(format_args!("this `for` goes over {first} elements, but here the length is {len}"));
+    unsafe { ExitProcess(3) }
+}
+
 // p[from..to] of a pointer to anything
 #[unsafe(no_mangle)]
 pub extern "C" fn koto_check_range(p: usize, from: i64, to: i64, size: i64) {
