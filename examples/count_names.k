@@ -66,7 +66,7 @@ fn main() -> i64 {
         texts.push(s);
         count(&n, s);
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1352 tokens, 75 different names
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1341 tokens, 75 different names
     if let Some(c) = get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 10 times
     show(&n, 5);
     //=    33 Token

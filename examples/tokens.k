@@ -117,7 +117,9 @@ fn functions(tokens: [Token]) {
 struct Open { sign: u8, at: i64 }
 enum Fault { NotOpen(i64), NotClosed(i64), Differ(i64, i64) }       // which tokens
 
-fn pairs(tokens: [Token], open: *Vec<Open>) -> Result<(), Fault> {
+fn pairs(tokens: [Token]) -> Result<(), Fault> {
+    let mut open: Vec<Open> = Vec::new();
+    defer free(open.ptr);               // at every `return`; where the stack is by then: `push` may move it
     for t in tokens, i in 0.. {
         let Token::Sign(c) = t else { continue; };
         let partner = match c {
@@ -136,9 +138,7 @@ fn pairs(tokens: [Token], open: *Vec<Open>) -> Result<(), Fault> {
 fn check(source: *u8) {
     let tokens = tokens_of(source);
     defer free(tokens.ptr);
-    let mut open: Vec<Open> = Vec::new();
-    defer free(open.ptr);               // where it is when the function ends: `push` may move it
-    match pairs(tokens[..], &open) {
+    match pairs(tokens[..]) {
         Ok(()) => print("the brackets match"),
         Err(Fault::NotOpen(i)) => print("token {} closes nothing", i),
         Err(Fault::NotClosed(i)) => print("token {} is not closed", i),
