@@ -10,6 +10,7 @@ target\release\koto.exe examples\basics.k --time               # JITで実行(ko
 target\release\koto.exe build examples\ffi.k -o ffi.exe --time  # Windows の exe を出力
 target\release\koto.exe build examples\window.k --gui -o window.exe  # ウィンドウを開く GUI プログラム
 target\release\koto.exe build examples\scene.k --gui -o scene.exe   # 3D シーンのデモ
+target\release\koto.exe bind examples\scene.k                 # C ヘッダーから、使う宣言を作る(v0.18)
 target\release\koto.exe examples\nbody.k --asm                 # 生成された機械語を見る
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
 target\release\koto.exe examples\basics.k --debug              # デバッグビルド: 添字の範囲を検査する(build でも同じ)
@@ -28,7 +29,7 @@ cargo test --release                                           # tests\run.rs(JI
 - 必要なもの: Visual Studio(Build Tools)の C++ ワークロード(link.exe と Windows SDK)
 
 ## 言語(v0)
-- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、関数ポインタ `fn(..) -> T`
+- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
 - 関数、`let` / `let mut`、`if`(式として使える)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
 - 暗黙の型変換なし(例外は `*T` から `*void` だけ)。`as` で明示。リテラルは文脈から型が決まり、`1.0f32` のように接尾辞でも指定できる
 - 組み込み関数: `print format sqrt abs floor min max clock alloc::<T>(n) free(p) size_of::<T>()`
@@ -64,7 +65,7 @@ extern fn cos(x: f64) -> f64;                                     // 名前な�
   | それ以外(`RECT`、`lldiv_t` など) | 呼び出し側のスタックにコピーし、そのアドレスを渡す | 呼び出し側のバッファのアドレスを隠れた第1引数で渡す |
 
   詰める・コピーするのはスタックスロットへの store/load で、ヒープは使わない。
-- **定数** `const NAME: T = 定数式;`(使う場所に値が埋め込まれる。式は v0.12 から)
+- **定数** `const NAME: T = 定数式;`(使う場所に値が埋め込まれる。式は v0.12 から、型の省略は v0.18 から)
 - **16進リテラル** `0x00CF_0000`。16進はビットパターンとして扱い、`i32` の文脈では `0x8000_0000` も書ける(-2147483648 になる)
 - **`size_of::<T>()`**: メモリ上の大きさ(`cbSize` などに使う)。整数型の文脈ではその型、それ以外は `i64`
 - `for i in 0..n` の `0` のような型なしリテラルの開始値は、終了値の型になる(以前は `i64` に固定)
@@ -146,7 +147,7 @@ v0.6 の版の window.k を v0.6 の koto でビルドすると 30.0 ms。既存
   `D3DCompile` は `extern` で宣言できず、`GetProcAddress` で取っている
 - null の書き方。`0 as *T` と `p as i64 != 0` になる(v0.10 で入った。下記)
 - `void*` にあたる型。`D3D11_SUBRESOURCE_DATA.pSysMem` を `*Vertex` と宣言し、COM のオブジェクトは `as *Unknown` で変換している(v0.10 で入った。下記)
-- C ヘッダーの取り込み。構造体と vtable の並びを手で写すので、写し間違いをコンパイラが見つけられない
+- C ヘッダーの取り込み。構造体と vtable の並びを手で写すので、写し間違いをコンパイラが見つけられない(v0.18 で入った。下記)
 
 ### 式の結果を直接呼ぶ(v0.8)
 `examples/call_expr.k` が確かめるテスト。
@@ -230,7 +231,7 @@ vsync オンのほうが CPU の時間が長いのは、待ち時間が多く、
 JIT のビルドは 8.2 ms(9回中の最良値)。
 
 **scene.k を書いて困った所**(困った順):
-1. **C ヘッダーの手写し**。832 行のうち 200 行が Win32 と D3D11 の宣言。写し間違いをコンパイラは見つけられない
+1. **C ヘッダーの手写し**(v0.18 でなくした。下記)。832 行のうち 200 行が Win32 と D3D11 の宣言。写し間違いをコンパイラは見つけられない
    (今回は別のスクリプトで、メソッドの番号 31 個、構造体の大きさ 18 個、定数 45 個を Windows SDK と突き合わせた。間違いはなかった)
 2. **リテラルの型が片側からしか決まらない**(v0.13 で直した。下記)。コンパイルエラー5回のうち2回がこれ。`[0, bytes]` は `bytes` が `u32` でも先頭の `0` が `i64` になり、
    `if .. { 15.0 } else { 5.0 } * dt` は `dt` が `f32` でも `f64` になる(`0u32`、`15.0f32` と書いた)。
@@ -538,6 +539,70 @@ scene は 400 フレーム後の粒子の全データ、window は 60 枚の全�
 | window | 2.913 / 32.2 ms | 2.907 / 32.4 ms | 2.921 / 32.3 ms |
 | scene | 7.563 / 36.7 ms | 7.490 / 36.8 ms | 7.368 / 36.6 ms |
 
+### C ヘッダーの取り込み `koto bind`(v0.18)
+使う C の関数、型、定数の宣言を、手で写さずにヘッダーから作る。プログラムには、どのヘッダーから作るかだけを書く。
+```
+use "scene_win32.k" from "windows.h", "d3d11.h", "math.h", "string.h";
+```
+```
+target\release\koto.exe bind examples\scene.k      # examples\scene_win32.k を書く。使う名前を増やしたときだけ実行する
+```
+`koto bind` は、プログラムが使っていて宣言していない名前を集め、その宣言だけを koto のソースとして `scene_win32.k` に書く。
+**ビルドが読むのはこのファイルだけで、ヘッダーは読まない**。scene.k のヘッダーは展開すると約 5 MB あり、読むだけで 0.2 秒かかる。
+毎回読むと、ビルド(約 36 ms)の数倍を待つことになる。できたファイルは人が読め、差分も見られるので、リポジトリに入れておく。
+
+- **ヘッダーの展開は cl.exe に任せる**(link.exe と同じ所にある。新しく要るものはない)。koto が読むのは展開後の宣言だけ
+- **構造体**: `#pragma pack`、共用体、ビットフィールドも含めて、C と同じ配置になる。共用体は同じ大きさの整数の配列、ビットフィールドは
+  `_bits24: u32` のような整数になる。詰めた配置で koto では表せないものはエラーにする
+- **COM のインターフェース**: 関数の表は、プログラムが使うメソッドだけを書き、残りの番号は `_3: [i64; 4]` で空けておく。
+  呼び方は C と同じ `obj.lpVtbl.Method(obj, ..)`
+- **ハンドル**(`HWND`、`HDC`、`HFONT` など)は別々の型になる。`HWND` を渡す所に `HDC` を渡すとコンパイルエラー。これまでは全部 `i64` だった
+- **定数**: `#define` の数と文字列、`enum`、GUID(`IID_ID3D11Texture2D` など)
+- **DLL の名前**は、SDK のインポートライブラリを調べて付ける。C ランタイムの関数は名前なしの `extern fn` になる
+- 見つからない名前は、行番号と理由を出して終了コード 1 で終わる(見つかった分は書く)。
+  `GetMessage` のようにマクロで別名になっているものは、``is a macro for `GetMessageA`: write that`` と教える
+
+**このために言語に足したもの**(手で書いてもよい):
+```
+use "decls.k";              // ほかのファイルの宣言を読む。書けるのは struct、type、const、static と、本体のない extern
+type HWND = *HWND__;        // 型の別名(同じ型の別の名前)
+struct HWND__;              // 中身を書かない構造体。*HWND__ としてだけ使える
+const WM_SIZE = 5;          // 型を書かない定数。リテラルの 5 と同じで、使う場所で型が決まる
+```
+
+**サンプルの書き換え**: window.k、triangle.k、scene.k。
+
+| 行数 | 手写し | `koto bind` | 作られたファイル |
+|---|---|---|---|
+| scene.k | 839 | 653 | 325 |
+| triangle.k | 327 | 207 | 214 |
+| window.k | 288 | 220 | 111 |
+
+手で書いたまま残した宣言は、window.k の `wsprintfA` だけ(可変長引数)。作られた宣言は、構造体の大きさ、全フィールドとメソッドの位置、定数の値の
+計 502 件を cl.exe でコンパイルした C と突き合わせ、すべて一致した。
+書き方で増えたのは、C と同じ型になったために要る `as`(`buffer as *ID3D11Resource`、`IDC_ARROW as *u8` など)。
+
+**影響**: v0.17 のサンプル 33 本の CLIF と機械語は、`--debug` の有無のどちらでも v0.17 と完全に同じ。書き換えた 3 本も、変わったのは Windows を呼ぶ関数の
+レジスタの選び方、符号拡張、余分なゼロの store 1つだけで、粒子の更新やプラズマの描画の機械語は同じ。出力は JIT と exe、`--debug` の有無の4通りとも
+書き換える前と同じ(scene は 400 フレーム後の粒子の全データ、window は 60 枚の全画素のチェックサム)。triangle は画素を比べていない(描画とサイズ変更が最後まで通ることだけ)。
+
+ビルド時間(Pコアに固定、各 31 回の中央値。解析 / コード生成 / リンク込みの合計):
+| プログラム | v0.17 | v0.18(同じソース) | v0.18(書き換え後) | 機械語 | `koto bind`(7回の中央値) |
+|---|---|---|---|---|---|
+| window | 0.33 / 2.61 / 31.6 ms | 0.34 / 2.60 / 31.5 ms | 0.40 / 2.64 / 32.0 ms | 5909 → 5893 バイト | 178 ms |
+| triangle | 0.35 / 2.18 / 31.8 ms | 0.36 / 2.19 / 30.7 ms | 0.43 / 2.19 / 31.0 ms | 4407 → 4399 バイト | 211 ms |
+| scene | 0.84 / 6.55 / 36.2 ms | 0.88 / 6.91 / 36.0 ms | 0.95 / 6.57 / 36.2 ms | 22110 → 22104 バイト | 208 ms |
+
+解析が約 0.07 ms 増えるのは、ファイルが1つ増えて宣言の行数が多いため。
+
+**できないこと**:
+- 引数のあるマクロ(`GET_X_LPARAM(lp)` など)と、ヘッダーの中に本体のある関数。koto の関数として書く
+- 可変長引数の関数(`printf`、`wsprintfA`)。渡す引数の形で `extern` を手で書く
+- `DEFINE_GUID` で定義されていない IID(`IID_IUnknown` など)
+- DLL とインポートライブラリの名前が違う関数。exe では動くが JIT では見つからない(サンプルの `D3DCompile` は `GetProcAddress` のまま)
+- C++ のヘッダー。C として読めるものだけ
+- 名前を足したのに `koto bind` を忘れると、`unknown function` のようなエラーになり、`koto bind` の実行を勧める。SDK を更新しても自動では作り直さない
+
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
 - 意味は普通の呼び出しと同じ。引数は呼び出し前に一度だけ評価され、本体からは自分の引数しか見えない。`return` は展開箇所の直後へのジャンプになる
@@ -571,6 +636,7 @@ scene は 400 フレーム後の粒子の全データ、window は 60 枚の全�
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで)→ cranelift-jit
 `src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査
+`src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
 `.\bench\run.ps1` で再現できる。ハイブリッドCPUで固定しないと、Pコアで走るかEコアで走るかで最大3倍ずれる。
