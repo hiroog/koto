@@ -1092,3 +1092,30 @@ fn enum_errors() {
         assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
     }
 }
+
+// `args()`: what follows `--` in a JIT run, the arguments of an exe
+#[test]
+fn arguments() {
+    let d = dir("arguments");
+    let src = source(&d, "t.k", "fn main() { let a = args(); print(\"{}\", a.len); for s in a { print(\"[{}] {}\", s, s.len); }\n if a.len > 1 { print(\"{}\", args()[1].ptr); } }");
+    let exe = build(&src, &d, &[]);
+    let run = |args: &str, want: &str| {
+        use std::os::windows::process::CommandExt;
+        let mut jit = command(Path::new(KOTO));
+        jit.arg(&src).arg("--debug").raw_arg(format!("-- {args}"));
+        for mut c in [jit, { let mut c = command(&exe); c.raw_arg(args); c }] {
+            let o = output(&mut c);
+            assert_eq!(text(&o.stdout), want, "{args}\n{}", text(&o.stderr));
+        }
+    };
+    run("", "0\n");
+    run("a  --time \"b c\" \"\"", "4\n[a] 1\n[--time] 6\n[b c] 3\n[] 0\n--time\n");
+    // backslashes are special only before a quote
+    run(r#"C:\x\ "C:\p q\\" \"r\" "s""t" -- "#, "5\n[C:\\x\\] 5\n[C:\\p q\\] 7\n[\"r\"] 3\n[s\"t] 3\n[--] 2\nC:\\p q\\\n");
+    run("日本 😀", "2\n[日本] 6\n[😀] 4\n😀\n");
+    // without `--` there are none; only a run has them
+    assert_eq!(text(&output(command(Path::new(KOTO)).arg(&src)).stdout), "0\n");
+    assert_eq!(output(command(Path::new(KOTO)).arg("build").arg(&src).args(["--", "a"])).status.code(), Some(2));
+    let e = compile_error(&d, "fn main() { args(1); }");
+    assert!(e.trim_end().ends_with("error: `args` takes 0 argument(s), 1 given"), "{e}");
+}

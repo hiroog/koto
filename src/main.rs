@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  koto [run] <file.k> [--time] [--opt=none|speed] [--debug] [--clif] [--asm] [--verify]
-        compile in memory (JIT) and run
+  koto [run] <file.k> [--time] [--opt=none|speed] [--debug] [--clif] [--asm] [--verify] [-- arguments..]
+        compile in memory (JIT) and run; what follows `--` is what `args()` gives the program
   koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
         write a Windows executable (--gui: Windows subsystem, no console window)
   koto bind <file.k>
@@ -69,7 +69,10 @@ fn load_uses(path: &str, prog: &mut ast::Program, binding: bool) -> Result<(), l
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // after `--`: the arguments of the program
+    let ours = args.iter().position(|a| a == "--");
+    args.truncate(ours.unwrap_or(args.len()));
     let mut pos: Vec<&String> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut it = args.iter();
@@ -81,7 +84,7 @@ fn main() {
         }
     }
     let (cmd, path) = match pos.as_slice() {
-        [c, p] if matches!(c.as_str(), "build" | "run" | "bind") => (c.as_str(), p.as_str()),
+        [c, p] if c.as_str() == "run" || matches!(c.as_str(), "build" | "bind") && ours.is_none() => (c.as_str(), p.as_str()),
         [p] => ("run", p.as_str()),
         _ => {
             eprintln!("{USAGE}");
@@ -168,6 +171,8 @@ fn main() {
     let t2 = Instant::now();
     let ret = unsafe {
         rt::koto_start(compiled.debug);
+        // the name of the compiler, its arguments and `--`
+        rt::ARGS_SKIP.store(ours.map_or(usize::MAX, |n| n + 2), std::sync::atomic::Ordering::Relaxed);
         if opts.debug {
             rt::koto_debug_start();
         }

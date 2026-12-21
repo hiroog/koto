@@ -4,7 +4,8 @@
 //  * compiled into the koto compiler (JIT: generated code calls these functions directly)
 //  * built by build.rs into a `no_std` static library that is linked into every .exe
 // It uses only `core` and Win32 (kernel32): no Rust std, no C runtime calls.
-// What happens when a program crashes is in crash.rs, the checks of --debug in bounds.rs.
+// What happens when a program crashes is in crash.rs, the checks of --debug in bounds.rs,
+// the arguments of the program in args.rs.
 
 use core::fmt::Write;
 use core::ptr::null_mut;
@@ -37,6 +38,7 @@ const ALLOC_ALIGN: usize = 64; // cache-line aligned allocations
 
 include!("crash.rs");
 include!("bounds.rs");
+include!("args.rs");
 
 // ---------------------------------------------------------------- where text goes
 //

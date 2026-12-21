@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 const BUILTIN: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
-    "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
+    "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "args", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
 ];
 
 #[derive(Default)]

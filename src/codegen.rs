@@ -996,6 +996,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_grow", crate::rt::koto_grow as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
+    jb.symbol("koto_args", crate::rt::koto_args as *const u8);
     if opts.debug {
         jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
@@ -2877,6 +2878,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
                     "splat" => named,
                     "clock" => Some(Ty::F64),
+                    "args" => Some(Self::args_type()),
                     "format" => Some(Ty::I64),
                     "any" | "all" => Some(Ty::Bool),
                     "hsum" => arg(0)?.lane_ty(),
@@ -3134,6 +3136,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.inst_results(c).first().copied()
     }
 
+    // `args()`: the arguments of the program, without its name
+    fn args_type() -> Ty {
+        Ty::Slice(Box::new(Ty::Slice(Box::new(Ty::U8))))
+    }
+
     // evaluate call arguments against the parameter types
     fn args(&mut self, name: &str, params: &[Ty], args: &[Expr], pos: Pos) -> R<Option<Vec<V>>> {
         if args.len() != params.len() {
@@ -3357,7 +3364,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let nargs = match name {
             "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" => 1,
             "min" | "max" => 2,
-            "clock" => 0,
+            "clock" | "args" => 0,
             _ => return err(pos, format!("unknown function `{name}`")),
         };
         if args.len() != nargs {
@@ -3385,6 +3392,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if name == "clock" {
             let t = self.call_host(self.host.clock, &[]).unwrap();
             return Ok(V::one(Ty::F64, t));
+        }
+        if name == "args" {
+            // only a program that calls it gets the import
+            let mut sig = self.module.make_signature();
+            sig.returns.push(AbiParam::new(types::I64));
+            let id = self.module.declare_function("koto_args", Linkage::Import, &sig).unwrap();
+            let at = self.call_host(id, &[]).unwrap();
+            return Ok(self.read(&Place::Mem { ty: Self::args_type(), addr: at, off: 0, ro: None }));
         }
         let from_second = args.get(1).and_then(|b| self.type_from(&args[0], b));
         let a = val!(self, &args[0], if name == "print" || name == "free" { None } else { from_second.as_ref().or(exp) });
