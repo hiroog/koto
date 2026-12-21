@@ -1015,7 +1015,7 @@ struct FnInfo {
 impl FnInfo {
     // of one that has no code of its own
     fn no_id() -> FuncId {
-        FuncId::from_u32(u32::MAX)
+        FuncId::from_u32(u32::MAX - 1) // (u32::MAX is not allowed)
     }
 
     fn no_code(name: &str, idx: usize) -> FnInfo {
