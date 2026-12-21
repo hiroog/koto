@@ -30,8 +30,8 @@ cargo test --release                                           # tests\run.rs(JI
 - 必要なもの: Visual Studio(Build Tools)の C++ ワークロード(link.exe と Windows SDK)
 
 ## 言語(v0)
-- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
-- 関数、`let` / `let mut`、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
+- 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、`Option<T>`(v0.24)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
+- 関数、`let` / `let mut`、`let .. else`(v0.24)、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
 - 暗黙の型変換なし(例外は `*T` から `*void` だけ)。`as` で明示。リテラルは文脈から型が決まり、`1.0f32` のように接尾辞でも指定できる
 - 組み込み関数: `print format sqrt abs floor min max clock args alloc::<T>(n) free(p) size_of::<T>()`
 
@@ -664,7 +664,7 @@ window.k、triangle.k、scene.k の `wndproc` は、並んだ `if msg == ..` を
 - `if let`、`|` で並べたパターンの中の名前、`f32` / `f64` の `match`(文字列は v0.21 で入った。下記)
 - 値のある列挙型どうしの `==` と、C の関数への値渡し(ポインタなら渡せる)
 - `'a'` のような文字のリテラル(v0.20 で入った。下記)
-- 型を引数に取る列挙型(`Option<T>` など)
+- 型を引数に取る列挙型(`Option<T>` など。v0.24 で入った。下記)
 
 ### 文字のリテラルとパターンの入れ子(v0.20)
 ```
@@ -828,7 +828,7 @@ koto build examples\count_names.k -o count_names.exe; .\count_names.exe examples
 
 **書いてみて困った所**(次に足す候補。上ほど効く):
 1. (v0.23 で入った。下記)**関数を別のファイルに置けない**。`use` は宣言だけなので、字句解析もファイル読み込みも表も、使うプログラムごとに写すことになる(`tokens.k` と `count_names.k` は `next` がほぼ同じ)
-2. **失敗を返す型を毎回作る**。`enum File { Missing, Text([u8]) }` のような列挙型が関数ごとに要る。`Option<T>` と、合わなければ抜ける `let .. else` がほしい
+2. (v0.24 で入った。下記)**失敗を返す型を毎回作る**。`enum File { Missing, Text([u8]) }` のような列挙型が関数ごとに要る。`Option<T>` と、合わなければ抜ける `let .. else` がほしい
 3. **戻らない関数がない**。`exit(1)` を `match` のアームに書くと型が合わない。`main` なら `return 1` で済むが、奥の関数からは終われない
 4. 文字列を組み立てる手段が `format`(大きさの決まったバッファ)と `push` しかない。スライスをまとめて足す `v.append(s)` がほしい
 5. 並べ替えと、文字列の大小の比較がない。例では、一番多いものを探すのを繰り返している
@@ -867,6 +867,73 @@ exe は、増えないか、512〜1024 バイト大きい(報告のコードと�
 
 **できないこと**: 名前空間、ファイルの中だけの名前、使わない関数を省くこと、検索パス(いつも、書いたファイルからの相対パス)
 
+### `Option<T>`、型を引数に取る列挙型、`let .. else`(v0.24)
+`examples/option.k` が確かめるテスト。
+```
+fn find(m: *Names, text: [u8]) -> Option<i64> { .. None .. Some(k) .. }
+
+let Some(s) = read_file(path) else { print("cannot read {}", path); return 1; };
+count(&n, s);                                   // s はここから後ろで使える
+
+enum Result<T, E> { Ok(T), Err(E) }             // 自分でも定義できる
+fn digit(s: [u8]) -> Result<i32, Fault> { .. Result::Ok(7) .. Result::Err(Fault::Empty) .. }
+```
+**型を引数に取る列挙型**: `enum 名前<T, E> { .. }`。使うときは `Result<i32, Fault>` のように型を書く。
+- **使った型の組ごとに、別の列挙型が1つできる**。大きさ、並び、機械語は、その型で手書きした列挙型と同じ。使わなければ何も作らない
+- `Result::Ok(x)` や `None` の型は、使われる場所(引数、代入先、フィールド、戻り値、`let x: T`)から決まる。なければ値から決め、それでも決まらなければエラー。
+  後の文での使われ方は見ない(`let mut x = None;` はエラーで、`let mut x: Option<i64> = None;` と書く)
+- ポインタ越しに自分自身を持てる(`enum List<T> { End, Item(T, *List<T>) }`)。どの形でも使わない引数はエラー
+- 型を引数に取れるのは `enum` だけで、`struct` と `fn` は取れない
+
+**`Option<T>`** は `enum Option<T> { None, Some(T) }` として、どのプログラムにもある。`Some` と `None` は `Option::` を付けずに書け、変数や関数の名前には使えない。
+- `None` の番号は 0 なので、`static mut last: Option<i64>;` や `S { .. }` の中では `None` になる
+- 大きさは「番号 + 中身」(`Option<i64>` は 16 バイト)。Rust と違い、`Option<*T>` をポインタ1つには詰めない。koto の `*T` は `null` も値なので、`Some(null)` と `None` を区別できなくなるため
+
+**`let パターン = 式 else { .. };`**: 式がパターンに合えば中の名前が後ろで使え、合わなければ `else` に行く。
+- `else` は `return`、`break`、`continue` などで必ず抜ける。抜けないとエラー
+- パターンは、`Some(x)` のほか、どの列挙型の形でもよい(`let Token::Name(s) = t else { continue; };`)。中には定数、範囲、入れ子も書ける
+- 名前は `let` と同じ新しい変数。`Some(mut x)` は写しを書き換えるだけで、元は変わらない(`match` の `mut` は元の場所を指す)
+- `else` の直前が `}` なら括弧が要る(Rust と同じ)
+
+**機械語**: 専用の列挙型と `match` で書いたものと、1命令も違わない。`fn f(n: i64) -> i64 { let Some(x) = get(n) else { return -1; }; x + 1 }`:
+```
+call  get                     al = 番号、rcx = 中身(メモリは通らない)
+cmpb  $0x1, %al
+jz    label2; j label1        label1: -1 を返す
+leaq  1(%rcx), %rax
+```
+
+**サンプルの書き換え**:
+- `count_names.k`: `enum File { Missing, Text([u8]) }` をなくし、`read_file` は `Option<[u8]>` を返す。`read_file` の機械語は同じで、`main` もラベルの番号しか変わらなかった(下の `find` を足す前)
+- `names.k`: 登録せずに探す `find` を足した。探す部分は `inline fn place_of` に分け、`number_of` と共用する。`number_of` は 437 → 444 バイトで、速さは変わらない
+- `tokens.k`: 3段の `match` と `_ => {}` 3つが、`let .. else { continue; }` 2行と `match` 1つになった。機械語の大きさは同じ
+- **書き換えなかったもの**: `koto_lexer.k` の `Token::End`。`next` が `Option<Token>` を返す形も試したが、番号が2つになり、1トークン 13.6 → 14.6 ns、
+  `next` は 1321 → 1366 バイトになった。終わりの印を自分で持てる列挙型は、`Option` で包まないほうがよい
+
+| 10 万個の名前(Pコアに固定、1個あたり。40 回の最良値の、7回の中央値) | v0.23 の `names.k` | v0.24 |
+|---|---|---|
+| 空の表に入れる(`number_of`) | 36.1 ns | 36.1 ns |
+| ある名前の番号(`number_of`) | 10.7 ns | 10.8 ns |
+| ある名前の番号(`find` と `let .. else`) | | 11.0 ns |
+
+**影響**: v0.23 のサンプル(`main` のある 37 本)の CLIF と機械語は、`--debug` の有無のどちらでも v0.23 と完全に同じ。exe の大きさと、コンソールのサンプルの出力も同じ。
+
+| プログラム(Pコアに固定、各 25 回の中央値。解析 / コード生成 / リンク込みの合計) | v0.23 | v0.24(同じソース) | v0.24(書き換え後) | 機械語 |
+|---|---|---|---|---|
+| tokens | 0.21 / 2.23 / 30.5 ms | 0.21 / 2.23 / 31.4 ms | 0.21 / 2.22 / 31.6 ms | 2824 バイトのまま |
+| scene | 1.05 / 6.70 / 38.7 ms | 1.06 / 6.74 / 38.1 ms | (同じソース) | 21224 バイトのまま |
+| count_names | 0.47 / 3.42 / 33.7 ms | 0.48 / 3.43 / 32.8 ms | 0.41 / 3.70 / 33.2 ms | 4785 → 5231 バイト(`find` とその表示の分) |
+
+同じソースの解析は約 0.01 ms(1〜2 %)増えた(各 60 回の中央値。scene 1.047 → 1.058 ms)。書き換え後のソースは別のフォルダーに置いて測ったので、解析の時間は比べられない。
+
+**書いてみて困った所**(次に足す候補。上ほど効く):
+1. **失敗をそのまま上に返すのが長い**。`option.k` の `area` は、4行のうち3行が `let Some(..) = .. else { return None; };`。`?` と、理由も返せる組み込みの `Result<T, E>` がほしい
+2. **戻らない関数がない**(v0.22 から)。`else { exit(1); }` は「抜けていない」というエラーになり、`main` 以外では、使わない `return` が要る。`-> !` がほしい
+3. **`if let` がない**。`Some` のときだけ何かするのにも、`match` と `None => {}` が要る。`while let` も同じで、`v.pop()` が `Option` を返すなら要る(今の `pop` は、空だと `--debug` でだけ止まる)
+4. **関数と構造体が型を引数に取れない**。`Option` があっても、`unwrap_or` は中身の型ごとに書く(`option.k` の `or`)
+5. `match` のいちばん外で、残りの値に名前を付けられない。`match n { 0 => .., k => .. }` は「`k` は定数ではない」となる
+6. `for s in ["a", "b"]` と書けない。型を書いた変数(`let a: [[u8]; 2] = ["a", "b"];`)に入れてから回す
+
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
 - 意味は普通の呼び出しと同じ。引数は呼び出し前に一度だけ評価され、本体からは自分の引数しか見えない。`return` は展開箇所の直後へのジャンプになる
@@ -899,7 +966,7 @@ exe は、増えないか、512〜1024 バイト大きい(報告のコードと�
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで)→ cranelift-jit
-`src/codegen/matching.rs` は列挙型の値と `match`、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数
+`src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
