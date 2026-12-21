@@ -1025,6 +1025,11 @@ impl FnInfo {
         FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
     }
 
+    // any function of some type (see `FnCx::function`)
+    fn is_unknown(&self) -> bool {
+        self.idx == usize::MAX && self.cabi.is_none()
+    }
+
     // the koto function that was given for parameter k
     fn given(&self, k: usize) -> Option<&'static FnInfo> {
         self.given.get(k).copied().flatten()
@@ -1671,7 +1676,7 @@ struct Local {
     // The name of an element in a `for` is kept there as well: at the address of the element.
     mem: Option<Value>,
     element: bool,
-    // A koto function that was given to the `inline fn` that is being expanded. It is known here,
+    // A koto function that was given to this function, or to the `inline fn` that is being expanded. It is known here,
     // so there is no value for it: a call is a call of that function.
     func: Option<&'static FnInfo>,
 }
@@ -1682,7 +1687,7 @@ impl Local {
     }
 }
 
-// An argument of an `inline fn`: a value, or a koto function (then `v` has only its type).
+// An argument: a value, or a koto function (then `v` has only its type).
 struct Arg {
     v: V,
     func: Option<&'static FnInfo>,
@@ -2390,7 +2395,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Ok(Some(match &e.kind {
             ExprKind::Var(name) => match self.lookup(name) {
                 Some(l) if l.func.is_some() && l.vars.is_empty() && l.mem.is_none() => {
-                    return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to another `inline fn`"));
+                    return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to an `inline fn` or an `fn` with types as parameters"));
                 }
                 // a local kept in memory (its address is taken somewhere)
                 Some(Local { ty, mem: Some(addr), mutable, .. }) => {
@@ -2411,7 +2416,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     if let Some(f) = fns.get(name) {
                         // a function used as a value: its address
                         if f.cabi.is_none() {
-                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer (an `inline fn` can take any function as an argument)"));
+                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer (an `inline fn`, or an `fn` with types as parameters, can take any function as an argument)"));
                         }
                         let fr = self.func_ref(f.id);
                         let a = self.b.ins().func_addr(types::I64, fr);
@@ -3681,7 +3686,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     fn koto_call(&mut self, f: &FnInfo, args: &[Value]) -> V {
         let c = if f.id == FnInfo::no_id() {
-            // the unknown function in an `inline fn` that is only checked: this code is not kept
+            // the unknown function in an `inline fn` that is only checked, or one that it is given
+            // to: this code is not kept
             let sig = f.koto_sig(self.types, self.module);
             let sig = self.b.import_signature(sig);
             let to = self.b.ins().iconst(types::I64, 0);

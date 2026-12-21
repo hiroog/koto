@@ -1,5 +1,6 @@
-// Functions as arguments: an `inline fn` can take the name of any function. It is expanded for the
-// function that is given, so nothing is called through a pointer, and an `inline fn` given leaves no call at all.
+// Functions as arguments: an `inline fn`, and an `fn` with types as parameters, can take the name of any
+// function. The one is expanded for the function that is given, and of the other there is one for each function
+// that is given. So nothing is called through a pointer, and an `inline fn` given leaves no call at all.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
 
 // ---- sort
@@ -18,7 +19,8 @@ inline fn sift<T>(v: [T], from: i64, n: i64, less: fn(T, T) -> bool) {
     }
     v[at] = x;
 }
-inline fn sort<T>(v: [T], less: fn(T, T) -> bool) {
+// one function for each `T` and `less`: `sort<Word, more_often>` in --asm
+fn sort<T>(v: [T], less: fn(T, T) -> bool) {
     let mut k = v.len / 2;
     while k > 0 { k -= 1; sift(v, k, v.len, less); }
     k = v.len;
@@ -32,12 +34,34 @@ inline fn sort<T>(v: [T], less: fn(T, T) -> bool) {
 }
 
 inline fn less<T>(a: T, b: T) -> bool { a < b }
+inline fn greater<T>(a: T, b: T) -> bool { a > b }
 
 struct Word { text: [u8], n: i64 }
 inline fn more_often(a: Word, b: Word) -> bool { a.n > b.n }
+fn by_text(a: Word, b: Word) -> bool { a.text[0] < b.text[0] }
 
-// All that is expanded for one use is here once, however often it is called.
-fn sort_words(v: [Word]) { sort(v, more_often); }
+// quick sort: it calls itself with the function that it was given
+fn quick_sort<T>(mut v: [T], less: fn(T, T) -> bool) {
+    while v.len > 1 {
+        let x = v[(v.len - 1) / 2];
+        let mut i = 0;
+        let mut k = v.len - 1;
+        loop {
+            while less(v[i], x) { i += 1; }
+            while less(x, v[k]) { k -= 1; }
+            if i >= k { break; }
+            let a = v[i];
+            v[i] = v[k];
+            v[k] = a;
+            i += 1;
+            k -= 1;
+        }
+        // the shorter part by a call and the longer one here: never more than 64 calls deep
+        let left = v[0..k + 1];
+        let right = v[k + 1..v.len];
+        if left.len < right.len { quick_sort(left, less); v = right; } else { quick_sort(right, less); v = left; }
+    }
+}
 
 // ---- a hash table for keys of any type: `hash` and `same` say how to find them (names.k is one for names)
 
@@ -91,11 +115,23 @@ fn main() {
     sort(a[..], less);
     print("{} {} {} {} {}", a[0], a[1], a[2], a[3], a[4]);          //= -1 3 3 5 9
     let mut words = [Word { text: "fn", n: 4 }, Word { text: "let", n: 9 }, Word { text: "if", n: 7 }];
-    sort_words(words[..]);
+    sort(words[..], more_often);
     for w in words { print("{:3} {}", w.n, w.text); }
     //=   9 let
     //=   7 if
     //=   4 fn
+    quick_sort(a[..], greater);
+    print("{} {} {} {} {}", a[0], a[1], a[2], a[3], a[4]);          //= 9 5 3 3 -1
+    quick_sort(words[..], by_text);
+    print("{} {} {}", words[0].text, words[1].text, words[2].text); //= fn if let
+    let mut many = alloc::<i32>(10000)[0..10000];
+    defer free(many.ptr);
+    let mut r = 1u32;
+    for mut x in many { r = r * 1664525 + 1013904223; x = (r >> 8) as i32 % 5000; }
+    quick_sort(many, less);
+    let mut wrong = 0;
+    for i in 1..many.len { if many[i] < many[i - 1] { wrong += 1; } }
+    print("{} wrong", wrong);                                       //= 0 wrong
 
     // a walk on a grid: how often is each cell visited?
     let mut m: Map<Cell, i64> = Map { .. };

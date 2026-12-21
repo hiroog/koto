@@ -421,8 +421,7 @@ impl<'a> FnCx<'a, '_> {
         let mut values = Vec::new();
         for (p, a) in def.params.iter().zip(args) {
             let want = types.resolve_in(&p.ty, &known).ok();
-            let given = if f.inline { self.function_arg(a, &p.ty, &known, want.as_ref())? } else { None };
-            let arg = match given {
+            let arg = match self.function_arg(a, &p.ty, &known, want.as_ref())? {
                 Some(g) => g,
                 None => Arg { v: self.expr(a, want.as_ref())?, func: None },
             };
@@ -448,10 +447,13 @@ impl<'a> FnCx<'a, '_> {
             let holes = vec![".."; def.types.len()].join(", ");
             return err(pos, format!("the type `{p}` in `{name}<{}>` is not known here: write it, `{name}::<{holes}>(..)`", def.types.join(", ")));
         }
-        Ok(Some((self.make_fn(f, def, known, Vec::new(), pos)?, values)))
+        // An ordinary function is made for the functions given to it. An `inline fn` is expanded
+        // for them (see `expand_inline`), so for it they make no difference here.
+        let given = if f.inline || values.iter().all(|a| a.func.is_none()) { Vec::new() } else { values.iter().map(|a| a.func).collect() };
+        Ok(Some((self.make_fn(f, def, known, given, pos)?, values)))
     }
 
-    // An argument of an `inline fn` that is the name of a koto function: which one it is. `t` is
+    // An argument that is the name of a koto function: which one it is. `t` is
     // the type of the parameter as it is written, and `want` what that is, if it is known.
     pub(super) fn function_arg(&mut self, a: &Expr, t: &TypeAst, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
         let ExprKind::Var(name) = &a.kind else { return Ok(None) };
@@ -499,7 +501,7 @@ impl<'a> FnCx<'a, '_> {
             return err(pos, format!("`{}<{}>` leads to types inside types without end", def.name, def.types.join(", ")));
         }
         let mut info = FnInfo {
-            name: types.name_with(&def.name, &list),
+            name: String::new(),
             idx: f.idx,
             open: false,
             type_args,
@@ -512,11 +514,16 @@ impl<'a> FnCx<'a, '_> {
             ret: Ty::Unit,
             cabi: None,
         };
+        info.name = self.name_of_made(&info, def, &list);
         let at = used_at(&info, self.prog, pos);
         let known = |t: &TypeAst| types.resolve_in(t, &info.type_args).map_err(|e| CompileError { msg: e.msg + &at, ..e });
         let params = def.params.iter().map(|p| known(&p.ty)).collect::<R<_>>()?;
         let ret = def.ret.as_ref().map_or(Ok(Ty::Unit), known)?;
         (info.params, info.ret) = (params, ret);
+        if (0..info.given.len()).any(|k| info.given(k).is_some_and(FnInfo::is_unknown)) {
+            // in an `inline fn` that is only checked: so is this call, and nothing is made for it
+            return Ok(Box::leak(Box::new(info)));
+        }
         if !f.inline {
             let sig = info.koto_sig(types, self.module);
             info.id = declare_fn(self.module, &info.name, &sig);
@@ -527,6 +534,20 @@ impl<'a> FnCx<'a, '_> {
         let info = &*Box::leak(Box::new(info));
         self.made.borrow_mut().push(info);
         Ok(info)
+    }
+
+    // `sort<Word, more_often>`: the types, then the functions given. Where others of its
+    // parameters take the address of a function, `_` says that none is given there.
+    fn name_of_made(&self, info: &FnInfo, def: &FnDef, types: &[Ty]) -> String {
+        let mut list: Vec<String> = types.iter().map(|t| self.show(t)).collect();
+        for (k, p) in def.params.iter().enumerate().take(info.given.len()) {
+            match info.given(k) {
+                Some(g) => list.push(g.name.clone()),
+                None if matches!(self.types.resolve_in(&p.ty, &info.type_args), Ok(Ty::FnPtr(..))) => list.push("_".into()),
+                None => {}
+            }
+        }
+        format!("{}<{}>", def.name, list.join(", "))
     }
 
     // ---- structs and enums

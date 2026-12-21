@@ -1585,7 +1585,7 @@ fn functions_as_arguments() {
     let ap = "inline fn ap<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn inc(x: i32) -> i32 { x + 1 }";
     for (code, want) in [
         ("fn main() { ap(inc, 1.5); }", "argument of `ap`: expected `i32`, found `f64`"),
-        ("fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { g(inc); }", "(an `inline fn` can take any function as an argument)"),
+        ("fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { g(inc); }", "(an `inline fn`, or an `fn` with types as parameters, can take any function as an argument)"),
         ("inline fn g(f: fn(i32) -> i32) { let h = f; } fn main() { g(inc); }", "`f` is a koto function here, not a value"),
         ("inline fn g(f: fn(i32) -> i32) { f(1, 2); } fn main() { g(inc); }", "`f` takes 1 argument(s), 2 given"),
         ("inline fn g(f: fn(i32) -> i32) { f(true); } fn main() { }", "argument of `f`: expected `i32`, found `bool`"),
@@ -1597,6 +1597,67 @@ fn functions_as_arguments() {
     ] {
         let e = compile_error(&d, &format!("{ap}\n{code}\n"));
         assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
+// koto functions given to an ordinary `fn` with types as parameters: one function is made for each
+const MADE_FOR: &str = r#"
+fn ap<A, B>(f: fn(A) -> B, x: A) -> B { f(x) }
+fn inc(x: i32) -> i32 { x + 1 }
+inline fn neg<T>(x: T) -> T { -x }
+extern fn c_inc(x: i32) -> i32 { x + 100 }
+fn len(s: [u8]) -> i64 { s.len }
+// given on, in another order, and back
+fn zig<T>(f: fn(T) -> T, g: fn(T) -> T, x: T, n: i32) -> T { if n == 0 { x } else { zag(g, n - 1, f(x), f) } }
+fn zag<T>(f: fn(T) -> T, n: i32, x: T, g: fn(T) -> T) -> T { if n == 0 { x } else { zig(f, g, x, n) * (2 as T) } }
+inline fn through<T>(f: fn(T) -> T, x: T) -> T { ap(f, ap(f, x)) }
+// the types are functions: the address of a C function and a koto function side by side
+fn both<T>(a: fn(T) -> T, b: fn(T) -> T, x: T) -> T { a(x) * (10 as T) + b(x) }
+fn any<F>(f: F, g: F) -> i32 { 7 }
+// used by nothing: only checked
+inline fn unused(f: fn([u8]) -> i64, g: fn(i32) -> i32, s: [u8]) -> i64 { zig(g, inc, 1, 3); ap(f, s) }
+fn main() {
+    print("{} {} {} {}", ap(inc, 4), ap(neg, 1.5), ap(c_inc, 1), ap(len, "four"[0..4]));  // 5 -1.5 101 4
+    print("{} {}", zig(inc, neg, 5, 4), through(inc, 1));                                 // 40 3 (5 * 2 * 2 * 2)
+    print("{} {} {}", both(inc, c_inc, 1), both(c_inc, inc, 1), both(c_inc, c_inc, 1));   // 121 1012 1111
+    print("{} {}", any(inc, c_inc), any(c_inc, inc));                                     // 7 7
+    let p = c_inc; print(ap(p, 2));                                                       // 102
+}
+"#;
+
+#[test]
+fn functions_given_to_plain_functions() {
+    let d = dir("given_to_plain");
+    let src = source(&d, "made.k", MADE_FOR);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("5 -1.5 101 4\n40 3\n121 1012 1111\n7 7\n102\n".into(), String::new()));
+        }
+    }
+    // the same machine code as with the function written there, also when it calls itself
+    let code = |f: &str, given: &str, call: &str, less: &str| {
+        format!("{less} fn less(a: i32, b: i32) -> bool {{ a < b }}
+            fn main() {{ let a = [3i32, 9, 4]; print(best(a[..], 0{given})); }}
+            fn best<T>(v: [T], n: i64{f}) -> T {{ if n + 1 == v.len {{ return v[n]; }} let r = best(v, n + 1{given}); if {call} {{ v[n] }} else {{ r }} }}")
+    };
+    for less in ["inline", ""] {
+        let made: Vec<String> = machine_code(&d, "a.k", &code(", less: fn(T, T) -> bool", ", less", "less(r, v[n])", less)).iter().map(|l| l.replace("best<i32, less>", "best<i32>")).collect();
+        assert_eq!(made, machine_code(&d, "b.k", &code("", "", "less(r, v[n])", less)));
+    }
+    // its name in a crash
+    let src = source(&d, "crash.k", "fn at(p: *i32) -> i32 { p[0] }\nfn down<T>(f: fn(*T) -> T, n: i32) -> T { if n == 0 { f(null) } else { down(f, n - 1) } }\nfn main() { down(at, 1); }");
+    for o in both_with(&src, &d, &[]) {
+        let e = text(&o.stderr);
+        assert!(e.contains("at down<i32, at> (") && e.contains(".. 1 more times"), "{e}");
+    }
+    for (code, want) in [
+        ("fn g<T>(f: fn(T) -> T, x: T) { let h = f; } fn main() { g(inc, 1); }", &["`f` is a koto function here, not a value", "in `g<i32, inc>`, used at "][..]),
+        ("fn g<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn main() { g(inc, 1.5); }", &["argument of `g`: expected `i32`, found `f64`"]),
+        ("fn g<T>(f: fn(T) -> bool, x: T) -> bool { f(x) } fn main() { g(inc, 1); }", &["argument of `g`: expected `fn(i32) -> bool`, found `fn(i32) -> i32`"]),
+        ("fn add<T>(x: T) -> T { x + 1 } fn g<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn main() { g(add, true); }", &["in `add<bool>`, used at "]),
+    ] {
+        let e = compile_error(&d, &format!("fn inc(x: i32) -> i32 {{ x + 1 }}\n{code}\n"));
+        assert!(want.iter().all(|w| e.contains(w)), "{code}: {e}");
     }
 }
 
