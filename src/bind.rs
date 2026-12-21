@@ -393,7 +393,7 @@ impl<'a> Writer<'a> {
         for (k, (p, t)) in f.params.iter().enumerate() {
             params.push(format!("{}: {}", p.map_or(format!("_{k}"), safe), self.ty(t, false)?));
         }
-        let ret = self.ret(&f.ret, true)?;
+        let ret = if f.returns { self.ret(&f.ret, true)? } else { " -> !".into() };
         let lib = self.libs.find(name).ok_or("is a function that no import library has (it may be written in the header itself)")?;
         let from = if lib.is_empty() { String::new() } else { format!("\"{lib}\" ") };
         self.out.fns.insert((lib, name.into()), format!("extern {from}fn {name}({}){ret};", params.join(", ")));

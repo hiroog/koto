@@ -4,7 +4,7 @@ use crate::lexer::Pos;
 use std::collections::HashSet;
 
 const BUILTIN: &[&str] = &[
-    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "Option", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "Option", "Result", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
     "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "args", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
 ];
 
@@ -78,6 +78,7 @@ impl Names {
 
     fn ty(&mut self, t: &TypeAst) {
         match t {
+            TypeAst::Never | TypeAst::Unit => {}
             TypeAst::Named(n, _) if self.params.contains(n) => {}
             TypeAst::Named(n, pos) => self.want(n, *pos),
             TypeAst::Of(x) => {
@@ -139,7 +140,7 @@ impl Names {
 
     fn pattern(&mut self, p: &Pattern, pos: Pos) {
         match p {
-            Pattern::Any => {}
+            Pattern::Any | Pattern::Else => {}
             // a constant of a header, or a new name: told apart by how they are written
             Pattern::Name(n, false) if !n.contains(|c: char| c.is_ascii_lowercase()) => self.vars.push((n.clone(), pos)),
             Pattern::Name(n, _) => {
@@ -163,7 +164,7 @@ impl Names {
                 self.expr(a);
                 self.expr(b);
             }
-            ExprKind::Unary(_, x) | ExprKind::AddrOf(x) => self.expr(x),
+            ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::AddrOf(x) => self.expr(x),
             ExprKind::Call { name, type_arg, args } => {
                 self.vars.push((name.clone(), e.pos)); // or a local function pointer
                 type_arg.iter().for_each(|t| self.ty(t));

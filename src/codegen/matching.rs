@@ -429,6 +429,13 @@ impl FnCx<'_, '_> {
             }
             match &result {
                 Some(t) if *t != v.ty => {
+                    if let Pattern::Else = arm.pat {
+                        let none = matches!(&arm.body.kind, ExprKind::Block(b) if b.stmts.is_empty() && b.tail.is_none());
+                        return err(pos, match none {
+                            true => format!("`if` without `else` must have type `()`, found `{}`", self.show(t)),
+                            false => format!("`if` branches differ: `{}` vs `{}`", self.show(t), self.show(&v.ty)),
+                        });
+                    }
                     return err(arm.body.pos, format!("the arms of this `match` differ: `{}` vs `{}`", self.show(t), self.show(&v.ty)));
                 }
                 Some(_) => {}
@@ -480,7 +487,7 @@ impl FnCx<'_, '_> {
         let (mut pats, mut names, mut marks) = (Vec::new(), Vec::new(), Vec::new());
         for &(pat, at) in arms {
             let mut found = Vec::new();
-            if !matches!(pat, Pattern::Or(_)) {
+            if !matches!(pat, Pattern::Or(_) | Pattern::Else) {
                 marks.push(at);
             }
             pats.push((self.pattern(pat, &ty, at, &mut Vec::new(), &mut found, &mut marks)?, at));
@@ -547,6 +554,52 @@ impl FnCx<'_, '_> {
         Ok(())
     }
 
+    // `x?`: the value of `Some` or `Ok`; `None` and `Err` are returned, in the type of this
+    // function. The code is that of `let Some(v) = x else { return None; };`.
+    pub(super) fn try_expr(&mut self, on: &Expr, pos: Pos) -> R<V> {
+        let types = self.types;
+        let place = if Self::is_place(on) { self.place(on)? } else { Some(Place::Val(self.expr(on, None)?)) };
+        if self.term {
+            return Ok(V::never());
+        }
+        let place = place.unwrap();
+        // which of the two it is, and the types in it
+        let known = |t: &Ty| match t {
+            Ty::Enum(i, _) => types.tag(*i).of.as_ref().filter(|of| types.generics[of.0].ours),
+            _ => None,
+        };
+        let Some((g, args)) = known(place.ty()) else {
+            return err(pos, format!("`?` works on `Option<T>` and `Result<T, E>`, found `{}`", self.show(place.ty())));
+        };
+        let result = types.generics[*g].def.name == "Result";
+        let (good, bad) = if result { (0, 1) } else { (1, 0) };
+        let to = self.ret.clone();
+        let (Ty::Enum(r, _), Some((_, wanted))) = (&to, known(&to).filter(|of| of.0 == *g)) else {
+            let name = &types.generics[*g].def.name;
+            let what = if to == Ty::Unit { "nothing".into() } else { format!("`{}`", self.show(&to)) };
+            return err(pos, format!("`?` on `{name}` needs a function that returns `{name}`, this one returns {what}"));
+        };
+        if result && wanted[1] != args[1] {
+            return err(pos, format!("`?` returns the error as it is: it is `{}`, and the function returns `{}`", self.show(&args[1]), self.show(&wanted[1])));
+        }
+        let (go, out) = (self.b.create_block(), self.b.create_block());
+        let tag = self.read_tag(&place);
+        let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, good as i64);
+        self.b.ins().brif(c, go, &[], out, &[]);
+        self.enter(out);
+        let v = if result {
+            let e = self.value_in(&place, (bad, 0));
+            self.read(&e).vals
+        } else {
+            Vec::new()
+        };
+        let v = self.pack(*r, bad, &types.variant_leaves(&types.info(*r).variants[bad]), &v);
+        self.leave(&v);
+        self.enter(go);
+        let v = self.value_in(&place, (good, 0));
+        Ok(self.read(&v))
+    }
+
     fn is_bytes(t: &Ty) -> bool {
         matches!(t, Ty::Slice(e) if **e == Ty::U8)
     }
@@ -593,7 +646,9 @@ impl FnCx<'_, '_> {
             })
         };
         Ok(match p {
-            Pattern::Any => Pat::Any,
+            Pattern::Any | Pattern::Else => Pat::Any,
+            // `()`
+            Pattern::Value(Expr { kind: ExprKind::Block(b), .. }) if *ty == Ty::Unit && b.stmts.is_empty() && b.tail.is_none() => Pat::Any,
             Pattern::Name(n, false) if types.consts.contains_key(n) && self.lookup(n).is_none() => {
                 let e = Expr { kind: ExprKind::Var(n.clone()), pos };
                 self.pattern(&Pattern::Value(e), ty, pos, path, names, marks)?
@@ -1029,10 +1084,10 @@ impl FnCx<'_, '_> {
                     let addr = self.b.ins().iadd_imm_s(addr, off as i64);
                     Local { ty: n.ty.clone(), vars: Vec::new(), mutable: true, mem: Some(addr), element: true }
                 }
-                _ if n.mutable => return err(n.pos, format!("`{}` cannot be `mut`: the value of this `match` is not in a variable", n.name)),
+                // (`mut` in a value that is in no variable: a variable of its own as well)
                 p => {
                     let v = self.read(&p);
-                    self.bind(&n.name, &n.ty, &v.vals, false)
+                    self.bind(&n.name, &n.ty, &v.vals, n.mutable)
                 }
             };
             out.insert(n.name.clone(), local);

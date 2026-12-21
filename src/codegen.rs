@@ -627,6 +627,7 @@ impl Types {
             TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.names_itself(t, name, depth),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(|t| self.names_itself(t, name, depth)),
             TypeAst::Of(x) => x.1.iter().any(|t| self.names_itself(t, name, depth)),
+            TypeAst::Never | TypeAst::Unit => false,
         }
     }
 
@@ -682,6 +683,8 @@ impl Types {
                 };
                 Ty::FnPtr(ps, Box::new(r))
             }
+            TypeAst::Never => Ty::Never,
+            TypeAst::Unit => Ty::Unit,
             TypeAst::Of(x) => {
                 let (n, list, pos) = &**x;
                 let list = list.iter().map(|t| self.resolve_in(t, args)).collect::<R<Vec<_>>>()?;
@@ -875,7 +878,7 @@ impl Types {
         };
         let mut abi = CAbi { params: Vec::new(), ret: RetAbi::Unit };
         match ret {
-            Ty::Unit => {}
+            Ty::Unit | Ty::Never => {}
             Ty::Struct(_) => {
                 check_struct(ret)?;
                 match in_reg(self.size_align(ret).0) {
@@ -1675,6 +1678,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let ret = self.ret.clone();
         let v = self.block(&f.body, Some(&ret))?;
         if !self.term {
+            if ret == Ty::Never {
+                return Self::returns(f);
+            }
             if v.ty != ret {
                 let pos = f.body.tail.as_ref().map(|t| t.pos).unwrap_or(f.pos);
                 return err(pos, format!("function `{}` must return `{}`, but its body ends with `{}`", f.name, self.show(&ret), self.show(&v.ty)));
@@ -1683,6 +1689,26 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
         self.b.seal_all_blocks();
         Ok(())
+    }
+
+    // the end of a function that returns `!` is reached
+    fn returns<T>(f: &FnDef) -> R<T> {
+        let pos = f.body.tail.as_ref().map_or(f.pos, |t| t.pos);
+        err(pos, format!("function `{}` must not return (`-> !`): end it with a `loop` without `break`, or a call that does not return", f.name))
+    }
+
+    // `return` with this value, which has the right type
+    fn leave(&mut self, v: &V) {
+        match self.inline_ret {
+            Some(rb) => {
+                let args: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
+                self.b.ins().jump(rb, &args);
+            }
+            None => {
+                self.b.ins().return_(&v.vals);
+            }
+        }
+        self.term = true;
     }
 
     fn block(&mut self, blk: &Block, exp: Option<&Ty>) -> R<V> {
@@ -1869,16 +1895,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return Ok(());
                 }
                 self.expect_ty(e.as_ref().map(|e| e.pos).unwrap_or(*pos), &ret, &v.ty, "return value")?;
-                match self.inline_ret {
-                    Some(rb) => {
-                        let args: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
-                        self.b.ins().jump(rb, &args);
-                    }
-                    None => {
-                        self.b.ins().return_(&v.vals);
-                    }
-                }
-                self.term = true;
+                self.leave(&v);
             }
         }
         Ok(())
@@ -2688,6 +2705,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Variant(x) if x.ty == "Vec" && !self.types.enum_names.contains_key("Vec") => self.new_list(x, exp, e.pos),
             ExprKind::Variant(x) => self.variant_value(x, exp, e.pos),
             ExprKind::Match(on, arms) => self.match_expr(on, arms, exp, e.pos),
+            ExprKind::Try(x) => self.try_expr(x, e.pos),
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
             ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
@@ -2855,6 +2873,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // The type `e` will have when nothing is expected of it, or None if that is only known
     // by compiling it (or it is an error, which is reported when `e` is compiled).
     fn type_of(&self, e: &Expr) -> Option<Ty> {
+        self.type_if_any(e).filter(|t| *t != Ty::Never)
+    }
+
+    fn type_if_any(&self, e: &Expr) -> Option<Ty> {
         let types = self.types;
         match &e.kind {
             ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => {
@@ -2894,6 +2916,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 _ => None,
             },
             ExprKind::AddrOf(x) => Some(Ty::Ptr(Box::new(self.type_of(x)?))),
+            ExprKind::Try(x) => match self.type_of(x)? {
+                Ty::Enum(i, _) => types.tag(i).of.as_ref()?.1.first().cloned(),
+                _ => None,
+            },
             ExprKind::Unary(_, x) => self.type_of(x),
             ExprKind::Binary(op, l, r) => {
                 let side = || if self.flexible(l) { self.type_of(r) } else { self.type_of(l) };
@@ -3293,6 +3319,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         };
         let res = self.b.inst_results(inst).to_vec();
         match abi.ret {
+            RetAbi::Unit if *ret == Ty::Never => self.no_return(),
             RetAbi::Unit => V::unit(),
             RetAbi::Scalar => V::one(ret.clone(), res[0]),
             RetAbi::InReg => {
@@ -3302,6 +3329,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             RetAbi::Sret => self.unspill(ret, sret.unwrap()),
         }
+    }
+
+    // after a call of a function that returns `!`: the code there does not go on
+    fn no_return(&mut self) -> V {
+        self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+        self.term = true;
+        V::never()
     }
 
     fn call(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
@@ -3356,6 +3390,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let (id, ret) = (f.id, f.ret.clone());
             let fr = self.func_ref(id);
             let c = self.b.ins().call(fr, &flat);
+            if ret == Ty::Never {
+                return Ok(self.no_return());
+            }
             return Ok(V { ty: ret, vals: self.b.inst_results(c).to_vec() });
         }
 
@@ -3885,7 +3922,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
         self.scopes.push(scope);
         // only bodies with `return` need a join block; others just yield their tail value
-        let ret_block = if f.has_return {
+        let ret_block = if f.has_return && f.ret != Ty::Never {
             let rb = self.b.create_block();
             for (_, t) in self.types.leaf_list(&f.ret) {
                 self.b.append_block_param(rb, t);
@@ -3898,6 +3935,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
         let body = self.block(&def.body, Some(&f.ret));
         let result = body.and_then(|v| {
+            if !self.term && f.ret == Ty::Never {
+                return Self::returns(def);
+            }
             if !self.term && v.ty != f.ret {
                 let p = def.body.tail.as_ref().map(|t| t.pos).unwrap_or(def.pos);
                 return err(p, format!("function `{}` must return `{}`, but its body ends with `{}`", def.name, self.show(&f.ret), self.show(&v.ty)));
@@ -4053,7 +4093,7 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
             walk_expr(x, f);
             a.iter().chain(b).for_each(|e| walk_expr(e, f));
         }
-        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, f),
+        ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::Try(x) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, f),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().for_each(|a| walk_expr(a, f)),
         ExprKind::CallPtr(callee, args) => {
             walk_expr(callee, f);
@@ -4153,6 +4193,7 @@ fn expr_has_return(e: &Expr) -> bool {
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
         ExprKind::SliceOf(x, a, b) => expr_has_return(x) || a.iter().chain(b).any(|e| expr_has_return(e)),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
+        ExprKind::Try(_) => true,
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().any(expr_has_return),
         ExprKind::CallPtr(callee, args) => expr_has_return(callee) || args.iter().any(expr_has_return),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, x)| expr_has_return(x)),

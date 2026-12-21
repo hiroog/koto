@@ -305,7 +305,7 @@ extern fn cosf(_X: f32) -> f32;
 extern fn sinf(_X: f32) -> f32;
 extern fn strlen(_Str: *u8) -> u64;
 extern "d3d11" fn D3D11CreateDeviceAndSwapChain(pAdapter: *IDXGIAdapter, DriverType: i32, Software: HMODULE, Flags: u32, pFeatureLevels: *i32, FeatureLevels: u32, SDKVersion: u32, pSwapChainDesc: *DXGI_SWAP_CHAIN_DESC, ppSwapChain: **IDXGISwapChain, ppDevice: **ID3D11Device, pFeatureLevel: *i32, ppImmediateContext: **ID3D11DeviceContext) -> i32;
-extern "kernel32" fn ExitProcess(uExitCode: u32);
+extern "kernel32" fn ExitProcess(uExitCode: u32) -> !;
 extern "kernel32" fn GetModuleHandleA(lpModuleName: *u8) -> HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: *u8) -> fn() -> i64;
 extern "kernel32" fn LoadLibraryA(lpLibFileName: *u8) -> HMODULE;

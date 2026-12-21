@@ -28,7 +28,7 @@ pub enum Tok {
     Comma, Semi, Colon, ColonColon, Arrow, FatArrow, Dot, DotDot, DotDotEq,
     Plus, Minus, Star, Slash, Percent,
     Eq, EqEq, Ne, Lt, Le, Gt, Ge,
-    AndAnd, OrOr, Bang, Amp, Pipe, Caret, Shl, Shr,
+    AndAnd, OrOr, Bang, Question, Amp, Pipe, Caret, Shl, Shr,
     PlusEq, MinusEq, StarEq, SlashEq,
     Eof,
 }
@@ -294,6 +294,7 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
             b'<' => Tok::Lt,
             b'>' => Tok::Gt,
             b'!' => Tok::Bang,
+            b'?' => Tok::Question,
             b'&' => Tok::Amp,
             b'|' => Tok::Pipe,
             b'^' => Tok::Caret,

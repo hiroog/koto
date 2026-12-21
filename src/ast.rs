@@ -14,6 +14,8 @@ pub enum TypeAst {
     Array(Box<TypeAst>, Box<Expr>),
     List(Box<TypeAst>),  // `Vec<T>`: an array that grows
     Slice(Box<TypeAst>), // `[T]`: the address of some T back to back, and how many
+    Never, // `!`, only after `->`: the function does not return
+    Unit,  // `()`, only for a parameter of an enum: `Result<(), E>`
 }
 
 #[derive(Debug)]
@@ -72,6 +74,7 @@ pub struct Arm {
 #[derive(Debug, Clone)]
 pub enum Pattern {
     Any,                     // `_`
+    Else,                    // the `else` of an `if let`: like `_`, but it may be left with nothing to take
     Name(String, bool),      // `x`, `mut x` (true): inside a variant; a constant if `x` is one
     Value(Expr),             // a constant
     Range(Expr, Expr, bool), // `a..b`, `a..=b` (true)
@@ -96,7 +99,7 @@ impl Pattern {
             Pattern::Name(n, mutable) => f(n, *mutable),
             Pattern::Variant(v) => v.fields.iter().for_each(|x| x.1.names(f)),
             Pattern::Or(ps) => ps.iter().for_each(|x| x.0.names(f)),
-            Pattern::Any | Pattern::Value(_) | Pattern::Range(..) => {}
+            Pattern::Any | Pattern::Else | Pattern::Value(_) | Pattern::Range(..) => {}
         }
     }
 }
@@ -276,15 +279,25 @@ pub enum ExprKind {
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
     Match(Box<Expr>, Vec<Arm>),
     Block(Block),
+    Try(Box<Expr>),                // `x?`: the value in an `Option` or `Result`; without one, return
     AddrOf(Box<Expr>),             // &place
     ArrayLit(Vec<Expr>),           // [a, b, c]
     ArrayRepeat(Box<Expr>, Box<Expr>), // [x; N], N constant
 }
 
+// `Some`, `None`, `Ok` and `Err` are always the variants of these enums, as if they were keywords
+pub fn owner(word: &str) -> Option<&'static str> {
+    match word {
+        "Some" | "None" => Some("Option"),
+        "Ok" | "Err" => Some("Result"),
+        _ => None,
+    }
+}
+
 impl EnumDef {
-    // as it is written; the variants of `Option` need no name before them
+    // as it is written; the variants of `Option` and `Result` need no name before them
     pub fn variant_name(&self, v: &VariantDef) -> String {
-        if self.name == "Option" { v.name.clone() } else { format!("{}::{}", self.name, v.name) }
+        if owner(&v.name) == Some(&self.name) { v.name.clone() } else { format!("{}::{}", self.name, v.name) }
     }
 }
 

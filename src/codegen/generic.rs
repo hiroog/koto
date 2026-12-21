@@ -1,5 +1,5 @@
-// Enums with types as parameters: `Option<T>`, which every program has, and those that a
-// program defines (`enum Result<T, E> { Ok(T), Err(E) }`).
+// Enums with types as parameters: `Option<T>` and `Result<T, E>`, which every program has, and
+// those that a program defines (`enum List<T> { End, Item(T, *List<T>) }`).
 //
 // For every list of types that is used there is one enum, laid out like any other: nothing
 // about the parameters is left in the machine code. It is made when it is first named, or when
@@ -9,6 +9,7 @@ use super::*;
 pub(super) struct Generic {
     pub def: EnumDef,
     pub tag: EnumTag, // what is the same for all types
+    pub ours: bool,   // the `Option` or `Result` that every program has
 }
 
 // the parameters and the types that they stand for (None: not known yet)
@@ -33,27 +34,47 @@ impl EnumTag {
     }
 }
 
-// `enum Option<T> { None, Some(T) }`
-fn option() -> EnumDef {
+// `enum Option<T> { None, Some(T) }`, `enum Result<T, E> { Ok(T), Err(E) }`
+fn ours() -> [EnumDef; 2] {
     let pos = Pos { line: 1, col: 1, file: 0 };
-    let variant = |name: &str, fields| VariantDef { name: name.into(), fields, value: None, pos };
-    let value = TypeAst::Named("T".into(), pos);
-    let variants = vec![variant("None", vec![]), variant("Some", vec![("0".into(), value)])];
-    EnumDef { name: "Option".into(), params: vec!["T".into()], tag: None, variants, pos }
+    let variant = |name: &str, of: Option<&str>| {
+        let fields = of.map(|t| ("0".into(), TypeAst::Named(t.into(), pos))).into_iter().collect();
+        VariantDef { name: name.into(), fields, value: None, pos }
+    };
+    let def = |name: &str, params: &[&str], variants| {
+        let params = params.iter().map(|p| p.to_string()).collect();
+        EnumDef { name: name.into(), params, tag: None, variants, pos }
+    };
+    [
+        def("Option", &["T"], vec![variant("None", None), variant("Some", Some("T"))]),
+        def("Result", &["T", "E"], vec![variant("Ok", Some("T")), variant("Err", Some("E"))]),
+    ]
+}
+
+// does `t` have the parameter `p` behind a pointer, or as an element?
+fn has_inside(t: &TypeAst, p: &str) -> bool {
+    let is = |t: &TypeAst| matches!(t, TypeAst::Named(n, _) if n == p) || has_inside(t, p);
+    match t {
+        TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => is(t),
+        TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(is),
+        TypeAst::Of(x) => x.1.iter().any(|t| has_inside(t, p)),
+        TypeAst::Named(..) | TypeAst::Never | TypeAst::Unit => false,
+    }
 }
 
 impl Types {
     pub(super) fn add_generics(&mut self, defs: Vec<&EnumDef>) -> R<()> {
         for d in defs {
             let tag = EnumTag::of(d, self)?;
-            self.generics.push(Generic { def: d.clone(), tag });
+            self.generics.push(Generic { def: d.clone(), tag, ours: false });
         }
         // a program may have a type of its own with this name
-        let def = option();
-        let n = &def.name;
-        if !(self.by_name.contains_key(n) || self.enum_names.contains_key(n) || self.generic_names.contains_key(n) || self.aliases.contains_key(n)) {
-            self.generic_names.insert(n.clone(), self.generics.len());
-            self.generics.push(Generic { tag: EnumTag::of(&def, self)?, def });
+        for def in ours() {
+            let n = &def.name;
+            if !(self.by_name.contains_key(n) || self.enum_names.contains_key(n) || self.generic_names.contains_key(n) || self.aliases.contains_key(n)) {
+                self.generic_names.insert(n.clone(), self.generics.len());
+                self.generics.push(Generic { tag: EnumTag::of(&def, self)?, def, ours: true });
+            }
         }
         // what is wrong with one is reported even if it is never used
         for g in &self.generics {
@@ -76,6 +97,7 @@ impl Types {
             }
             TypeAst::Ptr(t) if matches!(&**t, TypeAst::Named(n, _) if n == "void") => Ok(()),
             TypeAst::Named(..) => self.resolve_any(t, &[]).map(|_| ()),
+            TypeAst::Never | TypeAst::Unit => Ok(()),
             TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.check_names(t, params, used),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).try_for_each(|t| self.check_names(t, params, used)),
             TypeAst::Of(x) => {
@@ -122,6 +144,12 @@ impl Types {
                 let g = &self.generics[g];
                 if args.iter().any(|t| self.depth(t) > DEEPEST) {
                     return err(pos, format!("`{}` leads to types inside types without end", g.written()));
+                }
+                // `()` has no address, so it can only be a value itself
+                for (p, _) in g.def.params.iter().zip(args).filter(|x| *x.1 == Ty::Unit) {
+                    if g.def.variants.iter().flat_map(|v| &v.fields).any(|f| has_inside(&f.1, p)) {
+                        return err(pos, format!("`{p}` in `{}` cannot be `()`", g.written()));
+                    }
                 }
                 let names: Vec<String> = args.iter().map(|t| self.show(t)).collect();
                 let name = format!("{}<{}>", g.def.name, names.join(", "));
@@ -222,9 +250,6 @@ impl FnCx<'_, '_> {
             let got = self.expr(e, want.as_ref())?;
             if self.term {
                 return Ok(None);
-            }
-            if got.ty == Ty::Unit {
-                return err(e.pos, format!("value of `{name}`: a value is needed, found `()`"));
             }
             if want.is_none() {
                 types.learn(t, &got.ty, &mut args);

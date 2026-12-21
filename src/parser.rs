@@ -8,11 +8,6 @@ pub struct Parser {
     halved: Vec<(usize, Tok)>, // what `close_angle` split, to go back to it
 }
 
-// `Some` and `None` are always the variants of `Option`, as if they were keywords
-fn of_option(word: &str) -> bool {
-    word == "Some" || word == "None"
-}
-
 type R<T> = Result<T, CompileError>;
 
 impl Parser {
@@ -66,8 +61,8 @@ impl Parser {
     fn new_name(&mut self) -> R<String> {
         let pos = self.pos();
         let name = self.ident()?;
-        if of_option(&name) {
-            return err(pos, format!("`{name}` is a variant of `Option` and cannot be a name"));
+        if let Some(of) = owner(&name) {
+            return err(pos, format!("`{name}` is a variant of `{of}` and cannot be a name"));
         }
         Ok(name)
     }
@@ -120,8 +115,7 @@ impl Parser {
                 }
             }
             self.expect(Tok::RParen)?;
-            let ret = if self.eat(&Tok::Arrow) { Some(Box::new(self.ty()?)) } else { None };
-            return Ok(TypeAst::Fn(ps, ret));
+            return Ok(TypeAst::Fn(ps, self.ret()?.map(Box::new)));
         }
         let pos = self.pos();
         let name = self.ident()?;
@@ -131,14 +125,32 @@ impl Parser {
             return Ok(TypeAst::List(Box::new(elem)));
         }
         if self.eat(&Tok::Lt) {
-            let mut args = vec![self.ty()?];
+            let mut args = vec![self.type_arg()?];
             while self.eat(&Tok::Comma) {
-                args.push(self.ty()?);
+                args.push(self.type_arg()?);
             }
             self.close_angle()?;
             return Ok(TypeAst::Of(Box::new((name, args, pos))));
         }
         Ok(TypeAst::Named(name, pos))
+    }
+
+    // a type for a parameter of an enum: also `()`
+    fn type_arg(&mut self) -> R<TypeAst> {
+        if self.peek() == &Tok::LParen && self.peek_at(1) == &Tok::RParen {
+            self.bump();
+            self.bump();
+            return Ok(TypeAst::Unit);
+        }
+        self.ty()
+    }
+
+    // what a function returns: `-> T`, `-> !` or nothing
+    fn ret(&mut self) -> R<Option<TypeAst>> {
+        if !self.eat(&Tok::Arrow) {
+            return Ok(None);
+        }
+        Ok(Some(if self.eat(&Tok::Bang) { TypeAst::Never } else { self.ty()? }))
     }
 
     // the `>` after a type; the first half of `>>` and `>=` is one too
@@ -332,7 +344,7 @@ impl Parser {
         self.expect(Tok::Fn)?;
         let name = self.new_name()?;
         let params = self.params()?;
-        let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
+        let ret = self.ret()?;
         if self.peek() == &Tok::LBrace {
             if lib.is_some() {
                 return err(pos, "a function with a body cannot name a library (write `extern fn name(..) { .. }`)");
@@ -378,7 +390,7 @@ impl Parser {
             }
         }
         self.expect(Tok::RParen)?;
-        let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
+        let ret = self.ret()?;
         let body = self.block()?;
         Ok(FnDef { inline, c_abi: false, name, params, ret, body, pos })
     }
@@ -500,7 +512,8 @@ impl Parser {
             self.bump();
             return Ok(Pattern::Any);
         }
-        let short = of_option(&word) && self.peek_at(1) != &Tok::ColonColon;
+        let of = owner(&word).filter(|_| self.peek_at(1) != &Tok::ColonColon);
+        let short = of.is_some();
         if word.is_empty() || !short && self.peek_at(1) != &Tok::ColonColon {
             if inside && matches!(self.peek_at(1), Tok::Comma | Tok::Pipe | Tok::RParen | Tok::RBrace) && !word.is_empty() {
                 self.bump();
@@ -518,7 +531,7 @@ impl Parser {
             self.bump();
             self.bump();
         }
-        let ty = if short { "Option".into() } else { word };
+        let ty = of.map_or(word, str::to_string);
         let mut v = VariantPat { ty, name: self.ident()?, form: Form::Unit, fields: Vec::new(), rest: false };
         let end = match self.peek() {
             Tok::LParen => Tok::RParen,
@@ -555,7 +568,7 @@ impl Parser {
 
     // does the pattern of a variant start here? (Otherwise `let` is followed by a new name.)
     fn at_variant(&self) -> bool {
-        matches!(self.peek(), Tok::Ident(w) if of_option(w) || self.peek_at(1) == &Tok::ColonColon)
+        matches!(self.peek(), Tok::Ident(w) if owner(w).is_some() || self.peek_at(1) == &Tok::ColonColon)
     }
 
     // after `let`: `pattern [: T] = init else { .. };`
@@ -576,6 +589,52 @@ impl Parser {
         let els = self.block()?;
         self.expect(Tok::Semi)?;
         Ok(Stmt::LetElse(Box::new(LetElse { pat, pat_pos, ty, init, els, els_pos, pos })))
+    }
+
+    // after the `let` of an `if` or `while`: `pattern = value`
+    fn let_condition(&mut self) -> R<(Expr, Pattern, Pos)> {
+        let at = self.pos();
+        let pat = self.pattern(false)?;
+        self.expect(Tok::Eq)?;
+        let on = self.expr(true)?;
+        if let ExprKind::Binary(BinOp::And | BinOp::Or, ..) = on.kind {
+            return err(on.pos, "a `let` in a condition stands alone: put the other condition in an `if` of its own");
+        }
+        Ok((on, pat, at))
+    }
+
+    // `if let pattern = value { a } else { b }` is `match value { pattern => a, _ => b }`
+    fn if_let(&mut self, ns: bool) -> R<ExprKind> {
+        let (on, pat, at) = self.let_condition()?;
+        let pos = self.pos();
+        let then = Expr { kind: ExprKind::Block(self.block()?), pos };
+        let pos = self.pos();
+        let els = self.else_part(ns)?.unwrap_or(Expr { kind: ExprKind::Block(Block { stmts: Vec::new(), tail: None }), pos });
+        let els = Arm { pat: Pattern::Else, pos: els.pos, body: els };
+        Ok(ExprKind::Match(Box::new(on), vec![Arm { pat, pos: at, body: then }, els]))
+    }
+
+    // `while let pattern = value { a }` is `loop { match value { pattern => a, _ => break } }`
+    fn while_let(&mut self, pos: Pos) -> R<Stmt> {
+        let (on, pat, at) = self.let_condition()?;
+        let start = self.pos();
+        let body = Expr { kind: ExprKind::Block(self.block()?), pos: start };
+        let done = Expr { kind: ExprKind::Block(Block { stmts: vec![Stmt::Break(pos)], tail: None }), pos };
+        let arms = vec![Arm { pat, pos: at, body }, Arm { pat: Pattern::Else, pos, body: done }];
+        let round = Expr { kind: ExprKind::Match(Box::new(on), arms), pos };
+        Ok(Stmt::Loop { body: Block { stmts: vec![Stmt::Expr(round)], tail: None } })
+    }
+
+    // the `else` of an `if`, if there is one
+    fn else_part(&mut self, ns: bool) -> R<Option<Expr>> {
+        if !self.eat(&Tok::Else) {
+            return Ok(None);
+        }
+        let pos = self.pos();
+        if self.peek() == &Tok::If {
+            return Ok(Some(self.primary(ns)?));
+        }
+        Ok(Some(Expr { kind: ExprKind::Block(self.block()?), pos }))
     }
 
     // `=`, `+=`, ..
@@ -616,6 +675,10 @@ impl Parser {
                 }
                 Tok::While => {
                     self.bump();
+                    if self.eat(&Tok::Let) {
+                        stmts.push(self.while_let(pos)?);
+                        continue;
+                    }
                     let cond = self.expr(true)?;
                     let body = self.block()?;
                     stmts.push(Stmt::While { cond, body });
@@ -760,6 +823,10 @@ impl Parser {
                     self.expect(Tok::RBracket)?;
                     e = Expr { kind, pos };
                 }
+                Tok::Question => {
+                    self.bump();
+                    e = Expr { kind: ExprKind::Try(Box::new(e)), pos };
+                }
                 // `obj.v.Method(..)`, `table[i](..)`, `get()(..)`; not after `if {}` / `{}`,
                 // where `(` starts the next statement
                 Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_)) => {
@@ -841,6 +908,8 @@ impl Parser {
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),
             Tok::Null => ExprKind::Null,
+            // `()`: no value, as an empty block
+            Tok::LParen if self.eat(&Tok::RParen) => ExprKind::Block(Block { stmts: Vec::new(), tail: None }),
             Tok::LParen => {
                 let e = self.expr(false)?;
                 self.expect(Tok::RParen)?;
@@ -869,19 +938,11 @@ impl Parser {
                     ExprKind::ArrayLit(elems)
                 }
             }
+            Tok::If if self.eat(&Tok::Let) => self.if_let(ns)?,
             Tok::If => {
                 let cond = self.expr(true)?;
                 let then = self.block()?;
-                let els = if self.eat(&Tok::Else) {
-                    let epos = self.pos();
-                    if self.peek() == &Tok::If {
-                        Some(Box::new(self.primary(ns)?))
-                    } else {
-                        Some(Box::new(Expr { kind: ExprKind::Block(self.block()?), pos: epos }))
-                    }
-                } else {
-                    None
-                };
+                let els = self.else_part(ns)?.map(Box::new);
                 ExprKind::If { cond: Box::new(cond), then, els }
             }
             Tok::Match => self.match_arms()?,
@@ -890,11 +951,12 @@ impl Parser {
                 let variant = self.ident()?;
                 self.variant(name, variant, ns)?
             }
-            Tok::Ident(name) if of_option(&name) => {
+            Tok::Ident(name) if owner(&name).is_some() => {
+                let of = owner(&name).unwrap();
                 if self.peek() == &Tok::ColonColon {
-                    return err(pos, format!("`{name}` takes no type here: give the variable one, `let x: Option<T> = ..`"));
+                    return err(pos, format!("`{name}` takes no type here: give the variable one, `let x: {of}<..> = ..`"));
                 }
-                self.variant("Option".into(), name, true)?
+                self.variant(of.into(), name, true)?
             }
             Tok::Ident(name) => {
                 // call: name(...) or name::<T>(...)
@@ -918,6 +980,7 @@ impl Parser {
                     ExprKind::Var(name)
                 }
             }
+            Tok::Let => return err(pos, "a `let` in a condition stands alone, right after `if` or `while`"),
             t => return err(pos, format!("expected expression, found {:?}", t)),
         };
         Ok(Expr { kind, pos })

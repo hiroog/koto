@@ -32,6 +32,7 @@ pub struct CFn<'a> {
     pub ret: CTy<'a>,
     pub params: Vec<(Option<&'a str>, CTy<'a>)>,
     pub variadic: bool,
+    pub returns: bool, // no `noreturn` before it
 }
 
 // a struct or a union
@@ -89,6 +90,7 @@ pub struct C<'a> {
     toks: Vec<T<'a>>,
     packs: Vec<(usize, u64)>, // from this token on, `#pragma pack` is n
     i: usize,
+    noreturn: bool, // is it before the function that is being read?
     pub recs: Vec<Rec<'a>>,
     pub tags: HashMap<&'a str, usize>,
     pub typedefs: HashMap<&'a str, CTy<'a>>,
@@ -204,6 +206,7 @@ impl<'a> C<'a> {
             toks,
             packs,
             i: 0,
+            noreturn: false,
             recs: Vec::new(),
             tags: HashMap::new(),
             typedefs: HashMap::new(),
@@ -284,6 +287,7 @@ impl<'a> C<'a> {
         if self.eat(";") {
             return Some(());
         }
+        self.noreturn = false;
         let typedef = self.peek() == T::Id("typedef");
         self.i += typedef as usize;
         let base = self.specifiers()?;
@@ -298,7 +302,8 @@ impl<'a> C<'a> {
                     self.typedef_names.entry(r).or_insert(name);
                 }
                 self.typedefs.insert(name, ty);
-            } else if let CTy::Fn(f) = ty {
+            } else if let CTy::Fn(mut f) = ty {
+                f.returns = !self.noreturn;
                 self.funcs.entry(name).or_insert(*f);
                 if self.eat("{") {
                     self.skip_group();
@@ -324,10 +329,14 @@ impl<'a> C<'a> {
         let mut align = 0;
         loop {
             match self.peek() {
-                T::Id(w) if is_noise(w) => self.i += 1,
+                T::Id(w) if is_noise(w) => {
+                    self.noreturn |= w == "_Noreturn";
+                    self.i += 1;
+                }
                 T::Id("__declspec" | "_declspec") => {
                     self.i += 1;
                     if self.eat("(") {
+                        self.noreturn |= self.peek() == T::Id("noreturn");
                         if self.peek() == T::Id("align") {
                             self.i += 1;
                             if self.eat("(") {
@@ -507,7 +516,7 @@ impl<'a> C<'a> {
         if !self.eat("(") {
             return Some(ty);
         }
-        let mut f = CFn { ret: ty, params: Vec::new(), variadic: false };
+        let mut f = CFn { ret: ty, params: Vec::new(), variadic: false, returns: true };
         if self.peek() == T::Id("void") && self.at(self.i + 1) == T::P(")") {
             self.i += 1;
         }

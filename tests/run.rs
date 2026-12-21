@@ -1268,7 +1268,6 @@ fn option_errors() {
         ("let a: Option<i64> = Some(1u8);", "value of `Some`: expected `i64`, found `u8`"),
         ("let a: Option<i64> = o;", "expected `Option<i64>`, found `Option<i32>`"),
         ("let a = Some(1, 2);", "`Some` has 1 value(s), 2 given"),
-        ("let a = Some(g());", "a value is needed, found `()`"),
         ("let a = o == None;", "which has values (use `match`)"),
         ("let Some = 3;", "a `let` with a pattern needs an `else`"),
         ("let Some(a) = o;", "a `let` with a pattern needs an `else`"),
@@ -1305,4 +1304,123 @@ fn option_errors() {
     }
     // a type of one's own named `Option` replaces the one that every program has
     numbers("own_option", "enum Option { None, Some(i32) } fn f() -> Option { Some(3) } fn main() { let Some(x) = f() else { return; }; print(x); }", "3");
+}
+
+// `?` on both enums, in loops, in `inline fn` and on places; `Ok(())`; functions that do not
+// return; `if let` and `while let`
+#[test]
+fn results() {
+    let code = r#"
+extern fn exit(code: i32) -> !;
+enum Fault { Empty, NoDigit(u8) }
+struct Pt { x: f32, y: f32 }
+type Res = Result<i64, Fault>;
+static mut counter: i32;
+static mut table: [Option<i64>; 3];
+static ok: Result<i32, [u8]> = Ok(4);
+fn digit(c: u8) -> Result<i64, Fault> { if c < '0' || c > '9' { Err(Fault::NoDigit(c)) } else { Ok((c - '0') as i64) } }
+fn number(s: [u8]) -> Res {
+    if s.len == 0 { return Err(Fault::Empty); }
+    let mut n = 0;
+    for c in s { n = n * 10 + digit(c)?; }
+    Ok(n)
+}
+fn twice(s: [u8]) -> Result<Pt, Fault> { let x = number(s)? as f32; Ok(Pt { x: x, y: x * 2.0 }) }
+inline fn first(s: [u8]) -> Option<u8> { if s.len == 0 { None } else { Some(s[0]) } }
+fn both(a: [u8], b: [u8]) -> Option<i32> { Some(first(a)? as i32 + first(b)? as i32) }
+inline fn pair(a: [u8], b: [u8]) -> Option<i32> { let x = first(a)?; let y = first(b)?; Some(x as i32 * 1000 + y as i32) }
+fn check(n: i64) -> Result<(), [u8]> { if n > 5 { return Err("too big"); } counter += 1; Ok(()) }
+fn all_ok(a: [i64]) -> Result<(), [u8]> { for x in a { check(x)?; } Ok(()) }
+fn last(a: [i64]) -> Result<(), [u8]> { check(a[0])?; check(a[1]) }
+fn from_table(k: i64) -> Option<i64> { let n = table[k]?; Some(n + 1) }
+fn through(p: *Option<i64>) -> Option<i64> { Some(p[0]? * 2) }
+fn die(code: i32) -> ! { print("die {}", code); exit(code) }
+inline fn fail(m: [u8]) -> ! { print("fail {}", m); exit(3); }
+fn need(o: Option<i32>) -> i32 { let Some(x) = o else { fail("need"); }; x }
+fn pick(n: i32) -> i32 { match n { 1 => 10, 2 => 20, _ => die(n) } }
+fn pick2(n: i32) -> i32 { let x = if n < 0 { die(1) } else { 7i32 }; x + n }
+fn forever() -> ! { loop { die(4); } }
+fn show(s: [u8]) {
+    match number(s) { Ok(n) => print("{}", n), Err(Fault::Empty) => print("empty"), Err(Fault::NoDigit(c)) => print("no digit {}", c) }
+}
+fn sum(l: *Vec<i64>) -> i64 {
+    let mut i = 0; let mut n = 0;
+    while let Some(x) = get(l, i) { i += 1; if x == 3 { continue; } if x > 100 { break; } n += x; }
+    n
+}
+fn get(l: *Vec<i64>, i: i64) -> Option<i64> { if i < l.len { Some(l[0][i]) } else { None } }
+fn main() -> i64 {
+    let a1 = [1, 2, 3]; let a2 = [1, 9, 3]; let a3 = [1, 2];
+    show("123"); show(""); show("1x");
+    match twice("21") { Ok(p) => print("{} {}", p.x, p.y), Err(_) => print("?") }
+    if let Ok(p) = twice("2z") { print(p.x); } else { print("not"); }
+    if let Some(n) = both("a", "b") { print(n); }
+    if let Some(n) = both("a", "") { print(n); }
+    let q = if let Some(n) = pair("a", "b") { n } else { -1 }; print(q);
+    print(if let Some(n) = pair("", "b") { n } else if let Some(m) = first("c") { m as i32 } else { 0 });
+    let r = all_ok(a1[..]);
+    if let Err(m) = r { print("{}", m); } else { print("fine {}", counter); }
+    if let Err(m) = all_ok(a2[..]) { print("{} {}", m, counter); }
+    match last(a3[..]) { Ok(()) => print("ok"), Err(_) => {} }
+    table[1] = Some(41);
+    print("{} {}", match from_table(1) { Some(n) => n, None => 0 }, match from_table(2) { Some(n) => n, None => 0 });
+    if let Some(mut c) = first("abc") { c += 1; print(c); }
+    let mut o = Some(4);
+    if let Some(mut n) = o { n += 1; }
+    if let Some(n) = through(&o) { print(n); }
+    let mut v: Vec<i64> = Vec::new();
+    for x in 1..6 { v.push(x); } v.push(200); v.push(7);
+    print(sum(&v));
+    if let 1..=3 = v[1] { print("range"); }
+    if let Ok(n) = ok { print(n); }
+    print("{} {} {}", size_of::<Result<(), i32>>(), size_of::<Result<(), ()>>(), size_of::<Option<()>>());
+    print(pick(2) + pick2(1) + need(Some(5)));
+    let f: fn(i32) -> ! = exit;
+    if counter == 77 { f(9); }
+    if counter == 78 { forever(); }
+    need(None) as i64
+}
+"#;
+    let want = "123\nempty\nno digit 120\n21 42\nnot\n195\n97098\n99\nfine 3\ntoo big 4\nok\n42 0\n98\n10\n12\nrange\n4\n8 1 1\n33\nfail need\n";
+    let d = dir("results");
+    let src = source(&d, "results.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr), o.status.code()), (want.to_string(), String::new(), Some(3)));
+        }
+    }
+}
+
+#[test]
+fn result_errors() {
+    let d = dir("result_errors");
+    for (code, want) in [
+        ("fn f() { o()?; }", "`?` on `Option` needs a function that returns `Option`, this one returns nothing"),
+        ("fn f() -> Option<i32> { r()?; None }", "`?` on `Result` needs a function that returns `Result`, this one returns `Option<i32>`"),
+        ("fn f() -> Result<i32, i32> { Ok(r()?) }", "`?` returns the error as it is: it is `F`, and the function returns `i32`"),
+        ("fn f() -> Option<i32> { Some(3?) }", "`?` works on `Option<T>` and `Result<T, E>`, found `i64`"),
+        ("fn f() -> Option<i32> { o()? }", "must return `Option<i32>`, but its body ends with `i32`"),
+        ("fn f() -> ! { }", "must not return"),
+        ("fn f() -> ! { return; }", "return value: expected `!`, found `()`"),
+        ("inline fn f() -> ! { g(); } fn h() { f(); }", "must not return"),
+        ("fn f(x: !) { }", "expected identifier"),
+        ("fn f(x: ()) { }", "expected identifier"),
+        ("enum L<T> { E, I(T, *T) } fn f(x: L<()>) { }", "`T` in `L<T>` cannot be `()`"),
+        ("fn f() { let p: fn(i32) = exit; }", "expected `fn(i32)`, found `fn(i32) -> !`"),
+        ("fn f() { if let Some(x) = o() && true { } }", "a `let` in a condition stands alone"),
+        ("fn f() { if true && let Some(x) = o() { } }", "a `let` in a condition stands alone"),
+        ("fn f() { if let Some(x) = o() { x } }", "`if` without `else` must have type `()`, found `i32`"),
+        ("fn f() -> i32 { if let Some(x) = o() { x } else { true } }", "`if` branches differ: `i32` vs `bool`"),
+        ("fn f() { if let x = o() { } }", "`x` is not a constant"),
+        ("fn f() { if let Ok(x) = o() { } }", "pattern: expected `Option<i32>`, found `Result<T, E>`"),
+        ("fn f() { match o() { Some(()) => {} None => {} } }", "a constant is needed here"),
+        ("fn f() { match r() { Ok(_) => {} Err(F::A) => {} } }", "does not handle `Err(F::B)`"),
+        ("fn f() { let x = Ok(3); }", "the type `E` in `Result<T, E>` is not known here"),
+        ("fn Ok() { }", "`Ok` is a variant of `Result` and cannot be a name"),
+    ] {
+        let e = compile_error(&d, &format!("extern fn exit(c: i32) -> !; enum F {{ A, B(i32) }} fn g() {{}}\nfn o() -> Option<i32> {{ None }} fn r() -> Result<i32, F> {{ Ok(1) }}\n{code}\nfn main() {{}}"));
+        assert!(e.contains("error.k:3:") && e.contains(want), "{code}: {e}");
+    }
+    // types of one's own by these names, and patterns that take everything
+    numbers("own_result", "enum Result { A(i32) } fn f() -> Result { Result::A(3) } fn main() { if let Result::A(x) = f() { print(x); } else { print(0); } }", "3");
 }
