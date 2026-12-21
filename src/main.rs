@@ -14,10 +14,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  koto [run] <file.k> [--time] [--opt=none|speed] [--clif] [--asm] [--verify]
+  koto [run] <file.k> [--time] [--opt=none|speed] [--debug] [--clif] [--asm] [--verify]
         compile in memory (JIT) and run
-  koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--verify]
-        write a Windows executable (--gui: Windows subsystem, no console window)";
+  koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
+        write a Windows executable (--gui: Windows subsystem, no console window)
+  --debug: check every index of an array or an alloc block, and stop at the first bad one";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +46,7 @@ fn main() {
         verify: flag("--verify"),
         print_clif: flag("--clif"),
         print_asm: flag("--asm"),
+        debug: flag("--debug"),
         file: path.to_string(),
     };
     let time = flag("--time");
@@ -100,6 +102,9 @@ fn main() {
     let t2 = Instant::now();
     let ret = unsafe {
         rt::koto_start(compiled.debug);
+        if opts.debug {
+            rt::koto_debug_start();
+        }
         if compiled.main_returns_i64 {
             let f: extern "C" fn() -> i64 = std::mem::transmute(compiled.main);
             f()

@@ -738,6 +738,7 @@ pub struct Options {
     pub verify: bool,
     pub print_clif: bool,
     pub print_asm: bool,
+    pub debug: bool,  // check indices (rt/bounds.rs)
     pub file: String, // the source file, as crash reports name it
 }
 
@@ -771,6 +772,14 @@ struct Host {
     alloc: FuncId,
     free: FuncId,
     clock: FuncId,
+    checks: Option<Checks>,
+}
+
+// what the code calls and reads to check indices, with --debug
+struct Checks {
+    index_failed: FuncId,
+    check_pointer: FuncId,
+    heap: DataId,
 }
 
 fn make_isa(opts: &Options) -> cranelift_codegen::isa::OwnedTargetIsa {
@@ -831,6 +840,13 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
+    if opts.debug {
+        jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
+        jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
+        jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
+        jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
+        jb.symbol("koto_heap", &raw const crate::rt::koto_heap as *const u8);
+    }
     // C functions: look in the DLLs the program names, then the C runtime and kernel32
     let mut handles = Vec::new();
     let dlls = extern_libs(prog).into_iter().map(|l| format!("{l}.dll")).chain(["ucrtbase.dll".into(), "kernel32.dll".into()]);
@@ -884,15 +900,22 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         sig.returns.extend(rets.iter().map(|&t| AbiParam::new(t)));
         m.declare_function(name, Linkage::Import, &sig).unwrap()
     };
+    let checks = opts.debug.then(|| Checks {
+        index_failed: import(module, "koto_index_failed", &[types::I64; 3], &[]),
+        check_pointer: import(module, "koto_check_pointer", &[ptr_ty, types::I64, types::I64, types::I64], &[]),
+        heap: module.declare_data("koto_heap", Linkage::Import, false, false).unwrap(),
+    });
+    let (alloc, free) = if opts.debug { ("koto_debug_alloc", "koto_debug_free") } else { ("koto_alloc", "koto_free") };
     let host = Host {
         print_i64: import(module, "koto_print_i64", &[types::I64], &[]),
         print_u64: import(module, "koto_print_u64", &[types::I64], &[]),
         print_f64: import(module, "koto_print_f64", &[types::F64], &[]),
         print: import(module, "koto_print", &[ptr_ty, ptr_ty], &[]),
         format: import(module, "koto_format", &[ptr_ty, types::I64, ptr_ty, ptr_ty], &[types::I64]),
-        alloc: import(module, "koto_alloc", &[types::I64], &[ptr_ty]),
-        free: import(module, "koto_free", &[ptr_ty], &[]),
+        alloc: import(module, alloc, &[types::I64], &[ptr_ty]),
+        free: import(module, free, &[ptr_ty], &[]),
         clock: import(module, "koto_clock", &[], &[types::F64]),
+        checks,
     };
 
     // declare every function first so calls can go in any order
@@ -1009,6 +1032,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 scopes: Vec::new(),
                 mem_uses: HashMap::new(),
                 loops: Vec::new(),
+                address_only: false,
                 ret: info.ret.clone(),
                 term: false,
             };
@@ -1046,7 +1070,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let debug = debug::define_table(module, &opts.file, &table);
 
     if c_entry {
-        // int main(int argc, char **argv) { koto_start(debug); return (int)koto_main(); }
+        // int main(int argc, char **argv) { koto_start(table); [koto_debug_start();] return (int)koto_main(); }
         let start = import(module, "koto_start", &[ptr_ty], &[]);
         let mut sig = module.make_signature();
         sig.params.push(AbiParam::new(types::I32));
@@ -1064,6 +1088,11 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let table = module.declare_data_in_func(debug, b.func);
             let table = b.ins().symbol_value(ptr_ty, table);
             b.ins().call(start, &[table]);
+            if opts.debug {
+                let start = import(module, "koto_debug_start", &[], &[]);
+                let start = module.declare_func_in_func(start, b.func);
+                b.ins().call(start, &[]);
+            }
             let callee = module.declare_func_in_func(main_id, b.func);
             let call = b.ins().call(callee, &[]);
             let code = match b.inst_results(call).first().copied() {
@@ -1297,6 +1326,7 @@ struct FnCx<'a, 'f> {
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
     ret: Ty,
+    address_only: bool, // the place being evaluated is the operand of `&`: no access, only its address
     term: bool, // current block already ended (return/break/continue)
 }
 
@@ -1671,12 +1701,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
             },
             ExprKind::Field(base, fname) => {
-                let Some(bp) = self.place(base)? else { return Ok(None) };
+                let Some(bp) = self.base_place(base)? else { return Ok(None) };
                 self.field_place(bp, fname, e.pos)?
             }
             ExprKind::Index(base, idx) => {
                 let bp = if Self::is_place(base) {
-                    match self.place(base)? {
+                    match self.base_place(base)? {
                         Some(p) => p,
                         None => return Ok(None),
                     }
@@ -1715,10 +1745,84 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let (size, _) = self.types.size_align(&elem);
                 let byte = self.b.ins().imul_imm_s(iv, size as i64);
                 let addr = self.b.ins().iadd(p.vals[0], byte);
+                self.check_pointer(p.vals[0], iv, addr, size, idx.pos);
                 Place::Mem { ty: elem, addr, off: 0, ro: None }
             }
             _ => return Ok(None),
         }))
+    }
+
+    // The place that a field or an element is taken of. If it holds a pointer to follow, the
+    // pointer is read, even in `&base.x` and `&base[i]`.
+    fn base_place(&mut self, base: &Expr) -> R<Option<Place>> {
+        let outer = self.address_only;
+        if outer && matches!(self.type_of(base), Some(Ty::Ptr(_))) {
+            self.address_only = false;
+        }
+        let p = self.place(base);
+        self.address_only = outer;
+        p
+    }
+
+    // With --debug: stop the program here unless 0 <= i < n (`&a[n]` is allowed as well,
+    // the address just after the last element).
+    fn check_index(&mut self, i: Value, n: u32, unsigned: bool, pos: Pos) {
+        let Some(c) = &self.host.checks else { return };
+        let failed = c.index_failed;
+        let outer = self.at_line(pos);
+        let within = if self.address_only { IntCC::UnsignedLessThanOrEqual } else { IntCC::UnsignedLessThan };
+        let ok = self.b.ins().icmp_imm_u(within, i, n as i64);
+        let (fail, go_on) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(fail);
+        self.b.ins().brif(ok, go_on, &[], fail, &[]);
+        self.b.switch_to_block(fail);
+        let n = self.b.ins().iconst(types::I64, n as i64);
+        let unsigned = self.b.ins().iconst(types::I64, unsigned as i64);
+        self.call_host(failed, &[i, n, unsigned]);
+        self.b.ins().trap(ir::TrapCode::unwrap_user(1)); // it does not return
+        self.b.switch_to_block(go_on);
+        self.b.set_srcloc(outer);
+    }
+
+    // With --debug: `p[i]`, at `addr`. If p points into the range of addresses that `alloc`
+    // uses, the table there gives the block it is in (rt/bounds.rs), and the element must be
+    // inside it. The runtime has the last word on one that is not.
+    fn check_pointer(&mut self, p: Value, i: Value, addr: Value, size: u32, pos: Pos) {
+        let Some(c) = &self.host.checks else { return };
+        let (check, heap) = (c.check_pointer, c.heap);
+        let outer = self.at_line(pos);
+        let [look_up, fail, go_on] = [(); 3].map(|_| self.b.create_block());
+        self.b.set_cold_block(fail);
+        // set once, before `main`
+        let fixed = mem().with_readonly(true).with_can_move(true);
+        let gv = self.module.declare_data_in_func(heap, self.b.func);
+        let heap = self.b.ins().symbol_value(types::I64, gv);
+        let base = self.b.ins().load(types::I64, fixed, heap, 0);
+        let at = self.b.ins().isub(p, base);
+        let size_of_heap = self.b.ins().iconst(types::I64, crate::rt::HEAP_SIZE as i64);
+        let ours = self.b.ins().icmp(IntCC::UnsignedLessThan, at, size_of_heap);
+        self.b.ins().brif(ours, look_up, &[], go_on, &[]);
+
+        self.b.switch_to_block(look_up);
+        let table = self.b.ins().load(types::I64, fixed, heap, 8);
+        let k = self.b.ins().ushr_imm_u(at, crate::rt::GRANULE_BITS as i64);
+        let k = self.b.ins().ishl_imm_u(k, 4); // 16 bytes each: start, end
+        let granule = self.b.ins().iadd(table, k);
+        let start = self.b.ins().load(types::I64, mem(), granule, 0);
+        let end = self.b.ins().load(types::I64, mem(), granule, 8);
+        let after = if self.address_only { addr } else { self.b.ins().iadd_imm_s(addr, size as i64) };
+        let ok1 = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, addr, start);
+        let ok2 = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, after, end);
+        let ok = self.b.ins().band(ok1, ok2);
+        self.b.ins().brif(ok, go_on, &[], fail, &[]);
+
+        self.b.switch_to_block(fail);
+        let size = self.b.ins().iconst(types::I64, size as i64);
+        let address_only = self.b.ins().iconst(types::I64, self.address_only as i64);
+        self.call_host(check, &[p, i, size, address_only]);
+        self.b.ins().jump(go_on, &[]);
+        self.b.switch_to_block(go_on);
+        self.b.set_srcloc(outer);
     }
 
     // `base.name`: a struct field or a vector lane; through a pointer, `p.x` means `p[0].x`
@@ -1726,8 +1830,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let bp = match bp.ty() {
             Ty::Ptr(t) if matches!(**t, Ty::Struct(_) | Ty::Vec(..)) => {
                 let t = (**t).clone();
-                let p = self.read(&bp);
-                Place::Mem { ty: t, addr: p.vals[0], off: 0, ro: None }
+                let p = self.read(&bp).vals[0];
+                if self.host.checks.is_some() {
+                    let zero = self.b.ins().iconst(types::I64, 0);
+                    let (size, _) = self.types.size_align(&t);
+                    self.check_pointer(p, zero, p, size, pos);
+                }
+                Place::Mem { ty: t, addr: p, off: 0, ro: None }
             }
             _ => bp,
         };
@@ -1748,8 +1857,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // `a[i]` on an array value. A constant index selects registers or a fixed offset;
-    // a variable index needs the array in memory (address + i * element size, unchecked
-    // like pointer indexing).
+    // a variable index needs the array in memory (address + i * element size; checked only
+    // with --debug, like pointer indexing).
     // Array lengths and constant indices are found by name, without looking at the locals:
     // a local with the name of a constant must not silently mean the constant.
     fn no_hidden_const(&self, e: &Expr) -> R<()> {
@@ -1791,6 +1900,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return err(idx.pos, format!("index must be an integer, found `{}`", self.show(&i.ty)));
         }
         let iv = self.widen(&i.ty, i.vals[0]);
+        self.check_index(iv, n, i.ty.is_unsigned(), idx.pos);
         let byte = self.b.ins().imul_imm_s(iv, es as i64);
         let addr = self.b.ins().iadd(addr, byte);
         Ok(Some(Place::Mem { ty: elem, addr, off, ro }))
@@ -1859,7 +1969,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `*void` where that is wanted (the one implicit conversion; the address is unchanged)
     fn expr(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
         let outer = self.at_line(e.pos);
+        let address_only = std::mem::replace(&mut self.address_only, false);
         let mut v = self.expr_as_written(e, exp)?;
+        self.address_only = address_only;
         self.b.set_srcloc(outer); // e.g. a call after the last of its arguments, on a later line
         if let (Some(want @ Ty::Ptr(w)), Ty::Ptr(_)) = (exp, &v.ty) {
             if **w == Ty::Void {
@@ -1919,7 +2031,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if !Self::is_place(inner) {
                     return err(e.pos, "`&` needs a variable, a field or an element");
                 }
+                self.address_only = true;
                 let p = self.place(inner)?;
+                self.address_only = false;
                 if self.term {
                     return Ok(V::never());
                 }

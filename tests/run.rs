@@ -38,8 +38,12 @@ fn build(src: &Path, dir: &Path, flags: &[&str]) -> PathBuf {
 
 // the program run by the JIT and as an .exe
 fn both(src: &Path, dir: &Path) -> [Output; 2] {
-    let exe = build(src, dir, &[]);
-    [output(command(Path::new(KOTO)).arg(src)), output(&mut command(&exe))]
+    both_with(src, dir, &[])
+}
+
+fn both_with(src: &Path, dir: &Path, flags: &[&str]) -> [Output; 2] {
+    let exe = build(src, dir, flags);
+    [output(command(Path::new(KOTO)).arg(src).args(flags)), output(&mut command(&exe))]
 }
 
 fn source(dir: &Path, name: &str, code: &str) -> PathBuf {
@@ -111,10 +115,14 @@ const ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 
 // Runs `code` both ways; it must end with `status` and this report on standard error.
 fn crash(test: &str, code: &str, status: i32, report: &str) {
+    crash_with(test, code, &[], status, report);
+}
+
+fn crash_with(test: &str, code: &str, flags: &[&str], status: i32, report: &str) {
     let d = dir(test);
     let src = source(&d, "t.k", code);
     let file = src.to_str().unwrap();
-    for (o, how) in both(&src, &d).iter().zip(["JIT", "exe"]) {
+    for (o, how) in both_with(&src, &d, flags).iter().zip(["JIT", "exe"]) {
         // the Rust runtime around the JIT adds its own line about a stack overflow
         let e: String = text(&o.stderr).replace(file, "t.k").lines().filter(|l| l.starts_with("koto:") || l.starts_with("  ")).map(|l| format!("{l}\n")).collect();
         assert_eq!(e, report, "{how}");
@@ -284,4 +292,174 @@ fn main() { print(f(10)); print(f(1000)); }
         assert!(text(&o.stderr).contains("koto: crashed: stack overflow\n  at f ("), "{}", text(&o.stderr));
         assert_eq!(o.status.code(), Some(0xC000_00FDu32 as i32));
     }
+}
+
+// ---------------------------------------------------------------- --debug
+
+// Each line of `cases` is run on its own as line 5 of a program, compiled with --debug
+// (every second one also without optimizing); it must stop there with this message.
+fn stops(test: &str, cases: &[(&str, &str)]) {
+    std::thread::scope(|s| {
+        for (k, (line, message)) in cases.iter().enumerate() {
+            s.spawn(move || {
+                let code = format!("\
+struct S {{ n: i32, a: [i32; 4], next: *S }}
+static table: [i32; 3] = [1, 2, 3];
+static mut grid: [[i16; 5]; 4];
+fn run(i: i32) {{
+    {line}
+}}
+fn main() {{
+    run(10);
+}}
+");
+                let flags: &[&str] = if k % 2 == 0 { &["--debug"] } else { &["--debug", "--opt=none"] };
+                let report = format!("koto: {message}\n  at run (t.k:5)\n  at main (t.k:8)\n");
+                crash_with(&format!("{test}_{k}"), &code, flags, 3, &report);
+            });
+        }
+    });
+}
+
+#[test]
+fn debug_arrays() {
+    stops("debug_arrays", &[
+        ("let mut a = [0; 10]; a[i] = 1;", "index 10 is out of bounds: the length is 10"),
+        ("let a = [0; 10]; print(a[i - 11]);", "index -1 is out of bounds: the length is 10"),
+        ("print(table[i]);", "index 10 is out of bounds: the length is 3"),
+        ("let a = [0u8; 4]; print(a[(i as u64) - 11]);", "index 18446744073709551615 is out of bounds: the length is 4"),
+        ("let a = [0u8; 4]; print(a[(i as u8) - 11]);", "index 255 is out of bounds: the length is 4"),
+        ("grid[i - 6][0] += 1;", "index 4 is out of bounds: the length is 4"),
+        ("grid[3][i - 5] = 1;", "index 5 is out of bounds: the length is 5"),
+        ("let s = S { .. }; print(s.a[i]);", "index 10 is out of bounds: the length is 4"),
+        ("let a = [0; 10]; let p = &a[i + 1];", "index 11 is out of bounds: the length is 10"),
+        ("let p = alloc::<S>(2); p[1].a[i] = 1;", "index 10 is out of bounds: the length is 4"),
+        // only the first of two is reported
+        ("let a = [0; 5]; print(a[i] + a[i + 1]);", "index 10 is out of bounds: the length is 5"),
+    ]);
+}
+
+#[test]
+fn debug_alloc_blocks() {
+    stops("debug_blocks", &[
+        ("let p = alloc::<f32>(10); p[i] = 1.0;", "index 10 is out of bounds: the length is 10"),
+        ("let p = alloc::<f32>(10); print(p[i - 11]);", "index -1 is out of bounds: the length is 10"),
+        ("let p = alloc::<f32>(10); print(p[1000000000]);", "index 1000000000 is out of bounds: the length is 10"),
+        ("let p = alloc::<f32>(10) + 7; print(p[3]);", "index 3 is out of bounds: the pointer is at element 7 of 10"),
+        ("let p = alloc::<f32>(10) + i; print(p[0]);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = alloc::<f32>(10) as *f32x8; print(hsum(p[1]));", "index 1 is out of bounds: the pointer is at byte 0 of 40"),
+        ("let p = alloc::<u8>(10) + 7; print((p as *u32)[0]);", "index 0 is out of bounds: the pointer is at byte 7 of 10"),
+        ("let p = alloc::<S>(10) + i; p.n = 1;", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = alloc::<S>(10) + i; print(&p.next.n);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = alloc::<S>(1); p.next = alloc::<S>(3); print(p.next[3].n);", "index 3 is out of bounds: the length is 3"),
+        ("let p = alloc::<f32>(10); let q = &p[11];", "index 11 is out of bounds: the length is 10"),
+        ("let p = alloc::<f32>(0); p[0] = 1.0;", "index 0 is out of bounds: the length is 0"),
+        ("let p = alloc::<i64>(1000000); p[1000000] = 1;", "index 1000000 is out of bounds: the length is 1000000"),
+        ("let p = alloc::<i32>(10); free(p); print(p[2]);", "index 2 of memory that was freed (it had 10 elements)"),
+        ("let p = alloc::<i32>(10); free(p); free(p);", "free of memory that was already freed"),
+        ("let p = alloc::<i32>(10); free(p + 1);", "free of a pointer that did not come from alloc"),
+    ]);
+}
+
+// what is correct must run as before, with the same output
+#[test]
+fn debug_does_not_stop_correct_programs() {
+    let d = dir("debug_correct");
+    let code = "\
+struct S { n: i32, a: [i32; 4], next: *S }
+static mut grid: [[i16; 5]; 4];
+fn last(from: *i32, to: *i32) -> i32 { let e = to; e[-1] }
+fn f() -> i64 {
+    let mut a = [1i32, 2, 3];
+    let n = 3;
+    print(last(&a[0], &a[n]));                          // the address after the last element
+    let p = alloc::<i32>(100);
+    for i in 0..100 { p[i] = i as i32; }
+    print(last(p, &p[100]));
+    print((p + 50)[-50] + (p + 50)[49]);                // from the middle of a block
+    let one = p - 1;
+    print(one[1] + one[100]);                           // numbered from 1
+    let big = alloc::<i64>(1000000);
+    let far = big - 500000;
+    far[1499999] = 7;
+    print(far[1499999] + big[0]);
+    let e = p + 100;
+    print(e as i64 - p as i64);
+    for i in 0..4 { for j in 0..5 { grid[i][j] = (i * 10 + j) as i16; } }
+    print(grid[n][4]);
+    let s = alloc::<S>(2);
+    s.next = s + 1;
+    s.next.a[n] = 5;
+    let q = &s.next.a[n];
+    print(q[0] + s[1].a[3]);
+    let m = 0;
+    let none = &s[2].a[m];                              // still only an address
+    let local = S { .. };
+    let l = &local;
+    print(l.a[n] + (&local.a[0])[3]);
+    let text = \"abc\";
+    print(text[2]);
+    let v = p as *f32x8;
+    let mut hot = 0;
+    for i in 0..12 { if any((v[i] as i32x8) > splat::<i32x8>(-1)) { hot += 1; } }
+    print(hot);
+    // blocks come and go, more than there is room for at once
+    let mut sum = 0;
+    for i in 0..800 {
+        let b = alloc::<i64>(12000000);
+        sum += b[11999999];                                 // zeroed, also when used again
+        b[11999999] = i;
+        b[0] = b[11999999];
+        sum += b[0];
+        free(b);
+    }
+    free(null as *i32);
+    free(p);
+    sum
+}
+fn main() { print(f()); }
+";
+    let src = source(&d, "t.k", code);
+    let want = both(&src, &d);
+    for flags in [&["--debug"][..], &["--debug", "--opt=none", "--verify"]] {
+        for (o, w) in both_with(&src, &d, flags).iter().zip(&want) {
+            assert_eq!(text(&o.stderr), "");
+            assert_eq!(text(&o.stdout), text(&w.stdout));
+            assert_eq!(o.status.code(), Some(0));
+        }
+    }
+    let lines = "3\n99\n99\n99\n7\n400\n34\n10\n0\n99\n12\n319600\n";
+    assert_eq!(text(&want[0].stdout), lines);
+}
+
+// inside an `inline fn`, a callback from C and a program without a console
+#[test]
+fn debug_callers() {
+    let d = dir("debug_callers");
+    let code = "\
+extern fn qsort(base: *i32, n: i64, size: i64, cmp: fn(*i32, *i32) -> i32);
+static rank: [i32; 4] = [3, 1, 0, 2];
+inline fn rank_of(k: i32) -> i32 {
+    rank[k]
+}
+extern fn compare(a: *i32, b: *i32) -> i32 {
+    rank_of(a[0]) - rank_of(b[0])
+}
+fn main() {
+    let v = alloc::<i32>(2);
+    v[0] = 1;
+    v[1] = 4;
+    qsort(v, 2, 4, compare);
+}
+";
+    let src = source(&d, "t.k", code);
+    let want = "koto: index 4 is out of bounds: the length is 4\n  at rank_of (t.k:4, inline in compare)\n  in ucrtbase.dll\n  at main (t.k:13)\n";
+    let of = |b: &[u8]| text(b).replace(src.to_str().unwrap(), "t.k");
+    for o in both_with(&src, &d, &["--debug"]) {
+        assert_eq!(of(&o.stderr), want);
+    }
+    let log = d.join("gui.log");
+    let exe = build(&src, &d, &["--debug", "--gui"]);
+    assert_eq!(output(command(&exe).env("KOTO_LOG", &log)).status.code(), Some(3));
+    assert_eq!(of(&std::fs::read(&log).unwrap()), want);
 }
