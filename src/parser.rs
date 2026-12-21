@@ -433,6 +433,7 @@ impl Parser {
             Tok::Str(s) => ExprKind::Str(s),
             Tok::True => ExprKind::Bool(true),
             Tok::False => ExprKind::Bool(false),
+            Tok::Null => ExprKind::Null,
             Tok::LParen => {
                 let e = self.expr(false)?;
                 self.expect(Tok::RParen)?;

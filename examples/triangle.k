@@ -58,7 +58,7 @@ struct DXGI_SWAP_CHAIN_DESC {
     OutputWindow: i64, Windowed: i32, SwapEffect: u32, Flags: u32,
 }
 struct D3D11_BUFFER_DESC { ByteWidth: u32, Usage: u32, BindFlags: u32, CPUAccessFlags: u32, MiscFlags: u32, StructureByteStride: u32 }
-struct D3D11_SUBRESOURCE_DATA { pSysMem: *Vertex, SysMemPitch: u32, SysMemSlicePitch: u32 }
+struct D3D11_SUBRESOURCE_DATA { pSysMem: *void, SysMemPitch: u32, SysMemSlicePitch: u32 }
 struct D3D11_INPUT_ELEMENT_DESC {
     SemanticName: *u8, SemanticIndex: u32, Format: u32, InputSlot: u32, AlignedByteOffset: u32,
     InputSlotClass: u32, InstanceDataStepRate: u32,
@@ -182,23 +182,22 @@ fn check(hr: i32, step: u32) {
     if hr < 0 { ExitProcess(step); }
 }
 
-fn release(p: *Unknown) {
-    if p as i64 != 0 {
-        p.v.Release(p);
-    }
+fn release(object: *void) {                         // any COM object starts like an Unknown
+    let p = object as *Unknown;
+    if p != null { p.v.Release(p); }
 }
 
 fn compile(source: *u8, model: *u8, step: u32) -> *Blob {
     // looked up by hand: the DLL is d3dcompiler_47.dll but its import library is d3dcompiler.lib
     let D3DCompile = GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")
         as fn(*u8, u64, *u8, i64, i64, *u8, *u8, u32, u32, **Blob, **Blob) -> i32;
-    if D3DCompile as i64 == 0 { ExitProcess(step); }
-    let mut code = 0 as *Blob;
-    let mut errors = 0 as *Blob;
-    let hr = D3DCompile(source, strlen(source) as u64, 0 as *u8, 0, 0, "main", model, 0, 0, &code, &errors);
-    if errors as i64 != 0 {
+    if D3DCompile == null { ExitProcess(step); }
+    let mut code: *Blob = null;
+    let mut errors: *Blob = null;
+    let hr = D3DCompile(source, strlen(source) as u64, null, 0, 0, "main", model, 0, 0, &code, &errors);
+    if errors != null {
         OutputDebugStringA(errors.v.GetBufferPointer(errors));
-        release(errors as *Unknown);
+        release(errors);
     }
     check(hr, step);
     code
@@ -206,7 +205,7 @@ fn compile(source: *u8, model: *u8, step: u32) -> *Blob {
 
 // the view of the swap chain's back buffer; made again whenever the buffers change size
 fn create_target() {
-    let mut buffer = 0 as *Unknown;
+    let mut buffer: *Unknown = null;
     check(swap.v.GetBuffer(swap, 0, &IID_ID3D11Texture2D, &buffer), 20);
     check(device.v.CreateRenderTargetView(device, buffer, 0, &target), 21);
     release(buffer);
@@ -219,11 +218,11 @@ fn init(hwnd: i64) {
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, OutputWindow: hwnd,
         Windowed: 1, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, ..
     };
-    let mut hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_HARDWARE, 0, 0, 0 as *u32, 0, D3D11_SDK_VERSION,
-                                               &desc, &swap, &device, 0 as *u32, &context);
+    let mut hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_HARDWARE, 0, 0, null, 0, D3D11_SDK_VERSION,
+                                               &desc, &swap, &device, null, &context);
     if hr < 0 {                                     // no usable GPU: Windows' software renderer
-        hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_WARP, 0, 0, 0 as *u32, 0, D3D11_SDK_VERSION,
-                                           &desc, &swap, &device, 0 as *u32, &context);
+        hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_WARP, 0, 0, null, 0, D3D11_SDK_VERSION,
+                                           &desc, &swap, &device, null, &context);
     }
     check(hr, 10);
     create_target();
@@ -233,8 +232,8 @@ fn init(hwnd: i64) {
     check(device.v.CreateVertexShader(device, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), 0, &vertex_shader), 13);
     check(device.v.CreatePixelShader(device, ps.v.GetBufferPointer(ps), ps.v.GetBufferSize(ps), 0, &pixel_shader), 14);
     check(device.v.CreateInputLayout(device, &layout_desc[0], 2, vs.v.GetBufferPointer(vs), vs.v.GetBufferSize(vs), &layout), 15);
-    release(vs as *Unknown);
-    release(ps as *Unknown);
+    release(vs);
+    release(ps);
 
     let bd = D3D11_BUFFER_DESC { ByteWidth: size_of::<[Vertex; 3]>(), Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_VERTEX_BUFFER, .. };
     let data = D3D11_SUBRESOURCE_DATA { pSysMem: &vertices[0], .. };
@@ -265,9 +264,9 @@ fn resize(w: i32, h: i32) {
     width = w;
     height = h;
     // nothing may refer to the old buffers
-    context.v.OMSetRenderTargets(context, 0, 0 as **Unknown, 0);
+    context.v.OMSetRenderTargets(context, 0, null, 0);
     release(target);
-    target = 0 as *Unknown;
+    target = null;
     check(swap.v.ResizeBuffers(swap, 0, w as u32, h as u32, 0, 0), 22);
     create_target();
 }
@@ -277,15 +276,15 @@ extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
         let w = lp as u16 as i32;
         let h = (lp >> 16) as u16 as i32;
         // the first WM_SIZE comes before the swap chain exists; minimized windows are 0 x 0
-        if swap as i64 != 0 && w > 0 && h > 0 {
+        if swap != null && w > 0 && h > 0 {
             resize(w, h);
             draw();
         }
         return 0;
     }
     if msg == WM_PAINT {
-        ValidateRect(hwnd, 0 as *RECT);
-        if swap as i64 != 0 { draw(); }
+        ValidateRect(hwnd, null);
+        if swap != null { draw(); }
         return 0;
     }
     if msg == WM_DESTROY {
@@ -296,7 +295,7 @@ extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
 }
 
 fn main() -> i64 {
-    let inst = GetModuleHandleA(0 as *u8);
+    let inst = GetModuleHandleA(null);
     let wc = WNDCLASSEXA {
         cbSize: size_of::<WNDCLASSEXA>(), lpfnWndProc: wndproc, hInstance: inst,
         hCursor: LoadCursorA(0, IDC_ARROW), lpszClassName: "koto_triangle", ..
@@ -321,8 +320,8 @@ fn main() -> i64 {
     release(pixel_shader);
     release(vertex_shader);
     release(target);
-    release(swap as *Unknown);
-    release(context as *Unknown);
-    release(device as *Unknown);
+    release(swap);
+    release(context);
+    release(device);
     msg.wParam as i64
 }

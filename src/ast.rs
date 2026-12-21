@@ -120,6 +120,7 @@ pub enum ExprKind {
     Int(i64, Option<String>, bool), // value, suffix, written in hex
     Float(f64, Option<String>),
     Bool(bool),
+    Null, // the zero address; its pointer type comes from the context
     Str(Vec<u8>),
     Var(String),
     Binary(BinOp, Box<Expr>, Box<Expr>),

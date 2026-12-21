@@ -41,6 +41,7 @@ pub enum Ty {
     F32,
     F64,
     Ptr(Box<Ty>),
+    Void, // only as `*void`: the address of something of unknown type
     Struct(usize),
     // SIMD vector: 4 or 8 lanes of 32 bits. Lowered to one 128-bit Cranelift
     // vector per 4 lanes (Cranelift's x64 backend has no 256-bit types, so an
@@ -236,6 +237,7 @@ impl Types {
 
     fn resolve(&self, t: &TypeAst) -> R<Ty> {
         Ok(match t {
+            TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
             TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve(inner)?)),
             TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), *n),
             TypeAst::Fn(ps, r) => {
@@ -258,6 +260,7 @@ impl Types {
                 "f32" => Ty::F32,
                 "f64" => Ty::F64,
                 "bool" => Ty::Bool,
+                "void" => return err(*pos, "`void` is only used as `*void` (a function that returns nothing has no `->`)"),
                 "f32x4" => Ty::Vec(Lane::F32, 4),
                 "f32x8" => Ty::Vec(Lane::F32, 8),
                 "i32x4" => Ty::Vec(Lane::I32, 4),
@@ -274,7 +277,7 @@ impl Types {
 
     fn size_align(&self, t: &Ty) -> (u32, u32) {
         match t {
-            Ty::Unit | Ty::Never => (0, 1),
+            Ty::Unit | Ty::Never | Ty::Void => (0, 1),
             Ty::Bool | Ty::U8 | Ty::I8 => (1, 1),
             Ty::I16 | Ty::U16 => (2, 2),
             Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
@@ -329,7 +332,7 @@ impl Types {
     fn nleaves(&self, t: &Ty) -> usize {
         match t {
             Ty::Struct(i) => self.structs[*i].nleaves,
-            Ty::Unit | Ty::Never => 0,
+            Ty::Unit | Ty::Never | Ty::Void => 0,
             Ty::Vec(_, n) => *n as usize / 4,
             Ty::Array(e, n) => self.nleaves(e) * *n as usize,
             _ => 1,
@@ -341,6 +344,7 @@ impl Types {
             Ty::Unit => "()".into(),
             Ty::Never => "!".into(),
             Ty::Bool => "bool".into(),
+            Ty::Void => "void".into(),
             Ty::I8 => "i8".into(),
             Ty::I16 => "i16".into(),
             Ty::U8 => "u8".into(),
@@ -914,7 +918,8 @@ impl StaticImage<'_> {
                 self.relocs = true;
                 Ok(())
             }
-            (ExprKind::Str(s), Ty::Ptr(t)) if **t == Ty::U8 => {
+            (ExprKind::Null, Ty::Ptr(_) | Ty::FnPtr(..)) => Ok(()), // the bytes are zero already
+            (ExprKind::Str(s), Ty::Ptr(t)) if matches!(**t, Ty::U8 | Ty::Void) => {
                 let id = string_data(self.module, s);
                 let gv = self.module.declare_data_in_data(id, self.desc);
                 self.desc.write_data_addr(off, gv, 0);
@@ -972,7 +977,7 @@ impl StaticImage<'_> {
     }
 
     fn not_constant<T>(&self, e: &Expr, ty: &Ty) -> R<T> {
-        err(e.pos, format!("a static needs a constant `{}` here: literals, consts, integer `+ - * & | ^ <<`, `size_of`, structs, arrays, strings and `extern fn` names (set anything else in `main`)", self.types.show(ty)))
+        err(e.pos, format!("a static needs a constant `{}` here: literals, consts, integer `+ - * & | ^ <<`, `size_of`, structs, arrays, strings, `null` and `extern fn` names (set anything else in `main`)", self.types.show(ty)))
     }
 
     fn float(&mut self, e: &Expr, ty: &Ty) -> R<f64> {
@@ -1497,6 +1502,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return err(base.pos, format!("only pointers and arrays can be indexed, found `{}`", self.show(&p.ty)));
                 };
                 let elem = (**elem).clone();
+                self.sized(&elem, base.pos)?;
                 let i = self.expr(idx, Some(&Ty::I64))?;
                 if self.term {
                     return Ok(None);
@@ -1633,7 +1639,19 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // ---- expressions
 
+    // `exp` is the type the context wants, if known: it types literals, and any `*T` becomes
+    // `*void` where that is wanted (the one implicit conversion; the address is unchanged)
     fn expr(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
+        let mut v = self.expr_as_written(e, exp)?;
+        if let (Some(want @ Ty::Ptr(w)), Ty::Ptr(_)) = (exp, &v.ty) {
+            if **w == Ty::Void {
+                v.ty = want.clone();
+            }
+        }
+        Ok(v)
+    }
+
+    fn expr_as_written(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
         if Self::is_place(e) {
             let p = self.place(e)?;
             if self.term {
@@ -1667,6 +1685,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(V::one(Ty::Ptr(Box::new(Ty::U8)), p))
             }
             ExprKind::Bool(bv) => Ok(V::one(Ty::Bool, self.b.ins().iconst(types::I8, *bv as i64))),
+            ExprKind::Null => match exp {
+                Some(t @ (Ty::Ptr(_) | Ty::FnPtr(..))) => Ok(V::one(t.clone(), self.b.ins().iconst(types::I64, 0))),
+                Some(t) => err(e.pos, format!("`null` is a pointer, but `{}` is needed here", self.show(t))),
+                None => err(e.pos, "the pointer type of `null` is not known here (write `null as *T`, or give the variable a type)"),
+            },
             ExprKind::Var(_) | ExprKind::Index(..) => unreachable!(),
             ExprKind::Field(base, fname) => {
                 // field of a non-place value, e.g. `make_vec().x` or `(lp as *CREATESTRUCT).x`
@@ -1755,7 +1778,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, exp, e.pos),
             ExprKind::Cast(inner, t) => {
                 let to = self.types.resolve(t)?;
-                let v = val!(self, inner, None);
+                let v = val!(self, inner, if matches!(inner.kind, ExprKind::Null) { Some(&to) } else { None });
                 self.cast(v, to, e.pos)
             }
             ExprKind::StructLit { name, fields, rest } => {
@@ -1798,6 +1821,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(self.c_call(Callee::Indirect(sig, f.vals[0]), &abi, argv, r))
             }
         }
+    }
+
+    // what `p[i]` and `p + i` step over must have a size
+    fn sized(&self, elem: &Ty, pos: Pos) -> R<()> {
+        if *elem == Ty::Void {
+            return err(pos, "a `*void` has no elements: convert it first (`p as *T`)");
+        }
+        Ok(())
     }
 
     // append the leaves of an all-zero value of type `ty` (one zero constant per machine type)
@@ -1905,7 +1936,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     fn is_untyped_literal(e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Int(_, None, _) | ExprKind::Float(_, None) => true,
+            ExprKind::Int(_, None, _) | ExprKind::Float(_, None) | ExprKind::Null => true,
             ExprKind::Unary(UnOp::Neg, x) => Self::is_untyped_literal(x),
             _ => false,
         }
@@ -1934,8 +1965,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(V::one(Ty::Bool, self.b.block_params(merge)[0]));
         }
         let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        // in `p + 1` where a `*void` is wanted, p keeps its own type: the 1 is scaled by it
+        let exp = exp.filter(|t| !matches!(t, Ty::Ptr(_)));
         // literal typing: `x * 2.0` gives the literal x's type, whichever side it is on
-        let (lv, rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
+        let (mut lv, rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
             let rv = val!(self, r, if arith { exp } else { None });
             let lv = val!(self, l, Some(&rv.ty));
             (lv, rv)
@@ -1944,12 +1977,19 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let rv = val!(self, r, Some(&lv.ty));
             (lv, rv)
         };
+        // comparing any pointer with a `*void` compares the addresses
+        if let (false, Ty::Ptr(_), Ty::Ptr(t)) = (arith, &lv.ty, &rv.ty) {
+            if **t == Ty::Void {
+                lv.ty = rv.ty.clone();
+            }
+        }
         self.binop_values(op, lv, rv, pos)
     }
 
     fn binop_values(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
         // pointer offset: `p + i` is the address of p[i] (i scaled by the element size)
         if let (Ty::Ptr(elem), BinOp::Add | BinOp::Sub, true) = (&lv.ty, op, rv.ty.is_int()) {
+            self.sized(elem, pos)?;
             let i = self.widen(&rv.ty, rv.vals[0]);
             let (size, _) = self.types.size_align(elem);
             let bytes = self.b.ins().imul_imm_s(i, size as i64);
@@ -2757,7 +2797,7 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
 fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => {}
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
             walk_expr(l, f);
             walk_expr(r, f);
@@ -2813,7 +2853,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
 
 fn expr_has_return(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Var(_) => false,
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => false,
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
         ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => args.iter().any(expr_has_return),
