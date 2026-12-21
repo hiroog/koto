@@ -73,7 +73,7 @@ fn main() {
 
     let mut s = Shape::Circle(Vec2 { x: 1.0, y: 2.0 }, 2.0);
     move_right(&s, 0.5);
-    match s { Shape::Circle(at, r) => print("{} {} {}", at.x, at.y, r), _ => {} }           //= 1.5 2 2
+    if let Shape::Circle(at, r) = s { print("{} {} {}", at.x, at.y, r); }                  //= 1.5 2 2
     print("{} {} {} {}", area(s), area(screen), area(Shape::Path(corners[..])), area(Shape::Empty));        //= 12 12 3 0
 
     for c in "a1 _+"[0..5] { print(kind(c)); }

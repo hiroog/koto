@@ -1,7 +1,9 @@
-// `Option<T>`: a value, or none. `let .. else`: names for what is in a pattern, or a way out.
+// `Option<T>`: a value, or none. `Result<T, E>`: a value, or an error. `?` hands a failure on to the caller.
+// `let .. else`, `if let`, `while let`: names for what is in one pattern, and what to do for all others.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
 
-// Every program has  enum Option<T> { None, Some(T) }  and can write `Some(x)` and `None`.
+// Every program has  enum Option<T> { None, Some(T) }  and  enum Result<T, E> { Ok(T), Err(E) }
+// and can write `Some(x)`, `None`, `Ok(x)` and `Err(e)`.
 fn position(s: [u8], c: u8) -> Option<i64> {
     for x in s, i in 0.. { if x == c { return Some(i); } }
     None
@@ -17,34 +19,45 @@ fn number(s: [u8]) -> Option<i64> {
     Some(n)
 }
 
-// The names in the pattern can be used after the `let`; the `else` must leave.
+// `x?` is the value in `x`; if there is none, the function returns `None`.
 fn area(s: [u8]) -> Option<i64> {
-    let Some(at) = position(s, 'x') else { return None; };
-    let Some(w) = number(s[0..at]) else { return None; };
-    let Some(h) = number(s[at + 1..s.len]) else { return None; };
-    Some(w * h)
+    let at = position(s, 'x')?;
+    Some(number(s[0..at])? * number(s[at + 1..s.len])?)
 }
 
-// An enum of one's own with types as parameters. For every list of types there is one enum.
-enum Result<T, E> { Ok(T), Err(E) }
+// The same with the reason for a failure: `?` returns the `Err` as it is.
 enum Fault { Empty, NoDigit(u8) }
 
-fn digit(s: [u8]) -> Result<i32, Fault> {
-    if s.len == 0 { return Result::Err(Fault::Empty); }
-    match s[0] {
-        '0'..='9' => Result::Ok((s[0] - '0') as i32),
-        _ => Result::Err(Fault::NoDigit(s[0])),
-    }
+fn digit(c: u8) -> Result<i64, Fault> {
+    match c { '0'..='9' => Ok((c - '0') as i64), _ => Err(Fault::NoDigit(c)) }
+}
+
+fn digits(s: [u8]) -> Result<i64, Fault> {
+    if s.len == 0 { return Err(Fault::Empty); }
+    let mut sum = 0;
+    for c in s { sum += digit(c)?; }
+    Ok(sum)
 }
 
 fn report(s: [u8]) {
-    match digit(s) {
-        Result::Ok(n) => print("digit {}", n),
-        Result::Err(Fault::Empty) => print("nothing there"),
-        Result::Err(Fault::NoDigit(c)) => print("character {} is no digit", c),
+    match digits(s) {
+        Ok(n) => print("the sum of the digits is {}", n),
+        Err(Fault::Empty) => print("nothing there"),
+        Err(Fault::NoDigit(c)) => print("character {} is no digit", c),
     }
 }
 
+// Only success or an error: `()` stands for no value.
+fn check(all: [[u8]]) -> Result<(), Fault> {
+    for s in all { digits(s)?; }
+    Ok(())
+}
+
+// `-> !`: a function that does not return. It can end an `else` or an arm.
+extern fn exit(code: i32) -> !;
+fn stop(why: [u8]) -> ! { print("stopped: {}", why); exit(0) }
+
+// An enum of one's own with types as parameters. For every list of types there is one enum.
 // A list is an enum that points to itself.
 enum List<T> { End, Item(T, *List<T>) }
 
@@ -57,7 +70,8 @@ fn before(x: i32, rest: *List<i32>) -> *List<i32> {
 struct Settings { width: Option<i32>, height: Option<i32> }
 static mut last: Option<i64>;                       // zeros: None
 
-fn or(x: Option<i32>, other: i32) -> i32 { match x { Some(n) => n, None => other } }
+fn or(x: Option<i32>, other: i32) -> i32 { if let Some(n) = x { n } else { other } }
+// The names in the pattern can be used after the `let`; the `else` must leave.
 fn last_or(other: i64) -> i64 {
     let Some(n) = last else { return other; };
     n
@@ -75,9 +89,10 @@ fn main() {
     //= 640x: no size
     //= 640: no size
 
-    report("7");                                    //= digit 7
+    report("127");                                  //= the sum of the digits is 10
     report("x");                                    //= character 120 is no digit
     report("");                                     //= nothing there
+    if let Ok(()) = check(sizes[..]) { print("only digits"); } else { print("not only digits"); }           //= not only digits
 
     // The type of `None` comes from where it is used; that of `Some(x)` also from x.
     let mut best = Some(2.5);
@@ -101,8 +116,7 @@ fn main() {
 
     let end: List<i32> = List::End;
     let mut l = before(1, before(2, before(3, &end)));
-    loop {
-        let List::Item(x, rest) = l else { break; };
+    while let List::Item(x, rest) = l {
         print("item {}", x);
         l = rest;
     }
@@ -110,4 +124,7 @@ fn main() {
     //= item 2
     //= item 3
     print("{} {} {}", size_of::<Option<u8>>(), size_of::<Option<i64>>(), size_of::<Option<[u8]>>());        //= 2 16 24
+
+    let Some(n) = number("4x") else { stop("4x is no number"); };   //= stopped: 4x is no number
+    print(n);                                       // not reached
 }

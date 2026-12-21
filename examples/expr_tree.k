@@ -16,9 +16,11 @@ fn node(e: Expr) -> *Expr {
     p
 }
 
-// ---- parser: one function per level
+// ---- parser: one function per level. An `Err` says where the text is wrong, and `?` hands it on.
 
 struct Parser { text: *u8, at: i64 }
+
+enum Fault { NoValue(i64), NoBracket(i64), Rest(i64) }     // the place in the text
 
 // the next character that is not a space (0 at the end)
 fn peek(p: *Parser) -> u8 {
@@ -26,45 +28,45 @@ fn peek(p: *Parser) -> u8 {
     p.text[p.at]
 }
 
-fn sum(p: *Parser) -> *Expr {
-    let mut left = product(p);
+fn sum(p: *Parser) -> Result<*Expr, Fault> {
+    let mut left = product(p)?;
     loop {
         let op = match peek(p) {
             '+' => Op::Add,
             '-' => Op::Sub,
-            _ => return left,
+            _ => return Ok(left),
         };
         p.at += 1;
-        left = node(Expr::Binary(op, left, product(p)));
+        left = node(Expr::Binary(op, left, product(p)?));
     }
 }
 
-fn product(p: *Parser) -> *Expr {
-    let mut left = factor(p);
+fn product(p: *Parser) -> Result<*Expr, Fault> {
+    let mut left = factor(p)?;
     loop {
         let op = match peek(p) {
             '*' => Op::Mul,
             '/' => Op::Div,
-            _ => return left,
+            _ => return Ok(left),
         };
         p.at += 1;
-        left = node(Expr::Binary(op, left, factor(p)));
+        left = node(Expr::Binary(op, left, factor(p)?));
     }
 }
 
-fn factor(p: *Parser) -> *Expr {
-    let c = peek(p);
-    if c >= '0' && c <= '9' { return number(p); }
-    p.at += 1;
-    match c {
-        '-' => node(Expr::Neg(factor(p))),
+fn factor(p: *Parser) -> Result<*Expr, Fault> {
+    match peek(p) {
+        '0'..='9' => Ok(number(p)),
+        'x' => { p.at += 1; Ok(node(Expr::X)) }
+        '-' => { p.at += 1; Ok(node(Expr::Neg(factor(p)?))) }
         '(' => {
-            let e = sum(p);
-            peek(p);
             p.at += 1;
-            e
+            let e = sum(p)?;
+            if peek(p) != ')' { return Err(Fault::NoBracket(p.at)); }
+            p.at += 1;
+            Ok(e)
         }
-        _ => node(Expr::X),
+        _ => Err(Fault::NoValue(p.at)),
     }
 }
 
@@ -79,9 +81,19 @@ fn number(p: *Parser) -> *Expr {
     }
 }
 
-fn parse(text: *u8) -> *Expr {
+fn parse(text: *u8) -> Result<*Expr, Fault> {
     let mut p = Parser { text: text, at: 0 };
-    sum(&p)
+    let e = sum(&p)?;
+    if peek(&p) == 0 { Ok(e) } else { Err(Fault::Rest(p.at)) }
+}
+
+fn simplified(text: *u8) {
+    match parse(text) {
+        Ok(e) => show(simplify(e), 0),
+        Err(Fault::NoValue(at)) => print("{}: a value is missing at {}", text, at),
+        Err(Fault::NoBracket(at)) => print("{}: a `)` is missing at {}", text, at),
+        Err(Fault::Rest(at)) => print("{}: more text at {}", text, at),
+    }
 }
 
 // ---- what is done with the tree
@@ -139,7 +151,7 @@ fn show(e: *Expr, depth: i64) {
 }
 
 fn main() {
-    let e = parse("2 * (3 + x) - -4 / 8");
+    let Ok(e) = parse("2 * (3 + x) - -4 / 8") else { return; };
     show(e, 0);
     //= sub
     //=   mul
@@ -154,10 +166,13 @@ fn main() {
     print(eval(e, 0.0));                            //= 6.5
     print(eval(e, 10.0));                           //= 26.5
 
-    show(simplify(parse("(3 - 2) * x + (4 - 2 * 2)")), 0);          //= x
-    show(simplify(parse("-(-x / 1)")), 0);                          //= x
-    show(simplify(parse("x / (1 + 1)")), 0);
+    simplified("(3 - 2) * x + (4 - 2 * 2)");        //= x
+    simplified("-(-x / 1)");                        //= x
+    simplified("x / (1 + 1)");
     //= div
     //=   x
     //=   2
+    simplified("2 * (3 + ) - 1");                   //= 2 * (3 + ) - 1: a value is missing at 9
+    simplified("2 * (3 + x");                       //= 2 * (3 + x: a `)` is missing at 10
+    simplified("2 3");                              //= 2 3: more text at 2
 }

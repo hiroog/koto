@@ -587,13 +587,14 @@ impl FnCx<'_, '_> {
         let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, good as i64);
         self.b.ins().brif(c, go, &[], out, &[]);
         self.enter(out);
-        let v = if result {
-            let e = self.value_in(&place, (bad, 0));
-            self.read(&e).vals
+        let Ty::Enum(i, _) = *place.ty() else { unreachable!("an enum") };
+        let v = if result && types.info(i).slots == types.info(*r).slots {
+            // the registers of an `Err` are the same in both types
+            V { ty: to.clone(), vals: self.read(&place).vals }
         } else {
-            Vec::new()
+            let e = if result { let e = self.value_in(&place, (bad, 0)); self.read(&e).vals } else { Vec::new() };
+            self.pack(*r, bad, &types.variant_leaves(&types.info(*r).variants[bad]), &e)
         };
-        let v = self.pack(*r, bad, &types.variant_leaves(&types.info(*r).variants[bad]), &v);
         self.leave(&v);
         self.enter(go);
         let v = self.value_in(&place, (good, 0));
