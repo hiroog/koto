@@ -13,19 +13,17 @@ extern fn fclose(f: *void) -> i32;
 extern fn _fseeki64(f: *void, at: i64, from: i32) -> i32;
 extern fn _ftelli64(f: *void) -> i64;
 
-enum File { Missing, Text([u8]) }
-
-// All of a file, with a NUL after it: `alloc` gives zeros. `free(text.ptr)` when done.
-fn read_file(path: *u8) -> File {
+// All of a file, or None if it cannot be opened. There is a NUL after it: `alloc` gives zeros. `free(text.ptr)` when done.
+fn read_file(path: *u8) -> Option<[u8]> {
     let f = fopen(path, "rb");
-    if f == null { return File::Missing; }
+    if f == null { return None; }
     _fseeki64(f, 0, 2);
     let size = max(_ftelli64(f), 0);
     _fseeki64(f, 0, 0);
     let text = alloc::<u8>(size + 1);
     let got = fread(text, 1, size, f);
     fclose(f);
-    File::Text(text[0..got])
+    Some(text[0..got])
 }
 
 struct Counts { tokens: i64, names: Names, of: Vec<i64> }      // of[k]: how often name k occurs
@@ -63,12 +61,14 @@ fn main() -> i64 {
     for a in args() { paths.push(a.ptr); }
     if paths.len == 0 { paths.push("examples/tokens.k"); }
     for path in paths {
-        match read_file(path) {
-            File::Text(s) => count(&n, s),      // the names point into the text, so it is not freed
-            File::Missing => { print("cannot read {}", path); return 1; }
-        }
+        let Some(s) = read_file(path) else { print("cannot read {}", path); return 1; };
+        count(&n, s);                   // the names point into the text, so it is not freed
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 992 tokens, 57 different names
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 990 tokens, 57 different names
+    match find(&n.names, "print") {
+        Some(k) => print("`print` occurs {} times", n.of[k]),                   //= `print` occurs 6 times
+        None => print("no `print`"),
+    }
     show(&n, 5);
     //=    31 Token
     //=    28 l

@@ -104,15 +104,11 @@ fn count(tokens: [Token]) -> Count {
 // This looks at the tokens around one, so it needs all of them.
 fn functions(tokens: [Token]) {
     for i in 1..tokens.len - 1 {
-        match tokens[i] {
-            Token::Name(name) => match tokens[i + 1] {
-                Token::Sign('(') => match tokens[i - 1] {
-                    Token::Key(Word::Fn) => print("fn {}", name),
-                    _ => print("  calls {}", name),
-                },
-                _ => {}
-            },
-            _ => {}
+        let Token::Name(name) = tokens[i] else { continue; };
+        let Token::Sign('(') = tokens[i + 1] else { continue; };
+        match tokens[i - 1] {
+            Token::Key(Word::Fn) => print("fn {}", name),
+            _ => print("  calls {}", name),
         }
     }
 }

@@ -42,18 +42,32 @@ fn grow(m: *Names) {
     }
 }
 
+// The place in `slots` of a name, or of the 0 where it belongs. There must be a 0.
+inline fn place_of(m: *Names, text: [u8], h: u64) -> i64 {
+    let last = m.slots.len - 1;
+    let mut at = h as i64 & last;
+    while m.slots[at] != 0 {
+        let k = m.slots[at] as i64 - 1;
+        if m.all[k].hash == h && m.all[k].text == text { return at; }
+        at = (at + 1) & last;
+    }
+    at
+}
+
+// The number of a name, if it is there.
+fn find(m: *Names, text: [u8]) -> Option<i64> {
+    if m.slots.len == 0 { return None; }
+    let slot = m.slots[place_of(m, text, hash(text))];
+    if slot == 0 { None } else { Some(slot as i64 - 1) }
+}
+
 // The number of a name; a new one gets the next number. The text is not copied.
 fn number_of(m: *Names, text: [u8]) -> i64 {
     // at most 3/4 full, so there is always a 0 to find
     if m.all.len * 4 >= m.slots.len * 3 { grow(m); }
     let h = hash(text);
-    let last = m.slots.len - 1;
-    let mut at = h as i64 & last;
-    while m.slots[at] != 0 {
-        let k = m.slots[at] as i64 - 1;
-        if m.all[k].hash == h && m.all[k].text == text { return k; }
-        at = (at + 1) & last;
-    }
+    let at = place_of(m, text, h);
+    if m.slots[at] != 0 { return m.slots[at] as i64 - 1; }
     m.all.push(Name { text: text, hash: h });
     m.slots[at] = m.all.len as u32;
     m.all.len - 1
