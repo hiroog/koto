@@ -461,6 +461,7 @@ impl FnCx<'_, '_> {
             idx: f.idx,
             open: false,
             type_args,
+            used: String::new(),
             inline: f.inline,
             has_return: block_has_return(&def.body),
             id: f.id,
@@ -468,10 +469,18 @@ impl FnCx<'_, '_> {
             ret: Ty::Unit,
             cabi: None,
         };
-        let known = |t: &TypeAst| types.resolve_in(t, &info.type_args).map_err(|e| used_at(e, &info, self.prog, pos));
+        let at = used_at(&info, self.prog, pos);
+        let known = |t: &TypeAst| types.resolve_in(t, &info.type_args).map_err(|e| CompileError { msg: e.msg + &at, ..e });
         let params = def.params.iter().map(|p| known(&p.ty)).collect::<R<_>>()?;
         let ret = def.ret.as_ref().map_or(Ok(Ty::Unit), known)?;
         (info.params, info.ret) = (params, ret);
+        if !f.inline {
+            let sig = types.koto_sig(self.module, &info.params, &info.ret);
+            info.id = declare_fn(self.module, &info.name, &sig);
+            // the way to the first use, up to a few steps
+            let outer = self.inline_stack.iter().rev().map(|&(f, pos)| used_at(f, self.prog, pos)).collect::<String>() + self.used;
+            info.used = (at + &outer).split_inclusive('\n').take(5).collect::<String>().trim_end().to_string();
+        }
         let info = &*Box::leak(Box::new(info));
         self.made.borrow_mut().push(info);
         Ok(info)

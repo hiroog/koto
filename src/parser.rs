@@ -384,9 +384,6 @@ impl Parser {
         let inline = self.eat(&Tok::Inline);
         self.expect(Tok::Fn)?;
         let name = self.new_name()?;
-        if !inline {
-            self.no_types("a function without `inline`")?;
-        }
         let types = self.type_params()?;
         self.expect(Tok::LParen)?;
         let mut params = Vec::new();

@@ -1548,10 +1548,12 @@ fn main() {
 fn functions_with_types() {
     let want = "3\n7\n9\n1.5\n5\n4\nab 1\n0.5\n20\n-1\n3\n0\n1\n2.5\n2\n2\nbad\n42\n0\n0\n4\n4\n4\nthree\n";
     let d = dir("functions_with_types");
-    let src = source(&d, "inline.k", FUNCTIONS);
-    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
-        for o in both_with(&src, &d, flags) {
-            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.to_string(), String::new()));
+    for (name, code) in [("inline.k", FUNCTIONS.to_string()), ("plain.k", FUNCTIONS.replace("inline fn", "fn"))] {
+        let src = source(&d, name, &code);
+        for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+            for o in both_with(&src, &d, flags) {
+                assert_eq!((text(&o.stdout), text(&o.stderr)), (want.to_string(), String::new()), "{name}");
+            }
         }
     }
     // the same machine code as with the types written by hand
@@ -1559,6 +1561,34 @@ fn functions_with_types() {
     let body = "{ if let Some(n) = x { n } else { other } }";
     let made = machine_code(&d, "made.k", &code(&format!("inline fn or<T>(x: Option<T>, other: T) -> T {body}")));
     assert_eq!(made, machine_code(&d, "by_hand.k", &code(&format!("inline fn or(x: Option<i32>, other: i32) -> i32 {body}"))));
+    // a plain one is a function of its own, one for each list of types (those that are made
+    // come after the others, so by hand it is written last)
+    let code = |or: &str| format!("fn main() {{ print(or(Some(1i32), 0) + or(None, 5)); }}\n{or}");
+    let made = machine_code(&d, "made2.k", &code(&format!("fn or<T>(x: Option<T>, other: T) -> T {body}")));
+    let made: Vec<String> = made.iter().map(|l| l.replace("or<i32>", "or")).collect();
+    assert_eq!(made, machine_code(&d, "by_hand2.k", &code(&format!("fn or(x: Option<i32>, other: i32) -> i32 {body}"))));
+}
+
+// functions made for types that call themselves and each other, and their names in a crash
+#[test]
+fn functions_with_types_call_each_other() {
+    numbers(
+        "types_mutual",
+        "fn even<T>(x: T, n: i32) -> bool { if n == 0 { true } else { odd(x, n - 1) } }
+         fn odd<T>(x: T, n: i32) -> bool { if n == 0 { false } else { even(x, n - 1) } }
+         fn count<T>(x: T, n: i32) -> i64 { if n == 0 { size_of::<T>() } else { count(x, n - 1) + 1 } }
+         fn main() { print(count(1.5, 3)); print(count(1u8, 2)); print(even(1, 0)); print(odd::<u8>(1, 0)); }",
+        "11 3 1 0",
+    );
+    let d = dir("functions_with_types_call_each_other");
+    let src = source(&d, "crash.k", "fn at<T>(p: *T,\n i: i64) -> T {\n p[i] }\nfn g<T>(x: T, n: i32) -> T { if n == 0 {\n return at(null as *T, 0); }\n g(x, n - 1) }\nfn main() { let k = 3; at(&k, 0);\n g(2.5, 2); }");
+    for o in both_with(&src, &d, &[]) {
+        let e = text(&o.stderr);
+        let mut rest = e.as_str();
+        for part in ["at at<f64> (", "crash.k:3)", "at g<f64> (", "crash.k:5)", "at g<f64> (", "crash.k:6)", "at main (", "crash.k:8)"] {
+            rest = &rest[rest.find(part).unwrap_or_else(|| panic!("no `{part}`: {e}")) + part.len()..];
+        }
+    }
 }
 
 #[test]
@@ -1578,6 +1608,9 @@ fn function_type_errors() {
         ("inline fn z<T>(x: T) -> i32 { z(&x) } fn main() { z(1); }", &["`inline fn z` calls itself"]),
         ("inline fn z<T>(x: *T) { } fn g(x: *void) { z(x); } fn main() { }", &["argument of `z`: expected `*T`, found `*void`"]),
         ("inline fn z<T, T>(x: T) { } fn main() { }", &["`T` is there twice"]),
+        ("fn f<T>(x: T) { f(&x); } fn main() { f(1); }", &["`f<T>` leads to types inside types without end", "\n  in `f<***"]),
+        ("fn add<T>(x: T) -> T { x + 1 } fn g<T>(x: T) -> T { add(x) }\nfn main() { g(true); }", &["`bool` vs `i64`", "in `add<bool>`, used at ", "error.k:2\n  in `g<bool>`, used at ", "error.k:3\n"]),
+        ("fn z<T>(x: T) { bar(x); } fn main() { }", &["error.k:2:17: error: unknown name `bar`"]),
         ("fn g(x: i32) { } fn main() { g::<i32>(1); }", &["`g` takes no type argument"]),
         ("fn main() { let x = size_of::<i32, i32>(); }", &["`size_of` takes one type at most, 2 given"]),
         ("extern fn f<T>(x: T) { } fn main() { }", &["an `extern fn` cannot have types as parameters"]),

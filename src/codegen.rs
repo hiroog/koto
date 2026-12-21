@@ -875,6 +875,18 @@ impl Types {
         }
     }
 
+    // Signature of a koto function. They use the `tail` convention: many return registers,
+    // so small structs (e.g. a Vec3) come back in registers, not memory.
+    fn koto_sig(&self, module: &dyn Module, params: &[Ty], ret: &Ty) -> ir::Signature {
+        let mut sig = module.make_signature();
+        sig.call_conv = CallConv::Tail;
+        for p in params {
+            sig.params.extend(self.leaf_list(p).into_iter().map(|(_, t)| AbiParam::new(t)));
+        }
+        sig.returns.extend(self.leaf_list(ret).into_iter().map(|(_, t)| AbiParam::new(t)));
+        sig
+    }
+
     // Signature of a function with the platform C calling convention, and how each koto
     // value maps onto it. Structs by value follow the Win64 rules: a struct of exactly
     // 1, 2, 4 or 8 bytes travels as one integer register (argument or return value);
@@ -988,6 +1000,7 @@ struct FnInfo {
     // function is made of it (see `instance_of_fn`), and `type_args` says what they are.
     open: bool,
     type_args: Vec<(String, Option<Ty>)>,
+    used: String, // of one that was made: where, to be added to an error in it
     inline: bool,
     has_return: bool,
     id: FuncId,
@@ -1167,6 +1180,11 @@ struct Lowered {
     debug: DataId,
 }
 
+// Symbol names are prefixed so they never clash with C/OS symbols (e.g. the C `main`).
+fn declare_fn(module: &mut dyn Module, name: &str, sig: &ir::Signature) -> FuncId {
+    module.declare_function(&format!("koto_fn_{name}"), Linkage::Local, sig).unwrap()
+}
+
 // Declare and define every function of the program in `module` (JIT or object file).
 // With `c_entry`, also define the C `main(argc, argv) -> i32` that the C runtime calls.
 fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entry: bool) -> R<Lowered> {
@@ -1221,7 +1239,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 return err(f.pos, "`main` cannot have types as parameters");
             }
             let (idx, id) = (fns.len(), FuncId::from_u32(u32::MAX));
-            fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: true, type_args: Vec::new(), inline: f.inline, has_return: false, id, params: Vec::new(), ret: Ty::Unit, cabi: None });
+            fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: true, type_args: Vec::new(), used: String::new(), inline: f.inline, has_return: false, id, params: Vec::new(), ret: Ty::Unit, cabi: None });
             sigs.push(module.make_signature());
             continue;
         }
@@ -1240,34 +1258,23 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             cabi = Some(abi);
             sig
         } else {
-            let mut sig = module.make_signature();
-            // internal functions use the `tail` convention: many return registers,
-            // so small structs (e.g. a Vec3) come back in registers, not memory.
-            if f.name != "main" {
-                sig.call_conv = CallConv::Tail;
-            }
-            for p in &params {
-                for (_, t) in types.leaf_list(p) {
-                    sig.params.push(AbiParam::new(t));
-                }
-            }
-            for (_, t) in types.leaf_list(&ret) {
-                sig.returns.push(AbiParam::new(t));
+            let mut sig = types.koto_sig(module, &params, &ret);
+            if f.name == "main" {
+                sig.call_conv = module.make_signature().call_conv;
             }
             sig
         };
-        // symbol names are prefixed so they never clash with C/OS symbols (e.g. the C `main`)
         // an inline fn is never called, so it gets no symbol (an undefined one would fail to link)
         let id = if f.inline {
             FuncId::from_u32(u32::MAX)
         } else {
-            module.declare_function(&format!("koto_fn_{}", f.name), Linkage::Local, &sig).unwrap()
+            declare_fn(module, &f.name, &sig)
         };
         if f.inline && f.name == "main" {
             return err(f.pos, "`main` cannot be `inline`");
         }
         let idx = fns.len();
-        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
         sigs.push(sig);
     }
     // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
@@ -1282,7 +1289,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         };
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
-        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
     }
     if let Some(c) = prog.consts.iter().find(|c| fns.contains_key(&c.name)) {
         return err(c.pos, format!("`{}` defined twice", c.name));
@@ -1303,13 +1310,29 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut code_bytes = 0;
     let mut num_fns = 0;
     let mut codes: Vec<Code> = Vec::new();
-    let mut has_code: HashMap<usize, usize> = HashMap::new(); // index in prog.fns -> index in codes
+    // Index in prog.fns -> index in codes. Of those with types as parameters, `made_code` has
+    // the name and the index in codes of each that was made.
+    let mut has_code: HashMap<usize, usize> = HashMap::new();
+    let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
     let mut expanded: HashSet<usize> = HashSet::new();
     let made: RefCell<Vec<&'static FnInfo>> = RefCell::default();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
     order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
-    for (f, sig) in order {
-        let info = &fns[&f.name];
+    let mut order = order.into_iter();
+    let mut done = 0; // of `made`
+    loop {
+        // first those that are written; they and the ones made for them add to `made`
+        let (f, sig, info): (&FnDef, ir::Signature, &FnInfo) = match order.next() {
+            Some((f, sig)) => (f, sig, &fns[&f.name]),
+            None => {
+                let Some(info) = made.borrow().get(done).copied() else { break };
+                done += 1;
+                if info.inline {
+                    continue;
+                }
+                (&prog.fns[info.idx], types.koto_sig(module, &info.params, &info.ret), info)
+            }
+        };
         if info.open {
             continue;
         }
@@ -1326,6 +1349,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 types: &types,
                 fns: &fns,
                 made: &made,
+                used: &info.used,
                 statics: &statics,
                 prog,
                 expanded: &mut expanded,
@@ -1342,7 +1366,10 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 type_args: &info.type_args,
                 term: false,
             };
-            cx.function(f, info)?;
+            cx.function(f, info).map_err(|mut e| {
+                e.msg += &info.used;
+                e
+            })?;
             let cfg = cx.module.target_config();
             cx.b.finalize(cfg);
         }
@@ -1351,22 +1378,26 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             continue;
         }
         if opts.print_clif {
-            println!("; ---- {} (CLIF)\n{}", f.name, ctx.func.display());
+            println!("; ---- {} (CLIF)\n{}", info.name, ctx.func.display());
         }
         if opts.print_asm {
             ctx.set_disasm(true);
         }
         module
             .define_function(info.id, &mut ctx)
-            .map_err(|e| CompileError { pos: f.pos, msg: format!("backend error in `{}`: {e:?}", f.name) })?;
+            .map_err(|e| CompileError { pos: f.pos, msg: format!("backend error in `{}`: {e:?}", info.name) })?;
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
-        has_code.insert(info.idx, codes.len());
+        if info.type_args.is_empty() {
+            has_code.insert(info.idx, codes.len());
+        } else {
+            made_code.entry(info.idx).or_default().push((&info.name, codes.len()));
+        }
         codes.push(Code::of(info.id, cc, module.isa()));
         if opts.print_asm {
             if let Some(asm) = &cc.vcode {
-                println!("; ---- {} (machine code, {} bytes)\n{}", f.name, cc.code_info().total_size, asm);
+                println!("; ---- {} (machine code, {} bytes)\n{}", info.name, cc.code_info().total_size, asm);
             }
         }
         module.clear_context(&mut ctx);
@@ -1381,7 +1412,14 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         }
     }
 
-    let table: Vec<_> = prog.fns.iter().enumerate().map(|(k, f)| (f.name.as_str(), prog.line(f.pos), has_code.get(&k).map(|&c| &codes[c]))).collect();
+    let mut table = Vec::new();
+    for (k, f) in prog.fns.iter().enumerate() {
+        let line = prog.line(f.pos);
+        match made_code.get(&k) {
+            Some(all) => table.extend(all.iter().map(|&(name, c)| (name, line, Some(&codes[c])))),
+            None => table.push((f.name.as_str(), line, has_code.get(&k).map(|&c| &codes[c]))),
+        }
+    }
     let debug = debug::define_table(module, &prog.files, &table);
 
     if c_entry {
@@ -1656,7 +1694,8 @@ struct FnCx<'a, 'f> {
     statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
     expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
-    inline_stack: Vec<usize>,         // inline fns being expanded right now (recursion check)
+    inline_stack: Vec<(&'a FnInfo, Pos)>, // inline fns being expanded right now, and where they are used
+    used: &'a str,                    // `FnInfo::used` of the function
     inline_ret: Option<ir::Block>,    // `return` inside an expanded inline fn jumps here
     host: &'a Host,
     module: &'a mut dyn Module,
@@ -3454,6 +3493,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
     }
 
+    fn koto_call(&mut self, f: &FnInfo, args: &[Value]) -> V {
+        let fr = self.func_ref(f.id);
+        let c = self.b.ins().call(fr, args);
+        if f.ret == Ty::Never {
+            return self.no_return();
+        }
+        V { ty: f.ret.clone(), vals: self.b.inst_results(c).to_vec() }
+    }
+
     // after a call of a function that returns `!`: the code there does not go on
     fn no_return(&mut self) -> V {
         self.b.ins().trap(ir::TrapCode::unwrap_user(1));
@@ -3483,7 +3531,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if let Some(f) = self.fns.get(name) {
             if f.open {
                 let Some((f, argv)) = self.instance_of_fn(f, type_args, args, exp, pos)? else { return Ok(V::never()) };
-                return self.expand_inline(f, argv, pos);
+                if f.inline {
+                    return self.expand_inline(f, argv, pos);
+                }
+                let flat: Vec<Value> = argv.into_iter().flat_map(|v| v.vals).collect();
+                return Ok(self.koto_call(f, &flat));
             }
             if !type_args.is_empty() {
                 return err(pos, format!("`{name}` takes no type argument"));
@@ -3511,13 +3563,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
                 flat.extend(v.vals);
             }
-            let (id, ret) = (f.id, f.ret.clone());
-            let fr = self.func_ref(id);
-            let c = self.b.ins().call(fr, &flat);
-            if ret == Ty::Never {
-                return Ok(self.no_return());
-            }
-            return Ok(V { ty: ret, vals: self.b.inst_results(c).to_vec() });
+            return Ok(self.koto_call(f, &flat));
         }
 
         if type_args.len() > 1 {
@@ -4033,11 +4079,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // parameters (fresh variables bound to the evaluated arguments), exactly as in a call.
     fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<V>, pos: Pos) -> R<V> {
         let def = &self.prog.fns[f.idx];
-        if self.inline_stack.contains(&f.idx) {
+        if self.inline_stack.iter().any(|x| x.0.idx == f.idx) {
             return err(pos, format!("`inline fn {}` calls itself; recursive functions cannot be inline", def.name));
         }
         self.expanded.insert(f.idx);
-        self.inline_stack.push(f.idx);
+        self.inline_stack.push((f, pos));
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
@@ -4092,16 +4138,20 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.loops = saved_loops;
         self.scopes = saved_scopes;
         self.inline_stack.pop();
-        result.map_err(|e| used_at(e, f, self.prog, pos))
+        result.map_err(|mut e| {
+            e.msg += &used_at(f, self.prog, pos);
+            e
+        })
     }
 }
 
-// An error in a function made for some types also says which they are, and what uses it there.
-fn used_at(mut e: CompileError, f: &FnInfo, prog: &Program, pos: Pos) -> CompileError {
-    if !f.type_args.is_empty() {
-        e.msg += &format!("\n  in `{}`, used at {}:{}", f.name, prog.files[pos.file as usize].path, pos.line);
+// What is added to an error in a function that was made for some types: which they are, and
+// what uses it there.
+fn used_at(f: &FnInfo, prog: &Program, pos: Pos) -> String {
+    if f.type_args.is_empty() {
+        return String::new();
     }
-    e
+    format!("\n  in `{}`, used at {}:{}", f.name, prog.files[pos.file as usize].path, pos.line)
 }
 
 // ---------------------------------------------------------------- locals kept in memory
