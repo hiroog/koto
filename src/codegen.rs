@@ -2444,6 +2444,28 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.ins().bitselect(m, a, b)
     }
 
+    // `a << b` / `a >> b` on 4 lanes, each lane by its own amount (modulo 32, like i32).
+    // If all amounts are one splatted value (a literal, `splat(n)`) it is one instruction.
+    // The x64 backend has no shift with an amount per lane, so otherwise the lanes are
+    // shifted one by one.
+    fn shift_chunk(&mut self, op: BinOp, a: Value, b: Value) -> Value {
+        let shift = |s: &mut Self, x: Value, by: Value| if op == BinOp::Shl { s.b.ins().ishl(x, by) } else { s.b.ins().sshr(x, by) };
+        let dfg = &self.b.func.dfg;
+        let uniform = dfg.value_def(b).inst().is_some_and(|i| dfg.insts[i].opcode() == ir::Opcode::Splat);
+        if uniform {
+            let by = self.b.ins().extractlane(b, 0);
+            return shift(self, a, by);
+        }
+        let mut r = a;
+        for k in 0..4u8 {
+            let x = self.b.ins().extractlane(a, k);
+            let by = self.b.ins().extractlane(b, k);
+            let y = shift(self, x, by);
+            r = self.b.ins().insertlane(r, y, k);
+        }
+        r
+    }
+
     fn vec_binop(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
         let Ty::Vec(l, n) = lv.ty else { unreachable!() };
         use BinOp::*;
@@ -2471,14 +2493,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 (Lane::I32, Add) => ins.iadd(a, b),
                 (Lane::I32, Sub) => ins.isub(a, b),
                 (Lane::I32, Mul) => ins.imul(a, b),
-                (Lane::I32, Shl) => {
-                    let s = ins.extractlane(b, 0);
-                    self.b.ins().ishl(a, s)
-                }
-                (Lane::I32, Shr) => {
-                    let s = ins.extractlane(b, 0);
-                    self.b.ins().sshr(a, s)
-                }
+                (Lane::I32, Shl | Shr) => self.shift_chunk(op, a, b),
                 (Lane::I32, _) if is_cmp => ins.icmp(
                     match op {
                         Eq => IntCC::Equal,
