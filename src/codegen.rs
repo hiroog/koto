@@ -11,6 +11,7 @@
 //    selection, simple local cleanups). No inlining, no vectorization, no reordering.
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
@@ -1371,6 +1372,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 scopes: Vec::new(),
                 mem_uses: HashMap::new(),
                 loops: Vec::new(),
+                defers: Vec::new(),
                 address_only: false,
                 ret: info.ret.clone(),
                 type_args: &info.type_args,
@@ -1703,6 +1705,23 @@ struct LoopCx {
     cont: ir::Block,
     exit: ir::Block,
     breaks: usize,
+    defers: usize, // how many were waiting when the loop started
+}
+
+// A `defer` whose block is still open.
+struct Deferred {
+    body: Rc<Block>,
+    pos: Pos,
+    scopes: usize, // it sees the names in the first so many scopes
+    // `return`, `?`, `break` and `continue` jump to a block that runs `body` and goes on from there.
+    // There is one for each destination, so `body` is not repeated for every `return`.
+    exits: Vec<(Exit, ir::Block)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Exit {
+    Return,
+    Jump(ir::Block, usize), // in a loop: with so many `defer`s still waiting
 }
 
 struct FnCx<'a, 'f> {
@@ -1722,6 +1741,7 @@ struct FnCx<'a, 'f> {
     scopes: Vec<HashMap<String, Local<'a>>>,
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
+    defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
     ret: Ty,
     type_args: &'a generic::Args, // what the types that are parameters of the function stand for
     address_only: bool, // the place being evaluated is the operand of `&`: no access, only its address
@@ -1820,7 +1840,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
         self.scopes.push(scope);
         let ret = self.ret.clone();
-        let v = self.block(&f.body, Some(&ret))?;
+        let v = self.block_to(&f.body, Some(&ret), Some(Exit::Return))?;
         if !self.term {
             if ret == Ty::Never {
                 return Self::returns(f);
@@ -1843,19 +1863,118 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // `return` with this value, which has the right type
     fn leave(&mut self, v: &V) {
-        match self.inline_ret {
-            Some(rb) => {
-                let args: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
-                self.b.ins().jump(rb, &args);
+        self.go(Exit::Return, &v.vals);
+    }
+
+    // leave for `to`, by way of the last `defer` that waits inside of it
+    fn go(&mut self, to: Exit, vals: &[Value]) {
+        let outside = match to {
+            Exit::Return => 0,
+            Exit::Jump(_, n) => n,
+        };
+        let next = if self.defers.len() > outside {
+            let known = self.defers.last().unwrap().exits.iter().find(|x| x.0 == to).map(|x| x.1);
+            Some(known.unwrap_or_else(|| {
+                let blk = self.b.create_block();
+                if to == Exit::Return {
+                    for (_, t) in self.types.leaf_list(&self.ret) {
+                        self.b.append_block_param(blk, t);
+                    }
+                }
+                self.defers.last_mut().unwrap().exits.push((to, blk));
+                blk
+            }))
+        } else {
+            match to {
+                Exit::Return => self.inline_ret,
+                Exit::Jump(blk, _) => Some(blk),
+            }
+        };
+        match next {
+            Some(blk) => {
+                let args: Vec<BlockArg> = vals.iter().map(|&x| BlockArg::Value(x)).collect();
+                self.b.ins().jump(blk, &args);
             }
             None => {
-                self.b.ins().return_(&v.vals);
+                self.b.ins().return_(vals);
             }
         }
         self.term = true;
     }
 
+    fn run_deferred(&mut self, body: &Block, pos: Pos, scopes: usize) -> R<()> {
+        let hidden = self.scopes.split_off(scopes);
+        let outer = self.at_line(pos);
+        self.block(body, None).and_then(|v| match &body.tail {
+            Some(t) => self.dropped(&v.ty, t),
+            None => Ok(()),
+        })?;
+        self.b.set_srcloc(outer);
+        self.scopes.extend(hidden);
+        Ok(())
+    }
+
+    // The end of a block with `defer`s, those after the first `from`: they run, the last one first.
+    // Then come the blocks for what leaves from inside. `then`: see `block_to`; `v`: the block's value.
+    fn end_deferred(&mut self, from: usize, v: &V, then: Option<Exit>) -> R<()> {
+        let then = then.filter(|t| v.ty == if *t == Exit::Return { self.ret.clone() } else { Ty::Unit });
+        let mut unseen = self.defers.len(); // those from here on have been compiled
+        while !self.term && unseen > from {
+            let d = &self.defers[unseen - 1];
+            if let Some(&(_, blk)) = d.exits.iter().find(|x| Some(x.0) == then) {
+                // from here on it is the same as for a `return` (or `continue`)
+                let args: Vec<BlockArg> = v.vals.iter().map(|&x| BlockArg::Value(x)).collect();
+                self.b.ins().jump(blk, &args);
+                self.term = true;
+                break;
+            }
+            let (body, pos, scopes) = (d.body.clone(), d.pos, d.scopes);
+            self.run_deferred(&body, pos, scopes)?;
+            unseen -= 1;
+        }
+        let after = if !self.term && self.defers[from..].iter().any(|d| !d.exits.is_empty()) {
+            let blk = self.b.create_block();
+            self.b.ins().jump(blk, &[]);
+            Some(blk)
+        } else {
+            None
+        };
+        let term = self.term;
+        while self.defers.len() > from {
+            let d = self.defers.pop().unwrap();
+            for &(to, blk) in &d.exits {
+                self.enter(blk);
+                let vals = self.b.block_params(blk).to_vec();
+                self.run_deferred(&d.body, d.pos, d.scopes)?;
+                if !self.term {
+                    self.go(to, &vals);
+                }
+            }
+            if d.exits.is_empty() && self.defers.len() < unseen {
+                // it never runs (e.g. before a `loop` without `break`): only check it
+                let blk = self.b.create_block();
+                self.enter(blk);
+                self.run_deferred(&d.body, d.pos, d.scopes)?;
+                if !self.term {
+                    self.b.ins().trap(ir::TrapCode::unwrap_user(1));
+                }
+            }
+        }
+        self.term = term;
+        if let Some(blk) = after {
+            self.enter(blk);
+        }
+        Ok(())
+    }
+
     fn block(&mut self, blk: &Block, exp: Option<&Ty>) -> R<V> {
+        self.block_to(blk, exp, None)
+    }
+
+    // `then`: where the program goes after the block, if that is known. Its end may then share the
+    // code of its `defer`s with what leaves for the same place earlier.
+    fn block_to(&mut self, blk: &Block, exp: Option<&Ty>, then: Option<Exit>) -> R<V> {
+        let (scopes, defers) = (self.scopes.len(), self.defers.len());
         self.scopes.push(HashMap::new());
         for s in &blk.stmts {
             if self.term {
@@ -1870,17 +1989,23 @@ impl<'a, 'f> FnCx<'a, 'f> {
         } else {
             V::unit()
         };
-        self.scopes.pop();
+        if self.defers.len() > defers {
+            self.end_deferred(defers, &v, then)?;
+        }
+        self.scopes.truncate(scopes);
         Ok(if self.term { V::never() } else { v })
     }
 
-    // the body of a loop: a value at its end is dropped
-    fn round(&mut self, body: &Block) -> R<()> {
-        let v = self.block(body, None)?;
-        match &body.tail {
-            Some(t) => self.dropped(&v.ty, t),
-            None => Ok(()),
+    // the body of a loop, which goes on at `cont`: a value at its end is dropped
+    fn round(&mut self, body: &Block, cont: ir::Block, exit: ir::Block) -> R<LoopCx> {
+        let defers = self.defers.len();
+        self.loops.push(LoopCx { cont, exit, breaks: 0, defers });
+        let v = self.block_to(body, None, Some(Exit::Jump(cont, defers)))?;
+        let done = self.loops.pop().unwrap();
+        if let Some(t) = &body.tail {
+            self.dropped(&v.ty, t)?;
         }
+        Ok(done)
     }
 
     // The value of `e`, of type `ty`, is not used: not allowed for a `Result`, which may be
@@ -1988,9 +2113,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.expect_ty(cond.pos, &Ty::Bool, &c.ty, "while condition")?;
                 self.b.ins().brif(c.vals[0], body_b, &[], exit, &[]);
                 self.enter(body_b);
-                self.loops.push(LoopCx { cont: header, exit, breaks: 0 });
-                self.round(body)?;
-                self.loops.pop();
+                self.round(body, header, exit)?;
                 if !self.term {
                     self.b.ins().jump(header, &[]);
                 }
@@ -2001,9 +2124,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let exit = self.b.create_block();
                 self.b.ins().jump(body_b, &[]);
                 self.enter(body_b);
-                self.loops.push(LoopCx { cont: body_b, exit, breaks: 0 });
-                self.round(body)?;
-                let lc = self.loops.pop().unwrap();
+                let lc = self.round(body, body_b, exit)?;
                 if !self.term {
                     self.b.ins().jump(body_b, &[]);
                 }
@@ -2060,8 +2181,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 } else {
                     lc.cont
                 };
-                self.b.ins().jump(target, &[]);
-                self.term = true;
+                let to = Exit::Jump(target, lc.defers);
+                self.go(to, &[]);
+            }
+            Stmt::Defer(body, pos) => {
+                // names that come later go to a scope of their own, which it does not see
+                self.defers.push(Deferred { body: body.clone(), pos: *pos, scopes: self.scopes.len(), exits: Vec::new() });
+                self.scopes.push(HashMap::new());
             }
             Stmt::Return(e, pos) => {
                 let ret = self.ret.clone();
@@ -2093,9 +2219,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.enter(body_b);
         let scope = names(self);
         self.scopes.push(scope);
-        self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
-        self.round(body)?;
-        self.loops.pop();
+        self.round(body, inc, exit)?;
         self.scopes.pop();
         if !self.term {
             self.b.ins().jump(inc, &[]);
@@ -4136,6 +4260,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.inline_stack.push((f, pos));
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_loops = std::mem::take(&mut self.loops);
+        let saved_defers = std::mem::take(&mut self.defers);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
         let saved_types = std::mem::replace(&mut self.type_args, &f.type_args);
 
@@ -4161,7 +4286,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         };
         let saved_iret = std::mem::replace(&mut self.inline_ret, ret_block);
 
-        let body = self.block(&def.body, Some(&f.ret));
+        let body = self.block_to(&def.body, Some(&f.ret), ret_block.map(|_| Exit::Return));
         let result = body.and_then(|v| {
             if !self.term && f.ret == Ty::Never {
                 return Self::returns(def);
@@ -4189,6 +4314,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.ret = saved_ret;
         self.type_args = saved_types;
         self.loops = saved_loops;
+        self.defers = saved_defers;
         self.scopes = saved_scopes;
         self.inline_stack.pop();
         result.map_err(|mut e| {
@@ -4304,6 +4430,7 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
                 walk_block(body, f);
             }
             Stmt::Loop { body } => walk_block(body, f),
+            Stmt::Defer(body, _) => walk_block(body, f),
             Stmt::For { start, end, body, .. } => {
                 walk_expr(start, f);
                 walk_expr(end, f);
@@ -4425,7 +4552,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
         Stmt::Loop { body } => block_has_return(body),
         Stmt::For { start, end, body, .. } => expr_has_return(start) || expr_has_return(end) || block_has_return(body),
         Stmt::ForEach { items, body, .. } => items.iter().any(|x| expr_has_return(&x.over)) || block_has_return(body),
-        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Defer(..) => false, // (a `defer` cannot return)
     }
 }
 

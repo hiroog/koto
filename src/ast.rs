@@ -1,5 +1,6 @@
 // Syntax tree. Kept deliberately small: every node maps to an obvious piece of machine code.
 use crate::lexer::{Digits, Pos};
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 pub enum TypeAst {
@@ -231,6 +232,7 @@ pub enum Stmt {
     Break(Pos),
     Continue(Pos),
     Return(Option<Expr>, Pos),
+    Defer(Rc<Block>, Pos), // `defer x;`, `defer { .. }`: runs when the block that it is in is left
 }
 
 // `let pattern [: T] = init else { .. };`: names for the values in it, which the rest of the

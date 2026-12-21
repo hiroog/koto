@@ -117,7 +117,7 @@ type W<T> = Result<T, String>;
 fn safe(name: &str) -> String {
     match name {
         "enum" | "match" | "fn" | "inline" | "extern" | "const" | "static" | "let" | "mut" | "struct" | "if" | "else" | "while" | "loop" | "for" | "in" | "break"
-        | "continue" | "return" | "as" | "true" | "false" | "null" => format!("{name}_"),
+        | "continue" | "return" | "defer" | "as" | "true" | "false" | "null" => format!("{name}_"),
         _ => name.to_string(),
     }
 }

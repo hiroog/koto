@@ -1,18 +1,20 @@
 // Recursive-descent parser: tokens -> AST.
 use crate::ast::*;
 use crate::lexer::{err, CompileError, Pos, Tok};
+use std::rc::Rc;
 
 pub struct Parser {
     toks: Vec<(Tok, Pos)>,
     i: usize,
     halved: Vec<(usize, Tok)>, // what `close_angle` split, to go back to it
+    deferred: Option<u32>, // inside a `defer`: how many loops of its own are around this place
 }
 
 type R<T> = Result<T, CompileError>;
 
 impl Parser {
     pub fn new(toks: Vec<(Tok, Pos)>) -> Self {
-        Parser { toks, i: 0, halved: Vec::new() }
+        Parser { toks, i: 0, halved: Vec::new(), deferred: None }
     }
 
     fn peek(&self) -> &Tok {
@@ -421,7 +423,7 @@ impl Parser {
                 if !items.is_empty() || self.peek() == &Tok::Comma {
                     return err(at, format!("next to other names, a range has no end: `{name} in a..` (the elements decide how many there are)"));
                 }
-                return Ok(Stmt::For { var: name, start: over, end, body: self.block()?, pos });
+                return Ok(Stmt::For { var: name, start: over, end, body: self.loop_body()?, pos });
             }
             if items.iter().any(|x| x.name == name) {
                 return err(at, format!("`{name}` is there twice in this `for`"));
@@ -436,7 +438,7 @@ impl Parser {
         if items.iter().all(|x| x.number) {
             return err(pos, "this `for` has no end: write `a..b`, or go over a slice or an array as well");
         }
-        Ok(Stmt::ForEach { items, body: self.block()?, pos })
+        Ok(Stmt::ForEach { items, body: self.loop_body()?, pos })
     }
 
     // after `match`
@@ -463,14 +465,17 @@ impl Parser {
             let stmt = |s| Expr { kind: ExprKind::Block(Block { stmts: vec![s], tail: None }), pos };
             let body = match self.peek() {
                 Tok::Break => {
+                    self.may_leave("break")?;
                     self.bump();
                     stmt(Stmt::Break(pos))
                 }
                 Tok::Continue => {
+                    self.may_leave("continue")?;
                     self.bump();
                     stmt(Stmt::Continue(pos))
                 }
                 Tok::Return => {
+                    self.may_leave("return")?;
                     self.bump();
                     let v = if matches!(self.peek(), Tok::Comma | Tok::RBrace) { None } else { Some(self.expr(false)?) };
                     stmt(Stmt::Return(v, pos))
@@ -625,7 +630,7 @@ impl Parser {
     fn while_let(&mut self, pos: Pos) -> R<Stmt> {
         let (on, pat, at) = self.let_condition()?;
         let start = self.pos();
-        let body = Expr { kind: ExprKind::Block(self.block()?), pos: start };
+        let body = Expr { kind: ExprKind::Block(self.loop_body()?), pos: start };
         let done = Expr { kind: ExprKind::Block(Block { stmts: vec![Stmt::Break(pos)], tail: None }), pos };
         let arms = vec![Arm { pat, pos: at, body }, Arm { pat: Pattern::Else, pos, body: done }];
         let round = Expr { kind: ExprKind::Match(Box::new(on), arms), pos };
@@ -687,32 +692,39 @@ impl Parser {
                         continue;
                     }
                     let cond = self.expr(true)?;
-                    let body = self.block()?;
+                    let body = self.loop_body()?;
                     stmts.push(Stmt::While { cond, body });
                 }
                 Tok::Loop => {
                     self.bump();
-                    stmts.push(Stmt::Loop { body: self.block()? });
+                    stmts.push(Stmt::Loop { body: self.loop_body()? });
                 }
                 Tok::For => {
                     self.bump();
                     stmts.push(self.for_loop(pos)?);
                 }
                 Tok::Break => {
+                    self.may_leave("break")?;
                     self.bump();
                     self.expect(Tok::Semi)?;
                     stmts.push(Stmt::Break(pos));
                 }
                 Tok::Continue => {
+                    self.may_leave("continue")?;
                     self.bump();
                     self.expect(Tok::Semi)?;
                     stmts.push(Stmt::Continue(pos));
                 }
                 Tok::Return => {
+                    self.may_leave("return")?;
                     self.bump();
                     let v = if self.peek() == &Tok::Semi { None } else { Some(self.expr(false)?) };
                     self.expect(Tok::Semi)?;
                     stmts.push(Stmt::Return(v, pos));
+                }
+                Tok::Defer => {
+                    self.bump();
+                    stmts.push(self.defer(pos)?);
                 }
                 _ => {
                     let e = if matches!(self.peek(), Tok::If | Tok::Match | Tok::LBrace) {
@@ -752,8 +764,56 @@ impl Parser {
                 }
             }
         }
+        if let (None, Some(Stmt::Defer(_, pos))) = (&tail, stmts.last()) {
+            return err(*pos, "nothing follows this `defer` in its block, so it would run right here: a `defer` waits for the end of the `{ }` that it is in");
+        }
         self.expect(Tok::RBrace)?;
         Ok(Block { stmts, tail })
+    }
+
+    fn loop_body(&mut self) -> R<Block> {
+        let outer = self.deferred;
+        self.deferred = outer.map(|n| n + 1);
+        let body = self.block();
+        self.deferred = outer;
+        body
+    }
+
+    // A `defer` runs while its block is being left, so it cannot go somewhere else.
+    fn may_leave(&self, word: &str) -> R<()> {
+        match self.deferred {
+            Some(loops) if loops == 0 || matches!(word, "return" | "?") => err(self.pos(), format!("`{word}` cannot leave a `defer`: it runs when its block is already being left")),
+            _ => Ok(()),
+        }
+    }
+
+    // after `defer`: one expression or assignment, or a block
+    fn defer(&mut self, pos: Pos) -> R<Stmt> {
+        let outer = self.deferred.replace(0);
+        match self.peek() {
+            Tok::Return => self.may_leave("return")?,
+            Tok::Break => self.may_leave("break")?,
+            Tok::Continue => self.may_leave("continue")?,
+            _ => {}
+        }
+        let body = if self.peek() == &Tok::LBrace {
+            let b = self.block()?;
+            self.eat(&Tok::Semi);
+            b
+        } else {
+            let at = self.pos();
+            let e = self.expr(false)?;
+            let s = match self.assign_op() {
+                Some(op) => Stmt::Assign { target: e, op, value: self.expr(false)?, pos: at },
+                None => Stmt::Expr(e),
+            };
+            if !self.eat(&Tok::Semi) && !matches!(&s, Stmt::Expr(e) if matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..))) {
+                self.expect(Tok::Semi)?;
+            }
+            Block { stmts: vec![s], tail: None }
+        };
+        self.deferred = outer;
+        Ok(Stmt::Defer(Rc::new(body), pos))
     }
 
     // `no_struct`: disallow `Name { .. }` literals (conditions of if/while/for), like Rust.
@@ -857,6 +917,7 @@ impl Parser {
                     e = Expr { kind, pos };
                 }
                 Tok::Question => {
+                    self.may_leave("?")?;
                     self.bump();
                     e = Expr { kind: ExprKind::Try(Box::new(e)), pos };
                 }

@@ -138,6 +138,7 @@ impl Names {
                     self.block(body);
                 }
                 Stmt::Loop { body } => self.block(body),
+                Stmt::Defer(body, _) => self.block(body),
                 Stmt::For { var, start, end, body, .. } => {
                     self.locals.insert(var.clone());
                     self.expr(start);

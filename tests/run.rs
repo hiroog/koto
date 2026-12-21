@@ -1903,3 +1903,202 @@ fn result_errors() {
     // types of one's own by these names, and patterns that take everything
     numbers("own_result", "enum Result { A(i32) } fn f() -> Result { Result::A(3) } fn main() { if let Result::A(x) = f() { print(x); } else { print(0); } }", "3");
 }
+
+#[test]
+fn defer_example() {
+    expected_output("defer.k", &[]);
+    expected_output("defer.k", &["--debug", "--verify"]);
+}
+
+// every way to leave a block: its end, `return`, `?`, `break`, `continue`; in loops, in values, in an
+// `inline fn`, inside another `defer`; before a call that does not return, nothing runs
+#[test]
+fn defer_exits() {
+    let code = r#"enum F { Bad(i64) }
+static mut log: i64 = 0;
+fn say(s: [u8]) { print("{}", s); }
+fn order() { defer say("a"); defer { say("b"); say("c"); } say("body"); }
+fn early(n: i64) -> i64 {
+    defer print("one {}", n);
+    if n == 0 { return 10; }
+    let m = n * 2;
+    defer print("two {}", m);
+    if n == 1 { return 11; }
+    m
+}
+fn chk(n: i64) -> Result<i64, F> { if n > 3 { Err(F::Bad(n)) } else { Ok(n) } }
+fn tries(n: i64) -> Result<i64, F> {
+    let mut v: Vec<i64> = Vec::new();
+    defer free(v.ptr);
+    for i in 0..100 { v.push(i); }
+    defer print("len {}", v.len);
+    let a = chk(n)?;
+    v.push(a);
+    let b = chk(n + 1)?;
+    v.push(b);
+    Ok(v[100] + v[101])
+}
+fn loops() {
+    for i in 0..6 {
+        defer print("end {}", i);
+        if i == 1 { continue; }
+        if i == 4 { break; }
+        defer { for k in 0..5 { if k == 1 { break; } print("  k {}", k); } }
+        if i == 2 { continue; }
+        print("round {}", i);
+    }
+    let mut n = 0;
+    while n < 3 { defer n += 1; if n == 1 { continue; } print("n {}", n); }
+    loop { defer n -= 1; if n == 0 { break; } }
+    print(n);
+}
+// the value is read before the `defer` runs; a later variable of the same name is another one
+fn value() -> i64 { let mut x = 5; defer { x = 7; log = x; } x }
+fn shadow() { let x = 1; defer print("x {}", x); let x = 2; print("x {}", x); }
+inline fn inl(n: i64) -> i64 { defer print("inl {}", n); if n > 2 { return n; } n * 100 }
+inline fn inl2(n: i64) -> i64 { defer print("inl2 {}", n); n + 1 }
+fn uses() -> i64 { defer print("uses {}", inl(9)); let a = inl(1) + inl(3) + inl2(4); if a > 5 { return a; } 0 }
+fn blk(c: bool) -> i64 { let r = { defer say("inner"); if c { return 1; } 5 }; say("after"); r }
+fn both(c: bool) -> [u8] { defer say("x"); match c { true => return "yes", false => { defer say("in"); "no" } } }
+fn nest() { defer { defer say("n2"); say("n1"); } defer { let _ = chk(9); } say("n0"); }
+extern fn exit(code: i32) -> !;
+fn forever() -> ! { defer say("never"); let mut i = 0; loop { i += 1; if i > 3 { exit(0); } } }
+fn main() {
+    order();
+    print("= {}", early(0)); print("= {}", early(1)); print("= {}", early(2));
+    for n in 1..5 { match tries(n) { Ok(x) => print("ok {}", x), Err(F::Bad(x)) => print("bad {}", x) } }
+    loops();
+    print("{} {}", value(), log);
+    shadow();
+    print(uses());
+    print("{} {}", blk(true), blk(false));
+    print("{} {}", both(true), both(false));
+    nest();
+    forever();
+}
+"#;
+    let want = r#"body
+b
+c
+a
+one 0
+= 10
+two 2
+one 1
+= 11
+two 4
+one 2
+= 4
+len 102
+ok 3
+len 102
+ok 5
+len 101
+bad 4
+len 100
+bad 4
+round 0
+  k 0
+end 0
+end 1
+  k 0
+end 2
+round 3
+  k 0
+end 3
+end 4
+n 0
+n 2
+-1
+5 7
+x 2
+x 1
+inl 1
+inl 3
+inl2 4
+inl 9
+uses 9
+108
+inner
+inner
+after
+1 5
+x
+in
+x
+yes no
+n0
+n1
+n2
+"#;
+    let d = dir("defer_exits");
+    let src = source(&d, "t.k", code);
+    std::thread::scope(|s| {
+        for flags in [&["--verify"][..], &["--debug", "--verify"], &["--opt=none", "--verify"]] {
+            let (src, d) = (&src, d.join(flags[0]));
+            std::fs::create_dir_all(&d).unwrap();
+            s.spawn(move || {
+                let d = d.join(flags.len().to_string());
+                std::fs::create_dir_all(&d).unwrap();
+                for o in both_with(src, &d, flags) {
+                    assert_eq!(text(&o.stdout), want, "{flags:?} {}", text(&o.stderr));
+                    assert_eq!(o.status.code(), Some(0));
+                }
+            });
+        }
+    });
+}
+
+// With one way out the code is that of a `free` written by hand. With more, the body is there once
+// (written by hand it is there for each).
+#[test]
+fn defer_machine_code() {
+    let d = dir("defer_machine_code");
+    let hand = r#"static mut t: i64 = 3;
+fn get(k: i64) -> Option<i64> { if t > k { Some(t * k) } else { None } }
+fn f(n: i64) -> Option<i64> { let a = alloc::<i64>(n); a[0] = n; let r = a[0] + t; free(a); Some(r) }
+fn main() { if let Some(x) = f(2) { print(x); } }
+"#;
+    let with = r#"static mut t: i64 = 3;
+fn get(k: i64) -> Option<i64> { if t > k { Some(t * k) } else { None } }
+fn f(n: i64) -> Option<i64> { let a = alloc::<i64>(n); defer free(a); a[0] = n; Some(a[0] + t) }
+fn main() { if let Some(x) = f(2) { print(x); } }
+"#;
+    assert_eq!(machine_code(&d, "hand.k", hand), machine_code(&d, "with.k", with));
+    let code = machine_code(&d, "exits.k", r#"static mut t: i64 = 3;
+fn get(k: i64) -> Option<i64> { if t > k { Some(t * k) } else { None } }
+fn f(n: i64) -> Option<i64> {
+    let a = alloc::<i64>(n);
+    defer free(a);
+    let b = alloc::<i64>(n);
+    defer free(b);
+    a[0] = get(n)?;
+    b[0] = get(n + 1)?;
+    let z = get(n - 1)?;
+    Some(a[0] + b[0] + z)
+}
+fn main() { if let Some(x) = f(2) { print(x); } }
+"#);
+    assert_eq!(code[1].matches("call    *").count(), 4, "2 alloc, 2 free: {}", code[1]);
+}
+
+#[test]
+fn defer_errors() {
+    let d = dir("defer_errors");
+    let leave = "cannot leave a `defer`: it runs when its block is already being left";
+    let cases = [
+        ("let p = alloc::<i32>(1); if p != null { defer free(p); } p[0] = 1;", "nothing follows this `defer` in its block, so it would run right here: a `defer` waits for the end of the `{ }` that it is in".to_string()),
+        ("defer return; print(1);", format!("`return` {leave}")),
+        ("defer { let x: Option<i32> = None; x?; } print(1);", format!("`?` {leave}")),
+        ("for i in 0..3 { defer { if i == 1 { break; } } print(i); }", format!("`break` {leave}")),
+        ("for i in 0..3 { defer continue; print(i); }", format!("`continue` {leave}")),
+        ("for i in 0..3 { defer { for k in 0..2 { defer break; print(k); } } print(i); }", format!("`break` {leave}")),
+        ("defer print(x); let x = 1; print(x);", "unknown variable `x`".to_string()),
+        ("defer fre(1); loop {}", "unknown function `fre`".to_string()),
+        ("defer r(); print(1);", "this `Result<(), i32>` may be an `Err`, and nothing looks at it: hand it on with `?`, use `match` or `if let`, or write `let _ = ..;` to ignore it".to_string()),
+    ];
+    for (code, want) in cases {
+        let e = compile_error(&d, &format!("fn r() -> Result<(), i32> {{ Ok(()) }} fn main() {{ {code} }}"));
+        assert!(e.trim_end().ends_with(&format!("error: {want}")), "{code}\n{e}");
+    }
+}

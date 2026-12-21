@@ -22,7 +22,7 @@ pub enum Tok {
     Float(f64, Option<String>), // value, optional suffix (f32, f64)
     Str(Vec<u8>),               // "..." with escapes resolved
     // keywords
-    Fn, Inline, Extern, Const, Static, Let, Mut, Struct, Enum, Match, If, Else, While, Loop, For, In, Break, Continue, Return, As, True, False, Null,
+    Fn, Inline, Extern, Const, Static, Let, Mut, Struct, Enum, Match, If, Else, While, Loop, For, In, Break, Continue, Return, Defer, As, True, False, Null,
     // punctuation
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Semi, Colon, ColonColon, Arrow, FatArrow, Dot, DotDot, DotDotEq,
@@ -98,6 +98,7 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
                 "break" => Tok::Break,
                 "continue" => Tok::Continue,
                 "return" => Tok::Return,
+                "defer" => Tok::Defer,
                 "as" => Tok::As,
                 "true" => Tok::True,
                 "false" => Tok::False,
