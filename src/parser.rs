@@ -5,13 +5,19 @@ use crate::lexer::{err, CompileError, Pos, Tok};
 pub struct Parser {
     toks: Vec<(Tok, Pos)>,
     i: usize,
+    halved: Vec<(usize, Tok)>, // what `close_angle` split, to go back to it
+}
+
+// `Some` and `None` are always the variants of `Option`, as if they were keywords
+fn of_option(word: &str) -> bool {
+    word == "Some" || word == "None"
 }
 
 type R<T> = Result<T, CompileError>;
 
 impl Parser {
     pub fn new(toks: Vec<(Tok, Pos)>) -> Self {
-        Parser { toks, i: 0 }
+        Parser { toks, i: 0, halved: Vec::new() }
     }
 
     fn peek(&self) -> &Tok {
@@ -54,6 +60,16 @@ impl Parser {
             }
             t => err(self.pos(), format!("expected identifier, found {:?}", t)),
         }
+    }
+
+    // the name of something that is defined here
+    fn new_name(&mut self) -> R<String> {
+        let pos = self.pos();
+        let name = self.ident()?;
+        if of_option(&name) {
+            return err(pos, format!("`{name}` is a variant of `Option` and cannot be a name"));
+        }
+        Ok(name)
     }
 
     pub fn program(&mut self) -> R<Program> {
@@ -114,6 +130,14 @@ impl Parser {
             self.close_angle()?;
             return Ok(TypeAst::List(Box::new(elem)));
         }
+        if self.eat(&Tok::Lt) {
+            let mut args = vec![self.ty()?];
+            while self.eat(&Tok::Comma) {
+                args.push(self.ty()?);
+            }
+            self.close_angle()?;
+            return Ok(TypeAst::Of(name, args, pos));
+        }
         Ok(TypeAst::Named(name, pos))
     }
 
@@ -124,14 +148,38 @@ impl Parser {
             Tok::Ge => Tok::Eq,
             _ => return self.expect(Tok::Gt),
         };
-        self.toks[self.i].0 = rest;
+        let whole = std::mem::replace(&mut self.toks[self.i].0, rest);
+        self.halved.push((self.i, whole));
         Ok(())
+    }
+
+    // The type after `as`. In `x as T < y` the `<` compares: it only starts a list of types
+    // if there is one, and no operand after it.
+    fn cast_ty(&mut self) -> R<TypeAst> {
+        let start = self.i;
+        let stars = (0..).take_while(|&k| self.peek_at(k) == &Tok::Star).count();
+        let name = match (self.peek_at(stars), self.peek_at(stars + 1)) {
+            (Tok::Ident(name), Tok::Lt) if name != "Vec" => name.clone(),
+            _ => return self.ty(),
+        };
+        self.halved.clear();
+        let t = self.ty();
+        if t.is_ok() && !matches!(self.peek(), Tok::Ident(_) | Tok::Int(..) | Tok::Float(..) | Tok::LParen) {
+            return t;
+        }
+        // go back to the `<`
+        while let Some((i, whole)) = self.halved.pop() {
+            self.toks[i].0 = whole;
+        }
+        self.i = start + stars + 1;
+        let t = TypeAst::Named(name, self.toks[start + stars].1);
+        Ok((0..stars).fold(t, |t, _| TypeAst::Ptr(Box::new(t))))
     }
 
     fn type_def(&mut self) -> R<TypeDef> {
         let pos = self.pos();
         self.bump();
-        let name = self.ident()?;
+        let name = self.new_name()?;
         self.expect(Tok::Eq)?;
         let ty = self.ty()?;
         self.expect(Tok::Semi)?;
@@ -166,12 +214,20 @@ impl Parser {
     fn struct_def(&mut self) -> R<StructDef> {
         let pos = self.pos();
         self.expect(Tok::Struct)?;
-        let name = self.ident()?;
+        let name = self.new_name()?;
+        self.no_types("a struct")?;
         if self.eat(&Tok::Semi) {
             return Ok(StructDef { name, fields: Vec::new(), opaque: true, pos });
         }
         let fields = self.field_defs()?;
         Ok(StructDef { name, fields, opaque: false, pos })
+    }
+
+    fn no_types(&self, what: &str) -> R<()> {
+        if self.peek() == &Tok::Lt {
+            return err(self.pos(), format!("{what} cannot have types as parameters: only an `enum` can"));
+        }
+        Ok(())
     }
 
     // `{ a: T, b: T }`
@@ -193,7 +249,22 @@ impl Parser {
     fn enum_def(&mut self) -> R<EnumDef> {
         let pos = self.pos();
         self.bump();
-        let name = self.ident()?;
+        let name = self.new_name()?;
+        let mut params: Vec<String> = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                let at = self.pos();
+                let p = self.new_name()?;
+                if params.contains(&p) {
+                    return err(at, format!("`{p}` is there twice"));
+                }
+                params.push(p);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(Tok::Gt)?;
+        }
         let tag = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
         self.expect(Tok::LBrace)?;
         let mut variants = Vec::new();
@@ -219,13 +290,13 @@ impl Parser {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(EnumDef { name, tag, variants, pos })
+        Ok(EnumDef { name, params, tag, variants, pos })
     }
 
     fn const_def(&mut self) -> R<ConstDef> {
         let pos = self.pos();
         self.expect(Tok::Const)?;
-        let name = self.ident()?;
+        let name = self.new_name()?;
         let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
         self.expect(Tok::Eq)?;
         let value = self.expr(false)?;
@@ -238,7 +309,7 @@ impl Parser {
         let pos = self.pos();
         self.expect(Tok::Static)?;
         let mutable = self.eat(&Tok::Mut);
-        let name = self.ident()?;
+        let name = self.new_name()?;
         self.expect(Tok::Colon)?;
         let ty = self.ty()?;
         let init = if self.eat(&Tok::Eq) { Some(self.expr(false)?) } else { None };
@@ -259,7 +330,7 @@ impl Parser {
             _ => None,
         };
         self.expect(Tok::Fn)?;
-        let name = self.ident()?;
+        let name = self.new_name()?;
         let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.ty()?) } else { None };
         if self.peek() == &Tok::LBrace {
@@ -278,7 +349,7 @@ impl Parser {
         let mut params = Vec::new();
         while self.peek() != &Tok::RParen {
             let mutable = self.eat(&Tok::Mut);
-            let name = self.ident()?;
+            let name = self.new_name()?;
             self.expect(Tok::Colon)?;
             params.push(Param { name, mutable, ty: self.ty()? });
             if !self.eat(&Tok::Comma) {
@@ -293,12 +364,13 @@ impl Parser {
         let pos = self.pos();
         let inline = self.eat(&Tok::Inline);
         self.expect(Tok::Fn)?;
-        let name = self.ident()?;
+        let name = self.new_name()?;
+        self.no_types("a function")?;
         self.expect(Tok::LParen)?;
         let mut params = Vec::new();
         while self.peek() != &Tok::RParen {
             let mutable = self.eat(&Tok::Mut);
-            let name = self.ident()?;
+            let name = self.new_name()?;
             self.expect(Tok::Colon)?;
             params.push(Param { name, mutable, ty: self.ty()? });
             if !self.eat(&Tok::Comma) {
@@ -318,7 +390,7 @@ impl Parser {
         loop {
             let at = self.pos();
             let mutable = self.eat(&Tok::Mut);
-            let name = self.ident()?;
+            let name = self.new_name()?;
             self.expect(Tok::In)?;
             let over = self.expr(true)?;
             let number = self.eat(&Tok::DotDot);
@@ -418,7 +490,7 @@ impl Parser {
 
     fn one_pattern(&mut self, inside: bool) -> R<Pattern> {
         if inside && self.eat(&Tok::Mut) {
-            return Ok(Pattern::Name(self.ident()?, true));
+            return Ok(Pattern::Name(self.new_name()?, true));
         }
         let word = match self.peek() {
             Tok::Ident(w) => w.clone(),
@@ -428,7 +500,8 @@ impl Parser {
             self.bump();
             return Ok(Pattern::Any);
         }
-        if word.is_empty() || self.peek_at(1) != &Tok::ColonColon {
+        let short = of_option(&word) && self.peek_at(1) != &Tok::ColonColon;
+        if word.is_empty() || !short && self.peek_at(1) != &Tok::ColonColon {
             if inside && matches!(self.peek_at(1), Tok::Comma | Tok::Pipe | Tok::RParen | Tok::RBrace) && !word.is_empty() {
                 self.bump();
                 return Ok(Pattern::Name(word, false));
@@ -441,9 +514,12 @@ impl Parser {
             }
             return Ok(Pattern::Value(from));
         }
-        self.bump();
-        self.bump();
-        let mut v = VariantPat { ty: word, name: self.ident()?, form: Form::Unit, fields: Vec::new(), rest: false };
+        if !short {
+            self.bump();
+            self.bump();
+        }
+        let ty = if short { "Option".into() } else { word };
+        let mut v = VariantPat { ty, name: self.ident()?, form: Form::Unit, fields: Vec::new(), rest: false };
         let end = match self.peek() {
             Tok::LParen => Tok::RParen,
             Tok::LBrace => Tok::RBrace,
@@ -477,6 +553,31 @@ impl Parser {
         Ok(Pattern::Variant(v))
     }
 
+    // does the pattern of a variant start here? (Otherwise `let` is followed by a new name.)
+    fn at_variant(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if of_option(w) || self.peek_at(1) == &Tok::ColonColon)
+    }
+
+    // after `let`: `pattern [: T] = init else { .. };`
+    fn let_else(&mut self, pos: Pos) -> R<Stmt> {
+        let pat_pos = self.pos();
+        let pat = self.pattern(false)?;
+        let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
+        self.expect(Tok::Eq)?;
+        let init = self.expr(false)?;
+        let brace = self.toks[self.i - 1].0 == Tok::RBrace;
+        let els_pos = self.pos();
+        if !self.eat(&Tok::Else) {
+            return err(els_pos, "a `let` with a pattern needs an `else` for all other values: `let Some(x) = .. else { return; };`");
+        }
+        if brace {
+            return err(els_pos, "write what is before this `else` in parentheses: it looks like the `else` of an `if`");
+        }
+        let els = self.block()?;
+        self.expect(Tok::Semi)?;
+        Ok(Stmt::LetElse(Box::new(LetElse { pat, pat_pos, ty, init, els, els_pos, pos })))
+    }
+
     // `=`, `+=`, ..
     fn assign_op(&mut self) -> Option<Option<BinOp>> {
         let op = match self.peek() {
@@ -502,7 +603,11 @@ impl Parser {
                 Tok::Let => {
                     self.bump();
                     let mutable = self.eat(&Tok::Mut);
-                    let name = self.ident()?;
+                    if !mutable && self.at_variant() {
+                        stmts.push(self.let_else(pos)?);
+                        continue;
+                    }
+                    let name = self.new_name()?;
                     let ty = if self.eat(&Tok::Colon) { Some(self.ty()?) } else { None };
                     self.expect(Tok::Eq)?;
                     let init = self.expr(false)?;
@@ -611,7 +716,7 @@ impl Parser {
         while self.peek() == &Tok::As {
             let pos = self.pos();
             self.bump();
-            let t = self.ty()?;
+            let t = self.cast_ty()?;
             e = Expr { kind: ExprKind::Cast(Box::new(e), t), pos };
         }
         Ok(e)
@@ -784,6 +889,12 @@ impl Parser {
                 self.bump();
                 let variant = self.ident()?;
                 self.variant(name, variant, ns)?
+            }
+            Tok::Ident(name) if of_option(&name) => {
+                if self.peek() == &Tok::ColonColon {
+                    return err(pos, format!("`{name}` takes no type here: give the variable one, `let x: Option<T> = ..`"));
+                }
+                self.variant("Option".into(), name, true)?
             }
             Tok::Ident(name) => {
                 // call: name(...) or name::<T>(...)

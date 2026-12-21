@@ -4,6 +4,7 @@ use crate::lexer::{Digits, Pos};
 #[derive(Debug, Clone)]
 pub enum TypeAst {
     Named(String, Pos),
+    Of(String, Vec<TypeAst>, Pos), // `Option<i64>`: an enum with these types for its parameters
     Ptr(Box<TypeAst>),
     // `fn(i64, i32) -> i64`: address of a function with the platform C calling convention
     Fn(Vec<TypeAst>, Option<Box<TypeAst>>),
@@ -21,16 +22,18 @@ pub struct StructDef {
     pub pos: Pos,
 }
 
-// `enum NAME [: tag type] { A, B = 5, C(T, T), D { x: T } }`: one of these, with its values
-#[derive(Debug)]
+// `enum NAME[<T, U>] [: tag type] { A, B = 5, C(T, T), D { x: T } }`: one of these, with its
+// values. With parameters it is a different enum for every list of types.
+#[derive(Debug, Clone)]
 pub struct EnumDef {
     pub name: String,
+    pub params: Vec<String>,
     pub tag: Option<TypeAst>,
     pub variants: Vec<VariantDef>,
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VariantDef {
     pub name: String,
     pub fields: Vec<(String, TypeAst)>, // those of `C(T, T)` are called 0 and 1
@@ -208,6 +211,7 @@ pub enum UnOp {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Let { name: String, mutable: bool, ty: Option<TypeAst>, init: Expr, pos: Pos },
+    LetElse(Box<LetElse>),
     Assign { target: Expr, op: Option<BinOp>, value: Expr, pos: Pos },
     Expr(Expr),
     While { cond: Expr, body: Block },
@@ -217,6 +221,19 @@ pub enum Stmt {
     Break(Pos),
     Continue(Pos),
     Return(Option<Expr>, Pos),
+}
+
+// `let pattern [: T] = init else { .. };`: names for the values in it, which the rest of the
+// block uses; the `else` does not go on
+#[derive(Debug, Clone)]
+pub struct LetElse {
+    pub pat: Pattern,
+    pub pat_pos: Pos,
+    pub ty: Option<TypeAst>,
+    pub init: Expr,
+    pub els: Block,
+    pub els_pos: Pos,
+    pub pos: Pos,
 }
 
 // One name of a `for` over elements: `[mut] name in slice`, or a number that goes along,
@@ -260,6 +277,13 @@ pub enum ExprKind {
     AddrOf(Box<Expr>),             // &place
     ArrayLit(Vec<Expr>),           // [a, b, c]
     ArrayRepeat(Box<Expr>, Box<Expr>), // [x; N], N constant
+}
+
+impl EnumDef {
+    // as it is written; the variants of `Option` need no name before them
+    pub fn variant_name(&self, v: &VariantDef) -> String {
+        if self.name == "Option" { v.name.clone() } else { format!("{}::{}", self.name, v.name) }
+    }
 }
 
 impl Program {

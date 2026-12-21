@@ -1172,3 +1172,137 @@ fn bind_for_used_files() {
         assert_eq!(text(&o.stdout), "7\n", "{}", text(&o.stderr));
     }
 }
+
+#[test]
+fn option() {
+    expected_output("option.k", &[]);
+    expected_output("option.k", &["--debug", "--verify"]);
+}
+
+// types for the parameters of enums: from the context, from the values, inside each other, by
+// value and through pointers; `let .. else` with places, pointers, constants and `mut`
+#[test]
+fn enums_with_types() {
+    let code = r#"
+enum Result<T, E> { Ok(T), Err(E) }
+enum Plain { P(i32), Q }
+type Found = Option<i64>;
+type DW = u32;
+struct S { o: Option<*S>, v: Vec<Option<[u8]>>, n: i32 }
+struct Pt { x: f32, y: f32 }
+static mut table: [Option<i32>; 4];
+static fixed: Result<i32, [u8]> = Result::Err("bad");
+static some: Option<Pt> = Some(Pt { x: 1.5, y: 2.5 });
+inline fn half(n: i64) -> Option<i64> { if n % 2 != 0 { return None; } Some(n / 2) }
+fn quarter(n: i64) -> Option<i64> { let Some(h) = half(n) else { return None; }; half(h) }
+fn find(p: *S, n: i32) -> Option<*S> {
+    let mut at = p;
+    loop {
+        if at.n == n { return Some(at); }
+        let Some(next) = at.o else { return None; };
+        at = next;
+    }
+}
+fn cmp(a: i64, b: u32) -> bool { a as DW < b && a as u32 < b }
+fn shifted(p: *Option<i64>) -> i64 { let Some(x) = (p as *Option<i64>)[1] else { return -1; }; x }
+fn cast2(p: *void) -> i64 { let q = p as *Option<Option<i64>>; match q { Some(Some(x)) => x, Some(None) => -1, None => -2 } }
+fn key(p: Plain) -> i32 { let Plain::P(k) = p else { return 0; }; k }
+fn text(s: [u8]) -> bool { let Some("yes") = Some(s) else { return false; }; true }
+fn ptr(p: *Option<i64>) { match p { Some(mut n) => n += 1, None => {} } let Some(mut n) = p else { return; }; n += 100; }
+fn addr(o: Option<Pt>) -> f32 { let Some(mut q) = o else { return 0.0; }; let r = &q; r.x += 1.0; q.x + q.y }
+fn vecs() -> Option<f32x4> { Some(f32x4(1.0, 2.0, 3.0, 4.0)) }
+fn main() {
+    match quarter(12) { Some(n) => print(n), None => print("none") }
+    match quarter(6) { Some(n) => print(n), None => print("none") }
+    let mut a = S { n: 1, .. }; let mut b = S { n: 2, .. };
+    a.o = Some(&b);
+    a.v.push(Some("abc")); a.v.push(None);
+    for x in a.v { match x { Some(t) => print("{}", t), None => print("-") } }
+    let Some(f) = find(&a, 2) else { return; };
+    print(f.n);
+    print(match find(&a, 3) { None => 1, Some(_) => 2 });
+    print("{} {}", cmp(3, 4), cmp(5, 4));
+    let mut two = [Some(1), Some(77)];
+    print(shifted(&two[0]));
+    let c = true;
+    let i = if c { None } else { Some(2i32) };
+    let j = if c { Some(two[1]) } else { None };
+    print(match i { Some(n) => n, None => -9 });
+    print(cast2(&j));
+    let k: Option<Option<i64>> = Some(None); print(cast2(&k));
+    let f2: Found = Found::Some(4); let Found::Some(q) = f2 else { return; }; print(q);
+    print("{} {}", key(Plain::P(5)), key(Plain::Q));
+    print("{} {}", text("yes"), text("no"));
+    ptr(&two[0]); print(match two[0] { Some(n) => n, _ => 0 });
+    print(addr(some));
+    let Result::Err(m) = fixed else { return; }; print("{}", m);
+    print(match table[2] { None => "zero", Some(_) => "?" });
+    table[2] = Some(3); print(match table[2] { None => "zero", Some(_) => "set" });
+    let Some(v) = vecs() else { return; }; print(v.w);
+    let r: Result<i64, [u8]> = if c { Result::Ok(1) } else { Result::Err("x") };
+    print(match r { Result::Ok(n) => n, Result::Err(e) => e.len });
+    let Some(w) = Some(half(10)) else { return; }; print(match w { Some(n) => n, None => 0 });
+    let Some(z): Option<u8> = None else { print("no"); return; };
+}
+"#;
+    let want = "3\nnone\nabc\n-\n2\n1\n1 0\n77\n-9\n77\n-1\n4\n5 0\n1 0\n2\n5\nbad\nzero\nset\n4\n1\n5\nno\n";
+    let d = dir("enums_with_types");
+    let src = source(&d, "types.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.to_string(), String::new()));
+        }
+    }
+}
+
+#[test]
+fn option_errors() {
+    let d = dir("option_errors");
+    let known = "is not known here: write it, as in `let x:";
+    for (line, want) in [
+        ("let a = None;", known),
+        ("let a = R::Ok(1);", known),
+        ("let a: Option = None;", "write the types: `Option<T>`"),
+        ("let a: Option<i32, i32> = None;", "`Option<T>` takes 1 type(s), 2 given"),
+        ("let a: P<i32> = P::B;", "`P` is not an enum with types as parameters"),
+        ("let a: Option<i64> = Some(1u8);", "value of `Some`: expected `i64`, found `u8`"),
+        ("let a: Option<i64> = o;", "expected `Option<i64>`, found `Option<i32>`"),
+        ("let a = Some(1, 2);", "`Some` has 1 value(s), 2 given"),
+        ("let a = Some(g());", "a value is needed, found `()`"),
+        ("let a = o == None;", "which has values (use `match`)"),
+        ("let Some = 3;", "a `let` with a pattern needs an `else`"),
+        ("let Some(a) = o;", "a `let` with a pattern needs an `else`"),
+        ("let Some(a) = o else { g(); };", "this `else` must leave"),
+        ("let Some(a) = o else { return a as i64; };", "unknown variable `a`"),
+        ("let Some(a) = o else { return 1; }; a = 2;", "cannot assign to `a`: declare it with `let mut`"),
+        ("let Some(a) = p else { return 1; };", "pattern: expected `P`, found `Option<T>`"),
+        ("let P::A(a) = o else { return 1; };", "pattern: expected `Option<i32>`, found `P`"),
+        ("let Some(a) = if x > 1 { o } else { o } else { return 1; };", "in parentheses"),
+        ("let mut Some(a) = o else { return 1; };", "`Some` is a variant of `Option` and cannot be a name"),
+        ("match o { None => {} }", "does not handle `Some`"),
+        ("return Some(1);", "expected `i64`, found `Option<i64>`"),
+    ] {
+        let e = compile_error(&d, &format!("enum R<T, E> {{ Ok(T), Err(E) }} enum P {{ A(i32), B }} fn g() {{}}\nfn f(o: Option<i32>, p: P, x: i64) -> i64 {{\n{line}\n0 }}\nfn main() {{}}"));
+        assert!(e.contains("error.k:3:") && e.contains(want), "{line}: {e}");
+    }
+    for (code, want) in [
+        ("enum G<T> { A }", "no variant of `G<T>` uses `T`"),
+        ("enum G<T, T> { A(T) }", "`T` is there twice"),
+        ("enum G<T> { A(Foo) }", "unknown type `Foo`"),
+        ("enum G<T> { A(G<T>) } fn f(x: G<i32>) {}", "enum `G<i32>` contains itself by value"),
+        ("struct S { o: Option<S> }", "struct `S` contains itself by value"),
+        ("enum G<T> { A(*G<*T>), B(T) } fn f(x: G<i32>) {}", "leads to types inside types without end"),
+        ("struct S<T> { x: T }", "only an `enum` can"),
+        ("fn f<T>(x: T) {}", "only an `enum` can"),
+        ("fn Some(x: i32) {}", "cannot be a name"),
+        ("type A = Option<A>;", "type `A` is defined by itself"),
+        ("extern fn abs(x: Option<i32>) -> i32;", "cannot cross the C calling convention"),
+        ("static s: i32 = Some(1);", "expected `i32`, found `Option<T>`"),
+        ("enum G<T> { A(T) } struct G { x: i32 }", "type `G` defined twice"),
+    ] {
+        let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+    // a type of one's own named `Option` replaces the one that every program has
+    numbers("own_option", "enum Option { None, Some(i32) } fn f() -> Option { Some(3) } fn main() { let Some(x) = f() else { return; }; print(x); }", "3");
+}

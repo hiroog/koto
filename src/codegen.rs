@@ -9,6 +9,7 @@
 //  * No implicit numeric conversions. Use `as`.
 //  * The only optimizations are Cranelift's (register allocation, instruction
 //    selection, simple local cleanups). No inlining, no vectorization, no reordering.
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -38,9 +39,11 @@ macro_rules! val {
     }};
 }
 
+mod generic;
 mod list;
 mod matching;
-use matching::{EnumInfo, EnumTag};
+use generic::Generic;
+use matching::{EnumInfo, EnumTag, Which};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Ty {
@@ -126,6 +129,12 @@ fn chunk_ir(l: Lane) -> ir::Type {
     }
 }
 
+// what types are laid out from (needed until all structs are done)
+struct Defs<'d> {
+    structs: &'d [StructDef],
+    enums: &'d [&'d EnumDef], // those without parameters
+}
+
 struct FieldInfo {
     name: String,
     ty: Ty,
@@ -133,7 +142,6 @@ struct FieldInfo {
     leaf_start: usize,
 }
 
-#[derive(Default)]
 struct StructInfo { // or a variant of an enum
     name: String,
     fields: Vec<FieldInfo>,
@@ -167,11 +175,17 @@ impl StructInfo {
 }
 
 pub struct Types {
-    structs: Vec<StructInfo>,
+    structs: Vec<OnceCell<StructInfo>>, // set when it is laid out
     by_name: HashMap<String, usize>,
-    enums: Vec<EnumInfo>,
-    tags: Vec<EnumTag>,
+    // Those without parameters come first; one with types for its parameters is added when
+    // the first use of it is found, also while functions are compiled. They are kept until
+    // the compiler ends, so that references to them stay valid (see `tag` and `info`).
+    enums: RefCell<Vec<&'static EnumTag>>,
     enum_names: HashMap<String, usize>,
+    generics: Vec<Generic>,
+    generic_names: HashMap<String, usize>,
+    pending: RefCell<Vec<usize>>, // enums that were added and are not laid out yet
+    active: RefCell<Vec<Ty>>,     // what is being laid out right now
     laid_out: bool, // are the sizes known?
     opaque: HashSet<usize>,            // `struct X;`
     aliases: HashMap<String, TypeAst>, // `type X = T;`
@@ -209,24 +223,34 @@ impl Types {
             }
         }
         let mut enum_names = HashMap::new();
-        for (i, d) in enums.iter().enumerate() {
+        let (generics, plain): (Vec<&EnumDef>, Vec<&EnumDef>) = enums.iter().partition(|d| !d.params.is_empty());
+        for (i, d) in plain.iter().enumerate() {
             if by_name.contains_key(&d.name) || enum_names.insert(d.name.clone(), i).is_some() {
+                return err(d.pos, format!("type `{}` defined twice", d.name));
+            }
+        }
+        let mut generic_names = HashMap::new();
+        for (i, d) in generics.iter().enumerate() {
+            if by_name.contains_key(&d.name) || enum_names.contains_key(&d.name) || generic_names.insert(d.name.clone(), i).is_some() {
                 return err(d.pos, format!("type `{}` defined twice", d.name));
             }
         }
         let mut aliases = HashMap::new();
         for d in type_defs {
-            if by_name.contains_key(&d.name) || enum_names.contains_key(&d.name) || aliases.insert(d.name.clone(), d.ty.clone()).is_some() {
+            if by_name.contains_key(&d.name) || enum_names.contains_key(&d.name) || generic_names.contains_key(&d.name) || aliases.insert(d.name.clone(), d.ty.clone()).is_some() {
                 return err(d.pos, format!("type `{}` defined twice", d.name));
             }
         }
         let opaque = (0..defs.len()).filter(|&i| defs[i].opaque).collect();
         let mut t = Types {
-            structs: defs.iter().map(|_| StructInfo::default()).collect(),
+            structs: defs.iter().map(|_| OnceCell::new()).collect(),
             by_name,
-            enums: enums.iter().map(|_| EnumInfo::default()).collect(),
-            tags: Vec::new(),
+            enums: RefCell::default(),
             enum_names,
+            generics: Vec::new(),
+            generic_names,
+            pending: RefCell::default(),
+            active: RefCell::default(),
             laid_out: false,
             opaque,
             aliases,
@@ -238,10 +262,10 @@ impl Types {
                 return err(d.pos, format!("type `{}` is defined by itself", d.name));
             }
         }
-        for d in enums {
-            let tag = EnumTag::of(d, &t)?;
-            t.tags.push(tag);
+        for d in &plain {
+            t.add_enum(EnumTag::of(d, &t)?);
         }
+        t.add_generics(generics)?;
         // array lengths in structs need the constants, `size_of` in a constant needs the
         // structs: constants without `size_of` first, then the structs, then the others
         let mut by_const = HashMap::new();
@@ -253,10 +277,14 @@ impl Types {
         for c in consts {
             t.eval_const(c, &by_const, false, &mut Vec::new())?;
         }
-        let mut state = vec![0u8; defs.len() + enums.len()];
-        for i in 0..state.len() {
-            t.layout(i, defs, enums, &mut state)?;
+        let defs = Defs { structs: defs, enums: &plain };
+        for i in 0..defs.structs.len() {
+            t.lay_out(&Ty::Struct(i), &defs)?;
         }
+        for i in 0..plain.len() {
+            t.lay_out(&t.enum_ty(i), &defs)?;
+        }
+        t.lay_out_pending(&defs)?;
         t.laid_out = true;
         for c in consts {
             t.eval_const(c, &by_const, true, &mut Vec::new())?;
@@ -290,7 +318,7 @@ impl Types {
             let Some(ty) = &c.ty else {
                 let (ty, v) = self.const_expr(&c.value, None)?;
                 let known = |n: &str| self.untyped.contains_key(n);
-                if !is_flexible(&c.value, &|_| false, &known) || !(ty.is_int() || ty.is_float()) {
+                if !is_flexible(&c.value, &|_| false, &known, &|_| false) || !(ty.is_int() || ty.is_float()) {
                     return err(c.pos, format!("write the type: `const {}: {} = ..` (without one, only numbers without a type can be the value)", c.name, self.show(&ty)));
                 }
                 self.untyped.insert(c.name.clone(), c.value.clone());
@@ -361,11 +389,10 @@ impl Types {
                 Ok((it, Const::Int(size)))
             }
             ExprKind::Variant(x) => {
-                let (i, k) = self.variant(&x.ty, &x.name, e.pos)?;
-                if !self.tags[i].plain || x.form != Form::Unit {
-                    return err(e.pos, "a constant can only be an enum without values");
+                match self.variant(&x.ty, &x.name, None, e.pos)? {
+                    Which::Known(i, k) if self.tag(i).plain && x.form == Form::Unit => Ok((self.enum_ty(i), Const::Int(self.tag(i).variants[k].1))),
+                    _ => err(e.pos, "a constant can only be an enum without values"),
                 }
-                Ok((self.enum_ty(i), Const::Int(self.tags[i].variants[k].1)))
             }
             ExprKind::Unary(op, x) => {
                 if let (UnOp::Neg, ExprKind::Int(v, suf, Digits::Decimal)) = (op, &x.kind) {
@@ -385,7 +412,7 @@ impl Types {
                 let to = self.resolve(to)?;
                 let (mut from, v) = self.const_expr(x, None)?;
                 if let (Ty::Enum(i, _), true) = (&from, to.is_int()) {
-                    from = self.tags[*i].ty.clone(); // its number
+                    from = self.tag(*i).ty.clone(); // its number
                 }
                 let r = match (v, &to) {
                     _ if from == to => v,
@@ -414,7 +441,7 @@ impl Types {
                 let (lt, lv, rt, rv);
                 let size_of = |n: &str| n == "size_of";
                 let untyped = |n: &str| self.untyped.contains_key(n);
-                if is_flexible(l, &size_of, &untyped) && !is_flexible(r, &size_of, &untyped) {
+                if is_flexible(l, &size_of, &untyped, &|_| false) && !is_flexible(r, &size_of, &untyped, &|_| false) {
                     (rt, rv) = self.const_expr(r, exp)?;
                     (lt, lv) = self.const_expr(l, Some(&rt))?;
                 } else {
@@ -499,52 +526,68 @@ impl Types {
         Ok((t, v))
     }
 
-    // compute layout of struct i, or of enum i - defs.len(), after its by-value dependencies
-    // (detects infinite size)
-    fn layout(&mut self, i: usize, defs: &[StructDef], enums: &[EnumDef], state: &mut [u8]) -> R<()> {
-        if state[i] == 2 {
+    // Compute the layout of a struct or an enum, after those that it holds by value (detects
+    // infinite size).
+    fn lay_out(&self, t: &Ty, defs: &Defs) -> R<()> {
+        let done = match t {
+            Ty::Struct(i) => self.structs[*i].get().is_some(),
+            Ty::Enum(i, _) => self.tag(*i).info.get().is_some(),
+            _ => true,
+        };
+        if done {
             return Ok(());
         }
-        if state[i] == 1 {
-            let (what, name, pos) = if i < defs.len() { ("struct", &defs[i].name, defs[i].pos) } else { ("enum", &enums[i - defs.len()].name, enums[i - defs.len()].pos) };
-            return err(pos, format!("{what} `{name}` contains itself by value (use a pointer)"));
+        if self.active.borrow().contains(t) {
+            let (what, pos) = match t {
+                Ty::Struct(i) => ("struct", defs.structs[*i].pos),
+                Ty::Enum(i, _) => ("enum", self.enum_def(*i, defs).pos),
+                _ => unreachable!("done"),
+            };
+            return err(pos, format!("{what} `{}` contains itself by value (use a pointer)", self.show(t)));
         }
-        state[i] = 1;
-        if let Some(d) = defs.get(i) {
-            let s = self.lay_out_fields(d.name.clone(), &d.fields, d.pos, 0, defs, enums, state)?;
-            self.structs[i] = StructInfo { opaque: d.opaque, ..s };
-        } else {
-            let (k, d) = (i - defs.len(), &enums[i - defs.len()]);
-            let (tag, _) = self.size_align(&self.tags[k].ty);
-            let mut variants = Vec::new();
-            for v in &d.variants {
-                variants.push(self.lay_out_fields(format!("{}::{}", d.name, v.name), &v.fields, v.pos, tag, defs, enums, state)?);
+        self.active.borrow_mut().push(t.clone());
+        let r = self.lay_out_now(t, defs);
+        self.active.borrow_mut().pop();
+        r
+    }
+
+    fn lay_out_now(&self, t: &Ty, defs: &Defs) -> R<()> {
+        match t {
+            Ty::Struct(i) => {
+                let d = &defs.structs[*i];
+                let s = self.lay_out_fields(d.name.clone(), &d.fields, d.pos, 0, defs, &[])?;
+                let _ = self.structs[*i].set(StructInfo { opaque: d.opaque, ..s });
             }
-            self.enums[k] = self.lay_out_enum(k, variants);
+            Ty::Enum(i, _) => {
+                let (tag, d) = (self.tag(*i), self.enum_def(*i, defs));
+                let args = tag.args(d);
+                let (size, _) = self.size_align(&tag.ty);
+                let mut variants = Vec::new();
+                for v in &d.variants {
+                    variants.push(self.lay_out_fields(d.variant_name(v), &v.fields, v.pos, size, defs, &args)?);
+                }
+                let _ = tag.info.set(self.lay_out_enum(tag, variants));
+            }
+            _ => unreachable!("a struct or an enum"),
         }
-        state[i] = 2;
         Ok(())
     }
 
     // fields one after another, from offset `start` on (after the tag of an enum)
-    fn lay_out_fields(&mut self, name: String, list: &[(String, TypeAst)], pos: Pos, start: u32, defs: &[StructDef], enums: &[EnumDef], state: &mut [u8]) -> R<StructInfo> {
+    fn lay_out_fields(&self, name: String, list: &[(String, TypeAst)], pos: Pos, start: u32, defs: &Defs, args: &generic::Args) -> R<StructInfo> {
         let mut fields = Vec::new();
         let (mut off, mut align, mut leaves) = (start, start.max(1), 0usize);
         for (fname, fty) in list {
             if fields.iter().any(|f: &FieldInfo| &f.name == fname) {
                 return err(pos, format!("field `{fname}` defined twice"));
             }
-            let ty = self.resolve(fty)?;
+            let ty = self.resolve_in(fty, args)?;
             // a struct or enum held by value (directly or as array elements) is laid out first
             let mut inner = &ty;
             while let Ty::Array(e, _) = inner {
                 inner = e;
             }
-            match inner {
-                Ty::Struct(j) => self.layout(*j, defs, enums, state)?,
-                Ty::Enum(j, _) => self.layout(defs.len() + j, defs, enums, state)?,
-                _ => {}
-            }
+            self.lay_out(inner, defs)?;
             let ((fs, fa), nl) = (self.size_align(&ty), self.nleaves(&ty));
             off = off.next_multiple_of(fa);
             fields.push(FieldInfo { name: fname.clone(), ty, offset: off, leaf_start: leaves });
@@ -562,7 +605,7 @@ impl Types {
         for step in path {
             t = match (step, &t) {
                 (Step::Field(f), Ty::List(_)) if f == "len" => Ty::I64,
-                (Step::Field(f), Ty::Struct(i)) => match self.structs[*i].fields.iter().find(|x| &x.name == f) {
+                (Step::Field(f), Ty::Struct(i)) => match self.struct_info(*i).fields.iter().find(|x| &x.name == f) {
                     Some(x) => x.ty.clone(),
                     None => return false,
                 },
@@ -583,6 +626,7 @@ impl Types {
             }
             TypeAst::Ptr(t) | TypeAst::Array(t, _) | TypeAst::Slice(t) | TypeAst::List(t) => self.names_itself(t, name, depth),
             TypeAst::Fn(ps, r) => ps.iter().chain(r.as_deref()).any(|t| self.names_itself(t, name, depth)),
+            TypeAst::Of(_, args, _) => args.iter().any(|t| self.names_itself(t, name, depth)),
         }
     }
 
@@ -594,9 +638,26 @@ impl Types {
         }
     }
 
+    fn struct_info(&self, i: usize) -> &StructInfo {
+        self.structs[i].get().expect("laid out")
+    }
+
+    fn tag(&self, i: usize) -> &'static EnumTag {
+        self.enums.borrow()[i]
+    }
+
+    fn info(&self, i: usize) -> &'static EnumInfo {
+        self.tag(i).info.get().expect("laid out")
+    }
+
     // a type that values can have
     fn resolve(&self, t: &TypeAst) -> R<Ty> {
-        let ty = self.resolve_any(t)?;
+        self.resolve_in(t, &[])
+    }
+
+    // the same, inside an enum with these types for its parameters
+    fn resolve_in(&self, t: &TypeAst, args: &generic::Args) -> R<Ty> {
+        let ty = self.resolve_any(t, args)?;
         match (&ty, t) {
             (Ty::Struct(i), TypeAst::Named(n, pos)) if self.opaque.contains(i) => {
                 err(*pos, format!("only the name of `{n}` is known (`struct {n};`): it can only be used as `*{n}`"))
@@ -606,21 +667,32 @@ impl Types {
     }
 
     // a type that a pointer can point to
-    fn resolve_any(&self, t: &TypeAst) -> R<Ty> {
+    fn resolve_any(&self, t: &TypeAst, args: &generic::Args) -> R<Ty> {
         Ok(match t {
             TypeAst::Ptr(inner) if matches!(&**inner, TypeAst::Named(n, _) if n == "void") => Ty::Ptr(Box::new(Ty::Void)),
-            TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve_any(inner)?)),
-            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve(e)?), self.array_len(n)?),
-            TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve(e)?)),
-            TypeAst::List(e) => Ty::List(Box::new(self.resolve(e)?)),
+            TypeAst::Ptr(inner) => Ty::Ptr(Box::new(self.resolve_any(inner, args)?)),
+            TypeAst::Array(e, n) => Ty::Array(Box::new(self.resolve_in(e, args)?), self.array_len(n)?),
+            TypeAst::Slice(e) => Ty::Slice(Box::new(self.resolve_in(e, args)?)),
+            TypeAst::List(e) => Ty::List(Box::new(self.resolve_in(e, args)?)),
             TypeAst::Fn(ps, r) => {
-                let ps = ps.iter().map(|p| self.resolve(p)).collect::<R<Vec<_>>>()?;
+                let ps = ps.iter().map(|p| self.resolve_in(p, args)).collect::<R<Vec<_>>>()?;
                 let r = match r {
-                    Some(r) => self.resolve(r)?,
+                    Some(r) => self.resolve_in(r, args)?,
                     None => Ty::Unit,
                 };
                 Ty::FnPtr(ps, Box::new(r))
             }
+            TypeAst::Of(n, list, pos) => {
+                let list = list.iter().map(|t| self.resolve_in(t, args)).collect::<R<Vec<_>>>()?;
+                match self.generic_names.get(n) {
+                    Some(&g) => self.instance(g, list, *pos)?,
+                    None => return err(*pos, format!("`{n}` is not an enum with types as parameters")),
+                }
+            }
+            TypeAst::Named(n, pos) if args.iter().any(|a| a.0 == *n) => match args.iter().find(|a| a.0 == *n) {
+                Some((_, Some(t))) => t.clone(),
+                _ => return err(*pos, format!("the type `{n}` is not known here")),
+            },
             TypeAst::Named(n, pos) => match n.as_str() {
                 "i8" => Ty::I8,
                 "i16" => Ty::I16,
@@ -641,9 +713,12 @@ impl Types {
                 "m32x4" => Ty::Vec(Lane::Mask, 4),
                 "m32x8" => Ty::Vec(Lane::Mask, 8),
                 _ if self.enum_names.contains_key(n) => self.enum_ty(self.enum_names[n]),
+                _ if self.generic_names.contains_key(n) => {
+                    return err(*pos, format!("write the types: `{}`", self.generics[self.generic_names[n]].written()));
+                }
                 _ => match (self.by_name.get(n), self.aliases.get(n)) {
                     (Some(&i), _) => Ty::Struct(i),
-                    (None, Some(t)) => return self.resolve_any(t),
+                    (None, Some(t)) => return self.resolve_any(t, &[]),
                     _ => return err(*pos, format!("unknown type `{n}`")),
                 },
             },
@@ -659,8 +734,8 @@ impl Types {
             Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
             Ty::Slice(_) => (16, 8),
             Ty::List(_) => (24, 8),
-            Ty::Struct(i) => (self.structs[*i].size, self.structs[*i].align),
-            Ty::Enum(i, _) => (self.enums[*i].size, self.enums[*i].align),
+            Ty::Struct(i) => (self.struct_info(*i).size, self.struct_info(*i).align),
+            Ty::Enum(i, _) => (self.info(*i).size, self.info(*i).align),
             Ty::Vec(_, n) => (*n as u32 * 4, *n as u32 * 4),
             Ty::Array(e, n) => {
                 let (s, a) = self.size_align(e);
@@ -687,7 +762,7 @@ impl Types {
         if let Some(it) = Self::scalar_ir(t) {
             out.push((base, it));
         } else if let Ty::Struct(i) = t {
-            for f in &self.structs[*i].fields {
+            for f in &self.struct_info(*i).fields {
                 self.leaves(&f.ty, base + f.offset, out);
             }
         } else if let Ty::Vec(l, n) = t {
@@ -704,8 +779,8 @@ impl Types {
         } else if let Ty::List(_) = t {
             out.extend([(base, types::I64), (base + 8, types::I64), (base + 16, types::I64)]);
         } else if let Ty::Enum(i, _) = t {
-            out.push((base, Self::scalar_ir(&self.tags[*i].ty).unwrap()));
-            out.extend(self.enums[*i].slots.iter().map(|&(off, t)| (base + off, t)));
+            out.push((base, Self::scalar_ir(&self.tag(*i).ty).unwrap()));
+            out.extend(self.info(*i).slots.iter().map(|&(off, t)| (base + off, t)));
         }
     }
 
@@ -717,12 +792,12 @@ impl Types {
 
     fn nleaves(&self, t: &Ty) -> usize {
         match t {
-            Ty::Struct(i) => self.structs[*i].nleaves,
+            Ty::Struct(i) => self.struct_info(*i).nleaves,
             Ty::Unit | Ty::Never | Ty::Void => 0,
             Ty::Vec(_, n) => *n as usize / 4,
             Ty::Slice(_) => 2,
             Ty::List(_) => 3,
-            Ty::Enum(i, None) => 1 + self.enums[*i].slots.len(),
+            Ty::Enum(i, None) => 1 + self.info(*i).slots.len(),
             Ty::Array(e, n) => self.nleaves(e) * *n as usize,
             _ => 1,
         }
@@ -745,8 +820,8 @@ impl Types {
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
             Ty::Ptr(t) => format!("*{}", self.show(t)),
-            Ty::Struct(i) => self.structs[*i].name.clone(),
-            Ty::Enum(i, _) => self.tags[*i].name.clone(),
+            Ty::Struct(i) => self.by_name.iter().find(|x| x.1 == i).unwrap().0.clone(), // it may not be laid out yet
+            Ty::Enum(i, _) => self.tag(*i).name.clone(),
             Ty::Vec(l, n) => format!("{}x{n}", match l { Lane::F32 => "f32", Lane::I32 => "i32", Lane::Mask => "m32" }),
             Ty::Array(e, n) => format!("[{}; {n}]", self.show(e)),
             Ty::Slice(e) => format!("[{}]", self.show(e)),
@@ -781,7 +856,7 @@ impl Types {
             let Some(it) = Self::scalar_ir(t) else {
                 return err(pos, format!("{what}: `{}` cannot cross the C calling convention (numbers, pointers and structs only)", self.show(t)));
             };
-            let t = if let Ty::Enum(i, _) = t { &self.tags[*i].ty } else { t };
+            let t = if let Ty::Enum(i, _) = t { &self.tag(*i).ty } else { t };
             Ok(match t {
                 Ty::Bool | Ty::U8 | Ty::U16 | Ty::U32 => AbiParam::new(it).uext(),
                 Ty::I8 | Ty::I16 | Ty::I32 => AbiParam::new(it).sext(),
@@ -1413,7 +1488,7 @@ impl StaticImage<'_> {
             }
             (ExprKind::StructLit { name, fields, rest }, Ty::Struct(si)) => {
                 let types = self.types;
-                let s = &types.structs[*si];
+                let s = types.struct_info(*si);
                 if types.struct_named(name) != Some(*si) {
                     return err(e.pos, format!("static initializer: expected `{}`, found `{name}`", s.name));
                 }
@@ -1663,6 +1738,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 let local = self.bind(name, &v.ty, &v.vals, *mutable);
                 self.scopes.last_mut().unwrap().insert(name.clone(), local);
+            }
+            Stmt::LetElse(l) => {
+                self.at_line(l.pos);
+                self.let_else(l)?;
             }
             Stmt::Assign { target, op, value, pos } => {
                 let place = match self.place(target)? {
@@ -2347,7 +2426,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let Ty::Struct(si) = ty else {
             return err(pos, format!("`{}` has no field `{fname}` (not a struct)", self.show(ty)));
         };
-        let s = &self.types.structs[*si];
+        let s = self.types.struct_info(*si);
         match s.fields.iter().find(|f| f.name == fname) {
             Some(f) => Ok((f.ty.clone(), f.offset, f.leaf_start)),
             None if s.opaque => err(pos, format!("the fields of `{}` are not known (`struct {0};`)", s.name)),
@@ -2589,7 +2668,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return err(e.pos, format!("unknown struct `{name}`"));
                 };
                 let types = self.types;
-                let s = &types.structs[si];
+                let s = types.struct_info(si);
                 let mut got: Vec<Option<V>> = vec![None; s.fields.len()];
                 for (k, (fname, fe)) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
                     let v = val!(self, fe, Some(&s.fields[k].ty));
@@ -2606,7 +2685,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(V { ty: Ty::Struct(si), vals })
             }
             ExprKind::Variant(x) if x.ty == "Vec" && !self.types.enum_names.contains_key("Vec") => self.new_list(x, exp, e.pos),
-            ExprKind::Variant(x) => self.variant_value(x, e.pos),
+            ExprKind::Variant(x) => self.variant_value(x, exp, e.pos),
             ExprKind::Match(on, arms) => self.match_expr(on, arms, exp, e.pos),
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
@@ -2763,7 +2842,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn flexible(&self, e: &Expr) -> bool {
-        is_flexible(e, &|n| self.is_builtin(n), &|n| self.is_untyped(n))
+        is_flexible(e, &|n| self.is_builtin(n), &|n| self.is_untyped(n), &|n| self.types.generic_names.contains_key(n))
     }
 
     // The type for `e` when it is flexible and the operand `other`, which must have the same
@@ -2799,7 +2878,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     t => t,
                 };
                 match &t {
-                    Ty::Struct(i) => types.structs[*i].fields.iter().find(|x| x.name == *f).map(|x| x.ty.clone()),
+                    Ty::Struct(i) => types.struct_info(*i).fields.iter().find(|x| x.name == *f).map(|x| x.ty.clone()),
                     Ty::Slice(e) | Ty::List(e) if f == "ptr" => Some(Ty::Ptr(e.clone())),
                     Ty::Slice(_) | Ty::List(_) => Some(Ty::I64),
                     t => t.lane_ty(),
@@ -2828,7 +2907,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             ExprKind::Cast(_, t) => types.resolve(t).ok(),
             ExprKind::StructLit { name, .. } => types.struct_named(name).map(Ty::Struct),
-            ExprKind::Variant(x) => types.variant(&x.ty, &x.name, e.pos).ok().map(|v| types.enum_ty(v.0)),
+            ExprKind::Variant(x) => match types.variant(&x.ty, &x.name, None, e.pos).ok()? {
+                Which::Known(i, _) => Some(types.enum_ty(i)),
+                Which::Open(g, k) => types.infer(g, k, x, |e| self.type_of(e), e.pos),
+            },
             // an arm without names of its own
             ExprKind::Match(_, arms) => arms
                 .iter()
@@ -3068,7 +3150,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     fn cast(&mut self, v: V, to: Ty, pos: Pos) -> R<V> {
         let from = match &v.ty {
-            Ty::Enum(i, Some(_)) if to.is_int() => self.types.tags[*i].ty.clone(), // its number
+            Ty::Enum(i, Some(_)) if to.is_int() => self.types.tag(*i).ty.clone(), // its number
             t => t.clone(),
         };
         if from == to {
@@ -3926,6 +4008,10 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { init, .. } => walk_expr(init, f),
+            Stmt::LetElse(l) => {
+                walk_expr(&l.init, f);
+                walk_block(&l.els, f);
+            }
             Stmt::Assign { target, value, .. } => {
                 walk_expr(target, f);
                 walk_expr(value, f);
@@ -4011,9 +4097,10 @@ fn own_type(digits: Digits) -> Ty {
 
 // Is `e` made only of literals without a suffix, so that it takes whatever type its context
 // needs? `builtin(name)`: does this name mean the builtin function here? `untyped(name)`: is
-// it a `const` without a type?
-fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) -> bool) -> bool {
-    let flex = |x: &Expr| is_flexible(x, builtin, untyped);
+// it a `const` without a type? `generic(name)`: is it an enum with parameters? (`None` takes
+// the type that is needed as well.)
+fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) -> bool, generic: &dyn Fn(&str) -> bool) -> bool {
+    let flex = |x: &Expr| is_flexible(x, builtin, untyped, generic);
     match &e.kind {
         ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => suf.is_none(),
         ExprKind::Null => true,
@@ -4025,6 +4112,7 @@ fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) 
         }
         ExprKind::ArrayLit(xs) => xs.iter().all(flex),
         ExprKind::ArrayRepeat(x, _) => flex(x),
+        ExprKind::Variant(v) => generic(&v.ty) && v.fields.iter().all(|f| flex(&f.1)),
         ExprKind::Block(b) => b.tail.as_deref().is_some_and(flex),
         ExprKind::Match(_, arms) => arms.iter().all(|a| flex(&a.body)),
         ExprKind::If { then, els, .. } => then.tail.as_deref().is_some_and(flex) && els.as_deref().is_some_and(flex),
@@ -4047,6 +4135,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
     match s {
         Stmt::Return(..) => true,
         Stmt::Let { init, .. } => expr_has_return(init),
+        Stmt::LetElse(l) => expr_has_return(&l.init) || block_has_return(&l.els),
         Stmt::Assign { target, value, .. } => expr_has_return(target) || expr_has_return(value),
         Stmt::Expr(e) => expr_has_return(e),
         Stmt::While { cond, body } => expr_has_return(cond) || block_has_return(body),

@@ -4,7 +4,7 @@ use crate::lexer::Pos;
 use std::collections::HashSet;
 
 const BUILTIN: &[&str] = &[
-    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "Option", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
     "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "args", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
 ];
 
@@ -14,6 +14,7 @@ pub struct Names {
     pub wanted: Vec<(String, Pos)>, // in the order of the program
     pub fields: HashSet<String>,    // all field names in the program: `x.name`, `S { name: .. }`
     seen: HashSet<String>,
+    params: Vec<String>, // of the enum being looked at
     // of the function being looked at
     locals: HashSet<String>,
     vars: Vec<(String, Pos)>,
@@ -31,7 +32,11 @@ impl Names {
         n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
         p.types.iter().for_each(|d| n.ty(&d.ty));
         p.structs.iter().flat_map(|d| &d.fields).for_each(|f| n.ty(&f.1));
-        p.enums.iter().flat_map(|d| &d.variants).flat_map(|v| &v.fields).for_each(|f| n.ty(&f.1));
+        for d in &p.enums {
+            n.params = d.params.clone();
+            d.variants.iter().flat_map(|v| &v.fields).for_each(|f| n.ty(&f.1));
+        }
+        n.params.clear();
         for d in &p.consts {
             d.ty.iter().for_each(|t| n.ty(t));
             n.expr(&d.value);
@@ -73,7 +78,12 @@ impl Names {
 
     fn ty(&mut self, t: &TypeAst) {
         match t {
+            TypeAst::Named(n, _) if self.params.contains(n) => {}
             TypeAst::Named(n, pos) => self.want(n, *pos),
+            TypeAst::Of(n, args, pos) => {
+                self.want(n, *pos);
+                args.iter().for_each(|t| self.ty(t));
+            }
             TypeAst::Ptr(t) | TypeAst::Slice(t) | TypeAst::List(t) => self.ty(t),
             TypeAst::Array(t, n) => {
                 self.ty(t);
@@ -90,6 +100,12 @@ impl Names {
                     self.locals.insert(name.clone());
                     ty.iter().for_each(|t| self.ty(t));
                     self.expr(init);
+                }
+                Stmt::LetElse(l) => {
+                    l.ty.iter().for_each(|t| self.ty(t));
+                    self.expr(&l.init);
+                    self.pattern(&l.pat, l.pos);
+                    self.block(&l.els);
                 }
                 Stmt::Assign { target, value, .. } => {
                     self.expr(target);
