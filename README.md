@@ -14,6 +14,7 @@ target\release\koto.exe bind examples\scene.k                 # C ヘッダー�
 target\release\koto.exe examples\nbody.k --asm                 # 生成された機械語を見る
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
 target\release\koto.exe examples\basics.k --debug              # デバッグビルド: 添字の範囲を検査する(build でも同じ)
+target\release\koto.exe examples\count_names.k -- examples\scene.k   # `--` の後ろはプログラムの引数(v0.22)
 cargo test --release                                           # tests\run.rs(JIT と exe の両方で動かして確かめる)
 ```
 オプション: `--opt=none|speed`(既定 speed)、`--debug`(添字を検査する。v0.15)、`--verify`(Cranelift IR 検証を有効化)、`--linker=msvc|lld`(exe 出力時。既定は msvc)、
@@ -32,7 +33,7 @@ cargo test --release                                           # tests\run.rs(JI
 - 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
 - 関数、`let` / `let mut`、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
 - 暗黙の型変換なし(例外は `*T` から `*void` だけ)。`as` で明示。リテラルは文脈から型が決まり、`1.0f32` のように接尾辞でも指定できる
-- 組み込み関数: `print format sqrt abs floor min max clock alloc::<T>(n) free(p) size_of::<T>()`
+- 組み込み関数: `print format sqrt abs floor min max clock args alloc::<T>(n) free(p) size_of::<T>()`
 
 ### C 関数の呼び出し(v0.4)
 ```
@@ -783,7 +784,55 @@ leaq  1(%rsi), %rsi
 Rust の `i64` の `push` は、ループごと消されないように値に `black_box` を通しているので、その分遅く出る。
 空から足す時間のほとんどは、移すときの複製と、新しいメモリに初めて触る時間。
 
-**できないこと**: 途中への挿入と削除、`Vec` どうしの `==`(`a[..] == b[..]` と書く)、文字列の大小の比較、連結、`HashMap`。自動の解放
+**できないこと**: 途中への挿入と削除、`Vec` どうしの `==`(`a[..] == b[..]` と書く)、文字列の大小の比較、連結、`HashMap`(v0.22 で koto で書いた。下記)。自動の解放
+
+### ファイル、プログラムの引数、名前で引くハッシュ表(v0.22)
+koto のソースを読み、トークンに分け、名前ごとの出現数をハッシュ表で数える `examples/count_names.k` を足した。
+```
+koto examples\count_names.k -- examples\scene.k examples\window.k     # JIT。`--` の後ろがプログラムの引数
+koto build examples\count_names.k -o count_names.exe; .\count_names.exe examples\scene.k
+```
+言語に足したのは `args()` だけ。ファイルとハッシュ表は v0.21 の機能で書けた。
+
+**`args()`**: プログラムの引数を `[[u8]]` で返す(プログラムの名前は入らない)。JIT でも exe でも同じ。
+- 中身は UTF-8 で、どれも後ろに NUL があるので、`a.ptr` を C の関数に渡せる。最初に呼んだときに作り、`free` はしない
+- C ランタイムの `__p___argv` では代わりにならない。JIT では koto.exe の引数になり、文字コードも UTF-8 ではない
+
+**ファイル**: C の `fopen` / `fread` を `extern fn` で呼ぶ(例の `read_file`)。日本語などのファイル名は、先に `setlocale(0, ".UTF8")` を呼ぶと開ける。
+
+**ハッシュ表**: 名前に、最初に出た順の番号を付ける(`number_of(&names, text)`)。名前ごとのデータは、その番号を添字にした別の `Vec` に置く。
+値の型ごとに表を作り直さなくてよいので、総称型がなくても1つの表で足りる。衝突したら隣を見る方式で、3/4 埋まったら2倍にする。
+
+速さ(Pコアに固定、名前1個あたり。3回の中央値で、各回は表ごとに 30〜300 回の最良値):
+| | koto | Rust の `HashMap`(既定の SipHash) | 同じハッシュ関数を使った Rust の `HashMap` |
+|---|---|---|---|
+| examples の名前を空の表で数える(約 1.2 万個、約 1000 種類) | 14.4 ns | 20.5 ns | 10.0 ns |
+| 同じ名前を、できている表で数える | 10.5 ns | 15.7 ns | 9.1 ns |
+| 違う名前 10 万個を空の表に入れる(平均 19 文字) | 40.6 ns | 65.5 ns | 34.7 ns |
+| その 10 万個を違う順に引く | 22.9 ns | 49.3 ns | 38.0 ns |
+
+ハッシュ関数だけだと koto 3.2 ns、Rust 1.7 ns。`inline fn` にしても、表全体の速さはほとんど変わらなかった。
+このハッシュ関数は速さのための簡単なもので、わざと衝突させる入力への備えはない(SipHash にはある)。
+
+**確かめたこと**: 40 本の examples すべてで、トークンの数と名前ごとの出現数が、コンパイラ自身の `src/lexer.rs` と一致する。
+`args()` は、無作為に作ったものを含む 161 通りのコマンドラインで、C ランタイムの規則による結果と一致する。
+
+**影響**: v0.21 のサンプル 39 本の CLIF と機械語(`--debug` の有無のどちらも)、exe の大きさは v0.21 と完全に同じ。
+コンソールのサンプル 32 本の出力も、計測時間の行を除いて同じ。
+
+| プログラム(Pコアに固定、各 31 回の中央値。解析 / コード生成 / リンク込みの合計) | v0.21 | v0.22 | 機械語 |
+|---|---|---|---|
+| tokens | 0.20 / 2.29 / 31.1 ms | 0.20 / 2.26 / 31.4 ms | 2824 バイトのまま |
+| scene | 0.97 / 6.70 / 36.9 ms | 0.97 / 6.73 / 37.7 ms | 21224 バイトのまま |
+| count_names | | 0.28 / 3.39 / 33.5 ms | 4785 バイト |
+
+**書いてみて困った所**(次に足す候補。上ほど効く):
+1. **関数を別のファイルに置けない**。`use` は宣言だけなので、字句解析もファイル読み込みも表も、使うプログラムごとに写すことになる(`tokens.k` と `count_names.k` は `next` がほぼ同じ)
+2. **失敗を返す型を毎回作る**。`enum File { Missing, Text([u8]) }` のような列挙型が関数ごとに要る。`Option<T>` と、合わなければ抜ける `let .. else` がほしい
+3. **戻らない関数がない**。`exit(1)` を `match` のアームに書くと型が合わない。`main` なら `return 1` で済むが、奥の関数からは終われない
+4. 文字列を組み立てる手段が `format`(大きさの決まったバッファ)と `push` しかない。スライスをまとめて足す `v.append(s)` がほしい
+5. 並べ替えと、文字列の大小の比較がない。例では、一番多いものを探すのを繰り返している
+6. 小さなこと: `entry(m, s).count += 1`(関数が返すポインタの先への代入)はエラーで、`let` に受ける必要がある。`print` で文字を右にそろえられない
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
@@ -817,7 +866,7 @@ Rust の `i64` の `push` は、ループごと消されないように値に `b
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで)→ cranelift-jit
-`src/codegen/matching.rs` は列挙型の値と `match`、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査
+`src/codegen/matching.rs` は列挙型の値と `match`、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
