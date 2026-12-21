@@ -321,7 +321,8 @@ impl Types {
                 let compare = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
                 let exp = if compare { None } else { exp };
                 let (lt, lv, rt, rv);
-                if FnCx::is_untyped_literal(l) && !FnCx::is_untyped_literal(r) {
+                let size_of = |n: &str| n == "size_of";
+                if is_flexible(l, &size_of) && !is_flexible(r, &size_of) {
                     (rt, rv) = self.const_expr(r, exp)?;
                     (lt, lv) = self.const_expr(l, Some(&rt))?;
                 } else {
@@ -1487,7 +1488,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     let s = self.expr(start, Some(&e.ty))?;
                     (s, e)
                 } else {
-                    let s = self.expr(start, None)?;
+                    let st = self.type_from(start, end);
+                    let s = self.expr(start, st.as_ref())?;
                     if self.term {
                         return Ok(());
                     }
@@ -1892,7 +1894,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     }
                     _ => None,
                 };
-                let mut et = want;
+                // no type from outside: the first element that has one of its own gives it
+                let mut et = want.or_else(|| elems[1..].iter().find(|x| !self.flexible(x)).and_then(|x| self.type_from(&elems[0], x)));
                 let mut vals = Vec::new();
                 for x in elems {
                     let v = val!(self, x, et.as_ref());
@@ -2053,6 +2056,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let merge = self.b.create_block();
         self.b.ins().brif(c.vals[0], then_b, &[], else_b, &[]);
 
+        let from_else = match (exp, &then.tail, els) {
+            (None, Some(t), Some(e)) => self.type_from(t, e),
+            _ => None,
+        };
+        let exp = from_else.as_ref().or(exp);
         let mut result: Option<Ty> = None;
         self.enter(then_b);
         let tv = self.block(then, exp)?;
@@ -2102,6 +2110,113 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Ok(V { ty: result.unwrap(), vals: self.b.block_params(merge).to_vec() })
     }
 
+    fn is_builtin(&self, name: &str) -> bool {
+        self.lookup(name).is_none() && !self.statics.contains_key(name) && !self.fns.contains_key(name)
+    }
+
+    fn flexible(&self, e: &Expr) -> bool {
+        is_flexible(e, &|n| self.is_builtin(n))
+    }
+
+    // The type for `e` when it is flexible and the operand `other`, which must have the same
+    // type, is not. Emits no code, so `e` and `other` are still evaluated in written order.
+    fn type_from(&self, e: &Expr, other: &Expr) -> Option<Ty> {
+        if self.flexible(e) && !self.flexible(other) { self.type_of(other) } else { None }
+    }
+
+    // The type `e` will have when nothing is expected of it, or None if that is only known
+    // by compiling it (or it is an error, which is reported when `e` is compiled).
+    fn type_of(&self, e: &Expr) -> Option<Ty> {
+        let types = self.types;
+        match &e.kind {
+            ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => {
+                suf.as_ref().and_then(|s| types.resolve(&TypeAst::Named(s.clone(), e.pos)).ok())
+            }
+            ExprKind::Bool(_) => Some(Ty::Bool),
+            ExprKind::Str(_) => Some(Ty::Ptr(Box::new(Ty::U8))),
+            ExprKind::Null => None,
+            ExprKind::Var(n) => {
+                if let Some(l) = self.lookup(n) {
+                    return Some(l.ty.clone());
+                }
+                let global = self.statics.get(n).map(|s| &s.ty).or_else(|| types.consts.get(n).map(|c| &c.0));
+                global.cloned().or_else(|| {
+                    self.fns.get(n).filter(|f| f.cabi.is_some()).map(|f| Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone())))
+                })
+            }
+            ExprKind::Field(b, f) => {
+                let t = match self.type_of(b)? {
+                    Ty::Ptr(t) => *t,
+                    t => t,
+                };
+                match &t {
+                    Ty::Struct(i) => types.structs[*i].fields.iter().find(|x| x.name == *f).map(|x| x.ty.clone()),
+                    t => t.lane_ty(),
+                }
+            }
+            ExprKind::Index(b, _) => match self.type_of(b)? {
+                Ty::Ptr(t) | Ty::Array(t, _) => Some(*t),
+                t => t.lane_ty(),
+            },
+            ExprKind::AddrOf(x) => Some(Ty::Ptr(Box::new(self.type_of(x)?))),
+            ExprKind::Unary(_, x) => self.type_of(x),
+            ExprKind::Binary(op, l, r) => {
+                let side = || if self.flexible(l) { self.type_of(r) } else { self.type_of(l) };
+                match op {
+                    BinOp::And | BinOp::Or => Some(Ty::Bool),
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match side()? {
+                        Ty::Vec(_, n) => Some(Ty::Vec(Lane::Mask, n)),
+                        _ => Some(Ty::Bool),
+                    },
+                    _ => side(),
+                }
+            }
+            ExprKind::Cast(_, t) => types.resolve(t).ok(),
+            ExprKind::StructLit { name, .. } => types.by_name.get(name).map(|&i| Ty::Struct(i)),
+            ExprKind::ArrayLit(xs) => {
+                let t = self.type_of(xs.iter().find(|x| !self.flexible(x))?)?;
+                Some(Ty::Array(Box::new(t), xs.len() as u32))
+            }
+            ExprKind::ArrayRepeat(x, n) => Some(Ty::Array(Box::new(self.type_of(x)?), types.array_len(n).ok()?)),
+            // the tail of a block may name the block's own variables
+            ExprKind::Block(b) if b.stmts.is_empty() => self.type_of(b.tail.as_ref()?),
+            ExprKind::Block(_) => None,
+            ExprKind::If { then, els, .. } => {
+                let t = then.tail.as_ref().filter(|t| !self.flexible(t));
+                match t {
+                    Some(t) if then.stmts.is_empty() => self.type_of(t),
+                    _ => self.type_of(els.as_ref()?),
+                }
+            }
+            ExprKind::CallPtr(f, _) => match self.type_of(f)? {
+                Ty::FnPtr(_, r) => Some(*r),
+                _ => None,
+            },
+            ExprKind::Call { name, type_arg, args } => {
+                if !self.is_builtin(name) {
+                    let var = self.lookup(name).map(|l| &l.ty).or_else(|| self.statics.get(name).map(|s| &s.ty));
+                    return match var {
+                        Some(Ty::FnPtr(_, r)) => Some((**r).clone()),
+                        _ => self.fns.get(name).map(|f| f.ret.clone()),
+                    };
+                }
+                let arg = |k: usize| args.get(k).filter(|a| !self.flexible(a)).and_then(|a| self.type_of(a));
+                let named = type_arg.as_ref().and_then(|t| types.resolve(t).ok());
+                match name.as_str() {
+                    "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
+                    "splat" => named,
+                    "clock" => Some(Ty::F64),
+                    "any" | "all" => Some(Ty::Bool),
+                    "hsum" => arg(0)?.lane_ty(),
+                    "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
+                    "min" | "max" => arg(0).or_else(|| arg(1)),
+                    "select" => arg(1).or_else(|| arg(2)),
+                    _ => types.resolve(&TypeAst::Named(name.clone(), e.pos)).ok().filter(|t| matches!(t, Ty::Vec(..))),
+                }
+            }
+        }
+    }
+
     fn is_untyped_literal(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Int(_, None, _) | ExprKind::Float(_, None) | ExprKind::Null => true,
@@ -2141,7 +2256,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let lv = val!(self, l, Some(&rv.ty));
             (lv, rv)
         } else {
-            let lv = val!(self, l, if arith { exp } else { None });
+            let lt = self.type_from(l, r);
+            let lv = val!(self, l, lt.as_ref().or(if arith { exp } else { None }));
             let rv = val!(self, r, Some(&lv.ty));
             (lv, rv)
         };
@@ -2514,9 +2630,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
             };
             let elem = self.types.resolve(t)?;
             let n = val!(self, &args[0], Some(&Ty::I64));
-            self.expect_ty(args[0].pos, &Ty::I64, &n.ty, "alloc count")?;
+            if !n.ty.is_int() {
+                return err(args[0].pos, format!("alloc count must be an integer, found `{}`", self.show(&n.ty)));
+            }
+            let n = self.widen(&n.ty, n.vals[0]);
             let (size, _) = self.types.size_align(&elem);
-            let bytes = self.b.ins().imul_imm_s(n.vals[0], size as i64);
+            let bytes = self.b.ins().imul_imm_s(n, size as i64);
             let p = self.call_host(self.host.alloc, &[bytes]).unwrap();
             return Ok(V::one(Ty::Ptr(Box::new(elem)), p));
         }
@@ -2527,7 +2646,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let t = self.call_host(self.host.clock, &[]).unwrap();
             return Ok(V::one(Ty::F64, t));
         }
-        let a = val!(self, &args[0], if name == "print" || name == "free" { None } else { exp });
+        let from_second = args.get(1).and_then(|b| self.type_from(&args[0], b));
+        let a = val!(self, &args[0], if name == "print" || name == "free" { None } else { from_second.as_ref().or(exp) });
         let x = a.vals.first().copied();
         let ty = a.ty.clone();
         if let Ty::Vec(l, _) = ty {
@@ -2758,7 +2878,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let Ty::Vec(Lane::Mask, n) = m.ty else {
                     return err(args[0].pos, format!("select needs a mask (from a vector comparison), found `{}`", self.show(&m.ty)));
                 };
-                let a = val!(self, &args[1], exp);
+                let from_b = self.type_from(&args[1], &args[2]);
+                let a = val!(self, &args[1], from_b.as_ref().or(exp));
                 let b = val!(self, &args[2], Some(&a.ty));
                 self.expect_ty(args[2].pos, &a.ty, &b.ty, "select branches")?;
                 let Ty::Vec(l, na) = a.ty else {
@@ -3019,6 +3140,33 @@ fn int_literal(v: i64, bits: u32, signed: bool, hex: bool) -> Option<i64> {
 }
 
 // ---------------------------------------------------------------- AST queries
+
+// Is `e` made only of literals without a suffix, so that it takes whatever type its context
+// needs? `builtin(name)`: does this name mean the builtin function here?
+fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool) -> bool {
+    let flex = |x: &Expr| is_flexible(x, builtin);
+    match &e.kind {
+        ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => suf.is_none(),
+        ExprKind::Null => true,
+        ExprKind::Unary(_, x) => flex(x),
+        ExprKind::Binary(op, l, r) => {
+            let own_type = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or);
+            !own_type && flex(l) && flex(r)
+        }
+        ExprKind::ArrayLit(xs) => xs.iter().all(flex),
+        ExprKind::ArrayRepeat(x, _) => flex(x),
+        ExprKind::Block(b) => b.tail.as_deref().is_some_and(flex),
+        ExprKind::If { then, els, .. } => then.tail.as_deref().is_some_and(flex) && els.as_deref().is_some_and(flex),
+        ExprKind::Call { name, type_arg, args } => match name.as_str() {
+            "size_of" => builtin(name),
+            "sqrt" | "abs" | "floor" | "min" | "max" => args.iter().all(flex) && builtin(name),
+            "splat" => type_arg.is_none() && args.iter().all(flex) && builtin(name),
+            "select" => args.len() == 3 && args[1..].iter().all(flex) && builtin(name),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 fn block_has_return(b: &Block) -> bool {
     b.stmts.iter().any(stmt_has_return) || b.tail.as_deref().is_some_and(expr_has_return)

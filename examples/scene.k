@@ -608,7 +608,7 @@ fn draw_particles() {
     let bytes = PARTICLES as u32 * 4;               // of one array
     let buffers = [b, b, b, b];
     let strides = [4u32, 4, 4, 4];
-    let offsets = [0u32, bytes, bytes * 2, bytes * 3];
+    let offsets = [0, bytes, bytes * 2, bytes * 3];
     c.v.IASetVertexBuffers(c, 0, 4, &buffers[0], &strides[0], &offsets[0]);
     c.v.IASetInputLayout(c, particle_layout);
     c.v.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -695,12 +695,12 @@ fn look(yaw: f32, pitch: f32) {
 
 // 1, 0 or -1: which of two opposite keys is down
 fn axis(plus: i32, minus: i32) -> f32 {
-    (if keys[plus] { 1.0f32 } else { 0.0 }) - (if keys[minus] { 1.0 } else { 0.0 })
+    (if keys[plus] { 1.0 } else { 0.0 }) - (if keys[minus] { 1.0 } else { 0.0 })
 }
 
 fn move_camera(dt: f32) {
     look(axis(VK_RIGHT, VK_LEFT) * dt * 1.5, axis(VK_UP, VK_DOWN) * dt * 1.5);
-    let speed = if keys[VK_SHIFT] { 15.0f32 } else { 5.0 } * dt;
+    let speed = if keys[VK_SHIFT] { 15.0 } else { 5.0 } * dt;
     let step = add(scale(camera_forward(), axis(KEY_W, KEY_S)), scale(camera_right(), axis(KEY_D, KEY_A)));
     camera.at = add(camera.at, scale(step, speed));
     camera.at.y = max(camera.at.y + axis(KEY_E, KEY_Q) * speed, 0.3);     // stay above the floor
