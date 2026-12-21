@@ -68,7 +68,8 @@ impl Parser {
                     Err(e) => p.externs.push(e),
                 },
                 Tok::Const => p.consts.push(self.const_def()?),
-                t => return err(self.pos(), format!("expected `fn`, `struct`, `extern` or `const`, found {:?}", t)),
+                Tok::Static => p.statics.push(self.static_def()?),
+                t => return err(self.pos(), format!("expected `fn`, `struct`, `extern`, `const` or `static`, found {:?}", t)),
             }
         }
         Ok(p)
@@ -141,6 +142,19 @@ impl Parser {
         let value = self.expr(false)?;
         self.expect(Tok::Semi)?;
         Ok(ConstDef { name, ty, value, pos })
+    }
+
+    // `static [mut] name: T;` (zeros) or `static [mut] name: T = constant;`
+    fn static_def(&mut self) -> R<StaticDef> {
+        let pos = self.pos();
+        self.expect(Tok::Static)?;
+        let mutable = self.eat(&Tok::Mut);
+        let name = self.ident()?;
+        self.expect(Tok::Colon)?;
+        let ty = self.ty()?;
+        let init = if self.eat(&Tok::Eq) { Some(self.expr(false)?) } else { None };
+        self.expect(Tok::Semi)?;
+        Ok(StaticDef { name, mutable, ty, init, pos })
     }
 
     // `extern ["lib"] fn f(..) -> T;` declares a C function;
@@ -460,10 +474,16 @@ impl Parser {
                     }
                     self.expect(Tok::RParen)?;
                     ExprKind::Call { name, type_arg, args }
-                } else if !ns && self.peek() == &Tok::LBrace && matches!(self.peek_at(1), Tok::Ident(_) | Tok::RBrace) && (self.peek_at(1) == &Tok::RBrace || self.peek_at(2) == &Tok::Colon) {
+                } else if !ns && self.peek() == &Tok::LBrace && (matches!(self.peek_at(1), Tok::RBrace | Tok::DotDot) || matches!((self.peek_at(1), self.peek_at(2)), (Tok::Ident(_), Tok::Colon))) {
                     self.bump();
                     let mut fields = Vec::new();
+                    let mut rest = false;
                     while self.peek() != &Tok::RBrace {
+                        // `..` last: every field not written is zero
+                        if self.eat(&Tok::DotDot) {
+                            rest = true;
+                            break;
+                        }
                         let f = self.ident()?;
                         self.expect(Tok::Colon)?;
                         fields.push((f, self.expr(false)?));
@@ -472,7 +492,7 @@ impl Parser {
                         }
                     }
                     self.expect(Tok::RBrace)?;
-                    ExprKind::StructLit { name, fields }
+                    ExprKind::StructLit { name, fields, rest }
                 } else {
                     ExprKind::Var(name)
                 }

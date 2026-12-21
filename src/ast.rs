@@ -57,9 +57,20 @@ pub struct ConstDef {
     pub pos: Pos,
 }
 
+// `static [mut] name: T [= constant];`: one object in the program's data section
+#[derive(Debug)]
+pub struct StaticDef {
+    pub name: String,
+    pub mutable: bool,
+    pub ty: TypeAst,
+    pub init: Option<Expr>, // None: zeros
+    pub pos: Pos,
+}
+
 #[derive(Debug, Default)]
 pub struct Program {
     pub consts: Vec<ConstDef>,
+    pub statics: Vec<StaticDef>,
     pub structs: Vec<StructDef>,
     pub fns: Vec<FnDef>,
     pub externs: Vec<ExternDef>,
@@ -116,7 +127,7 @@ pub enum ExprKind {
     Call { name: String, type_arg: Option<TypeAst>, args: Vec<Expr> },
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
-    StructLit { name: String, fields: Vec<(String, Expr)> },
+    StructLit { name: String, fields: Vec<(String, Expr)>, rest: bool }, // rest: ends with `..` (other fields are zero)
     Cast(Box<Expr>, TypeAst),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
     Block(Block),

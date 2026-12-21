@@ -17,7 +17,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{default_libcall_names, DataDescription, FuncId, Linkage, Module};
+use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ast::*;
@@ -114,6 +114,29 @@ struct StructInfo {
     size: u32,
     align: u32,
     nleaves: usize,
+}
+
+impl StructInfo {
+    // The field number of each `name: value` in a literal. Without a final `..`
+    // (`rest`) every field must be given.
+    fn match_fields(&self, given: &[(String, Expr)], rest: bool, pos: Pos) -> R<Vec<usize>> {
+        let mut idx = Vec::with_capacity(given.len());
+        for (fname, fe) in given {
+            let Some(k) = self.fields.iter().position(|f| &f.name == fname) else {
+                return err(fe.pos, format!("struct `{}` has no field `{fname}`", self.name));
+            };
+            if idx.contains(&k) {
+                return err(fe.pos, format!("field `{fname}` given twice"));
+            }
+            idx.push(k);
+        }
+        if !rest {
+            if let Some(k) = (0..self.fields.len()).find(|k| !idx.contains(k)) {
+                return err(pos, format!("missing field `{}` in `{}` (end the literal with `..` to make the other fields zero)", self.fields[k].name, self.name));
+            }
+        }
+        Ok(idx)
+    }
 }
 
 pub struct Types {
@@ -690,6 +713,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         }
         consts.insert(c.name.clone(), (ty, &c.value));
     }
+    let statics = define_statics(module, prog, &types, &fns, &consts)?;
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
         _ => return err(Pos { line: 1, col: 1 }, "no `fn main()` found"),
@@ -722,6 +746,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 types: &types,
                 fns: &fns,
                 consts: &consts,
+                statics: &statics,
                 prog,
                 expanded: &mut expanded,
                 inline_stack: Vec::new(),
@@ -794,6 +819,226 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns } })
 }
 
+// ---------------------------------------------------------------- statics (global variables)
+
+struct StaticInfo {
+    id: DataId,
+    ty: Ty,
+    mutable: bool,
+}
+
+// Each static is one object with C layout: `static mut` in writable data, `static` in
+// read-only data, all zeros in .bss. The initial bytes are computed here, at compile time;
+// no code runs before `main`.
+fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &HashMap<String, FnInfo>, consts: &HashMap<String, (Ty, &Expr)>) -> R<HashMap<String, StaticInfo>> {
+    let mut out = HashMap::new();
+    for s in &prog.statics {
+        if out.contains_key(&s.name) || consts.contains_key(&s.name) || fns.contains_key(&s.name) {
+            return err(s.pos, format!("`{}` defined twice", s.name));
+        }
+        let ty = types.resolve(&s.ty)?;
+        let (size, align) = types.size_align(&ty);
+        if size == 0 {
+            return err(s.pos, format!("static `{}` has size 0", s.name));
+        }
+        let id = module.declare_data(&format!("koto_static_{}", s.name), Linkage::Local, s.mutable, false).unwrap();
+        let mut desc = DataDescription::new();
+        desc.set_align(align.max(8) as u64);
+        let mut image = StaticImage { module: &mut *module, types, fns, consts, desc: &mut desc, bytes: Vec::new(), relocs: false };
+        if let Some(e) = &s.init {
+            image.bytes = vec![0; size as usize];
+            image.value(e, &ty, 0)?;
+        }
+        let (bytes, relocs) = (image.bytes, image.relocs);
+        if relocs || bytes.iter().any(|&b| b != 0) {
+            desc.define(bytes.into_boxed_slice());
+        } else {
+            desc.define_zeroinit(size as usize);
+        }
+        module.define_data(id, &desc).map_err(|e| CompileError { pos: s.pos, msg: format!("static `{}`: {e}", s.name) })?;
+        out.insert(s.name.clone(), StaticInfo { id, ty, mutable: s.mutable });
+    }
+    Ok(out)
+}
+
+// a string literal: NUL-terminated bytes in read-only data
+fn string_data(module: &mut dyn Module, bytes: &[u8]) -> DataId {
+    let id = module.declare_anonymous_data(false, false).unwrap();
+    let mut desc = DataDescription::new();
+    let mut data = bytes.to_vec();
+    data.push(0);
+    desc.define(data.into_boxed_slice());
+    module.define_data(id, &desc).unwrap();
+    id
+}
+
+// The initial contents of one static, filled in from its constant initializer.
+struct StaticImage<'a> {
+    module: &'a mut dyn Module,
+    types: &'a Types,
+    fns: &'a HashMap<String, FnInfo>,
+    consts: &'a HashMap<String, (Ty, &'a Expr)>,
+    desc: &'a mut DataDescription, // receives the addresses (relocations)
+    bytes: Vec<u8>,
+    relocs: bool,
+}
+
+impl StaticImage<'_> {
+    fn put(&mut self, off: u32, b: &[u8]) {
+        self.bytes[off as usize..off as usize + b.len()].copy_from_slice(b);
+    }
+
+    fn mismatch<T>(&self, pos: Pos, want: &Ty, got: &Ty) -> R<T> {
+        err(pos, format!("static initializer: expected `{}`, found `{}`", self.types.show(want), self.types.show(got)))
+    }
+
+    // write the constant `e`, which must have type `ty`, at byte offset `off`
+    fn value(&mut self, e: &Expr, ty: &Ty, off: u32) -> R<()> {
+        let consts = self.consts;
+        match (&e.kind, ty) {
+            (ExprKind::Var(n), _) if consts.contains_key(n) => {
+                let (cty, v) = &consts[n];
+                if cty != ty {
+                    return self.mismatch(e.pos, ty, cty);
+                }
+                self.value(v, ty, off)
+            }
+            (ExprKind::Var(n), _) if self.fns.get(n).is_some_and(|f| f.cabi.is_some()) => {
+                let f = &self.fns[n];
+                let fty = Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone()));
+                if fty != *ty {
+                    return self.mismatch(e.pos, ty, &fty);
+                }
+                let fr = self.module.declare_func_in_data(f.id, self.desc);
+                self.desc.write_function_addr(off, fr);
+                self.relocs = true;
+                Ok(())
+            }
+            (ExprKind::Str(s), Ty::Ptr(t)) if **t == Ty::U8 => {
+                let id = string_data(self.module, s);
+                let gv = self.module.declare_data_in_data(id, self.desc);
+                self.desc.write_data_addr(off, gv, 0);
+                self.relocs = true;
+                Ok(())
+            }
+            (ExprKind::Bool(b), Ty::Bool) => {
+                self.put(off, &[*b as u8]);
+                Ok(())
+            }
+            (_, t) if t.is_float() => {
+                let x = self.float(e, ty)?;
+                if *t == Ty::F32 { self.put(off, &(x as f32).to_le_bytes()) } else { self.put(off, &x.to_le_bytes()) }
+                Ok(())
+            }
+            (_, t) if t.is_int() => {
+                let x = self.int(e, ty)?;
+                let size = self.types.size_align(ty).0 as usize;
+                self.put(off, &x.to_le_bytes()[..size]);
+                Ok(())
+            }
+            (ExprKind::ArrayLit(xs), Ty::Array(t, n)) => {
+                if xs.len() != *n as usize {
+                    return err(e.pos, format!("expected {n} elements, found {}", xs.len()));
+                }
+                let (es, _) = self.types.size_align(t);
+                for (k, x) in xs.iter().enumerate() {
+                    self.value(x, t, off + k as u32 * es)?;
+                }
+                Ok(())
+            }
+            (ExprKind::ArrayRepeat(x, m), Ty::Array(t, n)) => {
+                if m != n {
+                    return err(e.pos, format!("expected {n} elements, found {m}"));
+                }
+                let (es, _) = self.types.size_align(t);
+                for k in 0..*n {
+                    self.value(x, t, off + k * es)?;
+                }
+                Ok(())
+            }
+            (ExprKind::StructLit { name, fields, rest }, Ty::Struct(si)) => {
+                let types = self.types;
+                let s = &types.structs[*si];
+                if s.name != *name {
+                    return err(e.pos, format!("static initializer: expected `{}`, found `{name}`", s.name));
+                }
+                for (f, fe) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
+                    self.value(&fe.1, &s.fields[f].ty, off + s.fields[f].offset)?;
+                }
+                Ok(())
+            }
+            _ => self.not_constant(e, ty),
+        }
+    }
+
+    fn not_constant<T>(&self, e: &Expr, ty: &Ty) -> R<T> {
+        err(e.pos, format!("a static needs a constant `{}` here: literals, consts, integer `+ - * & | ^ <<`, `size_of`, structs, arrays, strings and `extern fn` names (set anything else in `main`)", self.types.show(ty)))
+    }
+
+    fn float(&mut self, e: &Expr, ty: &Ty) -> R<f64> {
+        let consts = self.consts;
+        match &e.kind {
+            ExprKind::Float(v, suf) => match suf.as_deref() {
+                Some("f32") if *ty != Ty::F32 => self.mismatch(e.pos, ty, &Ty::F32),
+                Some("f64") if *ty != Ty::F64 => self.mismatch(e.pos, ty, &Ty::F64),
+                _ => Ok(*v),
+            },
+            ExprKind::Unary(UnOp::Neg, x) => Ok(-self.float(x, ty)?),
+            ExprKind::Var(n) if consts.contains_key(n) => {
+                let (cty, v) = &consts[n];
+                if cty == ty { self.float(v, ty) } else { self.mismatch(e.pos, ty, cty) }
+            }
+            _ => self.not_constant(e, ty),
+        }
+    }
+
+    // The low bits of the result are the value; it wraps at the width of `ty`, as at run time.
+    fn int(&mut self, e: &Expr, ty: &Ty) -> R<i64> {
+        let consts = self.consts;
+        let (bits, signed) = ty.int_bits().unwrap();
+        let lit = |v: i64, suf: &Option<String>, hex: bool| {
+            if let Some(s) = suf {
+                let st = self.types.resolve(&TypeAst::Named(s.clone(), e.pos))?;
+                if st != *ty {
+                    return self.mismatch(e.pos, ty, &st);
+                }
+            }
+            match int_literal(v, bits, signed, hex) {
+                Some(x) => Ok(x),
+                None => err(e.pos, format!("{v} does not fit in {}", self.types.show(ty))),
+            }
+        };
+        match &e.kind {
+            ExprKind::Int(v, suf, hex) => lit(*v, suf, *hex),
+            ExprKind::Unary(UnOp::Neg, x) => match &x.kind {
+                ExprKind::Int(v, suf, false) => lit(v.wrapping_neg(), suf, false),
+                _ => Ok(self.int(x, ty)?.wrapping_neg()),
+            },
+            ExprKind::Var(n) if consts.contains_key(n) => {
+                let (cty, v) = &consts[n];
+                if cty == ty { self.int(v, ty) } else { self.mismatch(e.pos, ty, cty) }
+            }
+            ExprKind::Call { name, type_arg: Some(t), args } if name == "size_of" && args.is_empty() => {
+                Ok(self.types.size_align(&self.types.resolve(t)?).0 as i64)
+            }
+            ExprKind::Binary(op, l, r) => {
+                let (a, b) = (self.int(l, ty)?, self.int(r, ty)?);
+                Ok(match op {
+                    BinOp::Add => a.wrapping_add(b),
+                    BinOp::Sub => a.wrapping_sub(b),
+                    BinOp::Mul => a.wrapping_mul(b),
+                    BinOp::BitAnd => a & b,
+                    BinOp::BitOr => a | b,
+                    BinOp::BitXor => a ^ b,
+                    BinOp::Shl if (0..bits as i64).contains(&b) => a << b,
+                    _ => return self.not_constant(e, ty),
+                })
+            }
+            _ => self.not_constant(e, ty),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- per-function lowering
 
 #[derive(Clone)]
@@ -853,6 +1098,7 @@ struct FnCx<'a, 'f> {
     types: &'a Types,
     fns: &'a HashMap<String, FnInfo>,
     consts: &'a HashMap<String, (Ty, &'a Expr)>,
+    statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
     expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
     inline_stack: Vec<usize>,         // inline fns being expanded right now (recursion check)
@@ -1019,7 +1265,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     }
                     Place::Val(_) => return err(target.pos, "cannot assign to a temporary value"),
                     Place::Mem { ro: Some(name), .. } => {
-                        return err(*pos, format!("cannot assign to `{name}`: declare it with `let mut`"));
+                        let how = if self.lookup(name).is_none() { "static mut" } else { "let mut" };
+                        return err(*pos, format!("cannot assign to `{name}`: declare it with `{how}`"));
                     }
                     _ => {}
                 }
@@ -1194,7 +1441,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 Some(l) => Place::Vars { ty: l.ty.clone(), vars: l.vars.clone(), mutable: l.mutable, name: name.clone() },
                 None => {
-                    let (consts, fns) = (self.consts, self.fns);
+                    let (consts, fns, statics) = (self.consts, self.fns, self.statics);
+                    if let Some(s) = statics.get(name) {
+                        let gv = self.module.declare_data_in_func(s.id, self.b.func);
+                        let addr = self.b.ins().symbol_value(types::I64, gv);
+                        return Ok(Some(Place::Mem { ty: s.ty.clone(), addr, off: 0, ro: (!s.mutable).then(|| name.clone()) }));
+                    }
                     if let Some((ty, value)) = consts.get(name) {
                         let v = self.expr(value, Some(ty))?;
                         self.expect_ty(value.pos, ty, &v.ty, &format!("constant `{name}`"))?;
@@ -1408,13 +1660,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ok(V::one(ty, val))
             }
             ExprKind::Str(bytes) => {
-                // a NUL-terminated byte string in read-only data; its value is a *u8
-                let id = self.module.declare_anonymous_data(false, false).unwrap();
-                let mut desc = DataDescription::new();
-                let mut data = bytes.clone();
-                data.push(0);
-                desc.define(data.into_boxed_slice());
-                self.module.define_data(id, &desc).unwrap();
+                // its value is the address, a *u8
+                let id = string_data(self.module, bytes);
                 let gv = self.module.declare_data_in_func(id, self.b.func);
                 let p = self.b.ins().symbol_value(types::I64, gv);
                 Ok(V::one(Ty::Ptr(Box::new(Ty::U8)), p))
@@ -1511,20 +1758,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let v = val!(self, inner, None);
                 self.cast(v, to, e.pos)
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit { name, fields, rest } => {
                 let Some(&si) = self.types.by_name.get(name) else {
                     return err(e.pos, format!("unknown struct `{name}`"));
                 };
                 let types = self.types;
                 let s = &types.structs[si];
                 let mut got: Vec<Option<V>> = vec![None; s.fields.len()];
-                for (fname, fe) in fields {
-                    let Some(k) = s.fields.iter().position(|f| &f.name == fname) else {
-                        return err(fe.pos, format!("struct `{name}` has no field `{fname}`"));
-                    };
-                    if got[k].is_some() {
-                        return err(fe.pos, format!("field `{fname}` given twice"));
-                    }
+                for (k, (fname, fe)) in s.match_fields(fields, *rest, e.pos)?.into_iter().zip(fields) {
                     let v = val!(self, fe, Some(&s.fields[k].ty));
                     self.expect_ty(fe.pos, &s.fields[k].ty, &v.ty, &format!("field `{fname}`"))?;
                     got[k] = Some(v);
@@ -1533,7 +1774,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 for (k, g) in got.into_iter().enumerate() {
                     match g {
                         Some(v) => vals.extend(v.vals),
-                        None => return err(e.pos, format!("missing field `{}` in `{name}`", s.fields[k].name)),
+                        None => self.zeros(&s.fields[k].ty, &mut vals), // `..`
                     }
                 }
                 Ok(V { ty: Ty::Struct(si), vals })
@@ -1541,6 +1782,31 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
             ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
+        }
+    }
+
+    // append the leaves of an all-zero value of type `ty` (one zero constant per machine type)
+    fn zeros(&mut self, ty: &Ty, vals: &mut Vec<Value>) {
+        let mut made: Vec<(ir::Type, Value)> = Vec::new();
+        for (_, t) in self.types.leaf_list(ty) {
+            let z = match made.iter().find(|(m, _)| *m == t) {
+                Some(&(_, z)) => z,
+                None => {
+                    let ins = self.b.ins();
+                    let z = match t {
+                        types::F32 => ins.f32const(0.0),
+                        types::F64 => ins.f64const(0.0),
+                        t if t.is_int() => ins.iconst(t, 0),
+                        t => {
+                            let c = self.b.func.dfg.constants.insert(ir::ConstantData::from(vec![0u8; 16]));
+                            self.b.ins().vconst(t, c)
+                        }
+                    };
+                    made.push((t, z));
+                    z
+                }
+            };
+            vals.push(z);
         }
     }
 
@@ -1907,19 +2173,22 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn call(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
-        // call through a function pointer held in a variable
-        if let Some(Local { ty: Ty::FnPtr(ps, r), vars, mem: m, .. }) = self.lookup(name) {
-            let (ps, r, var, slot) = (ps.clone(), (**r).clone(), vars.first().copied(), *m);
+        // call through a function pointer held in a variable (local or static)
+        let statics = self.statics;
+        let ptr_ty = match self.lookup(name) {
+            Some(l) => Some(&l.ty),
+            None => statics.get(name).map(|s| &s.ty),
+        };
+        if let Some(Ty::FnPtr(ps, r)) = ptr_ty {
+            let (ps, r) = (ps.clone(), (**r).clone());
             if type_arg.is_some() {
                 return err(pos, format!("`{name}` takes no type argument"));
             }
             let (sig, abi) = self.types.c_sig(&*self.module, &ps, &r, true, pos, &format!("call through `{name}`"))?;
             let Some(argv) = self.args(name, &ps, args, pos)? else { return Ok(V::never()) };
             let sig = self.b.import_signature(sig);
-            let addr = match slot {
-                Some(m) => self.b.ins().load(types::I64, mem(), m, 0),
-                None => self.b.use_var(var.unwrap()),
-            };
+            let var = self.place(&Expr { kind: ExprKind::Var(name.to_string()), pos })?.unwrap();
+            let addr = self.read(&var).vals[0];
             return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
         }
         if let Some(f) = self.fns.get(name) {

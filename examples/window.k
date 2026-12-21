@@ -7,7 +7,8 @@
 // Uses: Win32 structs declared exactly as in C (u16 / u32 fields, fixed-size arrays),
 // passed by address (`&wc`, `&app.ps`) and by value (POINT for PtInRect), a koto function
 // as the window procedure (`extern fn` with a body, stored in WNDCLASSEXA as a `fn(..)`
-// pointer), field access through pointers (`app.frame`), constants and hex literals.
+// pointer), a global variable for the state (`static mut app`), struct literals that
+// leave the zero fields out (`WNDCLASSEXA { cbSize: .., .. }`), constants and hex literals.
 
 // ---------------------------------------------------------------- Win32 types (C layout)
 struct POINT { x: i32, y: i32 }
@@ -18,11 +19,6 @@ struct WNDCLASSEXA {
     cbClsExtra: i32, cbWndExtra: i32,
     hInstance: i64, hIcon: i64, hCursor: i64, hbrBackground: i64,
     lpszMenuName: *u8, lpszClassName: *u8, hIconSm: i64,
-}
-struct CREATESTRUCTA {
-    lpCreateParams: i64, hInstance: i64, hMenu: i64, hwndParent: i64,
-    cy: i32, cx: i32, y: i32, x: i32, style: i32,
-    lpszName: *u8, lpszClass: *u8, dwExStyle: u32,
 }
 struct MSG { hwnd: i64, message: u32, wParam: u64, lParam: i64, time: u32, pt: POINT, lPrivate: u32 }
 struct PAINTSTRUCT { hdc: i64, fErase: i32, rcPaint: RECT, fRestore: i32, fIncUpdate: i32, rgbReserved: [u8; 32] }
@@ -40,10 +36,8 @@ const CS_VREDRAW: u32 = 1;
 const WM_DESTROY: u32 = 0x0002;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
-const WM_NCCREATE: u32 = 0x0081;
 const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONDOWN: u32 = 0x0201;
-const GWLP_USERDATA: i32 = -21;
 const IDC_ARROW: i64 = 32512;
 const SRCCOPY: u32 = 0x00CC_0020;
 const TRANSPARENT: i32 = 1;
@@ -63,8 +57,6 @@ extern "user32" fn TranslateMessage(msg: *MSG) -> i32;
 extern "user32" fn DispatchMessageA(msg: *MSG) -> i64;
 extern "user32" fn DefWindowProcA(hwnd: i64, msg: u32, w: u64, l: i64) -> i64;
 extern "user32" fn PostQuitMessage(code: i32);
-extern "user32" fn SetWindowLongPtrA(hwnd: i64, index: i32, value: i64) -> i64;
-extern "user32" fn GetWindowLongPtrA(hwnd: i64, index: i32) -> i64;
 extern "user32" fn SetTimer(hwnd: i64, id: u64, ms: u32, cb: i64) -> u64;
 extern "user32" fn KillTimer(hwnd: i64, id: u64) -> i32;
 extern "user32" fn InvalidateRect(hwnd: i64, r: *RECT, erase: i32) -> i32;
@@ -93,8 +85,7 @@ extern fn sin(x: f64) -> f64;
 extern fn strlen(s: *u8) -> i64;
 
 // ---------------------------------------------------------------- the program's state
-// One App lives on the heap; the window keeps its address (GWLP_USERDATA), because
-// the window procedure is called by Windows and koto has no global variables.
+// One global App: the window procedure is called by Windows, so it cannot be passed one.
 struct App {
     width: i32, height: i32,
     memdc: i64,          // memory DC holding the DIB section
@@ -108,12 +99,13 @@ struct App {
     text: [u8; 128],     // the status line
     wave: [i32; 1024],   // sine table, 0..255
 }
+static mut app: App;     // all zero until main fills it in
 
 // COLORREF for GDI is 0x00BBGGRR
 inline fn rgb(r: u32, g: u32, b: u32) -> u32 { r | (g << 8) | (b << 16) }
 
 // The plasma: four sine waves over x, y, x+y and the distance to the last click.
-fn render(app: *App) {
+fn render() {
     let w = app.width;
     let h = app.height;
     let t = app.frame;
@@ -144,7 +136,7 @@ fn text(hdc: i64, x: i32, y: i32, s: *u8) {
 }
 
 // GDI on top of the pixels, into the same memory DC
-fn overlay(app: *App) {
+fn overlay() {
     let dc = app.memdc;
     SetBkMode(dc, TRANSPARENT);
     let old_font = SelectObject(dc, app.font);
@@ -182,30 +174,20 @@ fn overlay(app: *App) {
     DeleteObject(pen);
 }
 
-fn draw(app: *App) {
+fn draw() {
     let t0 = clock();
-    render(app);
+    render();
     app.render_us = ((clock() - t0) * 1000000.0) as i32;
-    overlay(app);
+    overlay();
 }
 
 // ---------------------------------------------------------------- the window procedure
 // Windows calls this (C calling convention) for every message to the window.
 extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
-    if msg == WM_NCCREATE {
-        // the last argument of CreateWindowExA (our App) arrives in CREATESTRUCTA
-        let cs = lp as *CREATESTRUCTA;
-        SetWindowLongPtrA(hwnd, GWLP_USERDATA, cs.lpCreateParams);
-        return DefWindowProcA(hwnd, msg, wp, lp);
-    }
-    let app = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as *App;
-    if app as i64 == 0 {
-        return DefWindowProcA(hwnd, msg, wp, lp);
-    }
     if msg == WM_TIMER {
         if !app.paused {
             app.frame += 1;
-            draw(app);
+            draw();
             InvalidateRect(hwnd, 0 as *RECT, 0);
         }
         return 0;
@@ -229,7 +211,7 @@ extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
             app.cy = p.y;
             app.click_frame = app.frame;
         }
-        draw(app);
+        draw();
         InvalidateRect(hwnd, 0 as *RECT, 0);
         return 0;
     }
@@ -246,7 +228,6 @@ fn main() -> i64 {
     let h: i32 = 405;
     let inst = GetModuleHandleA(0 as *u8);
 
-    let app = alloc::<App>(1);                  // zero-filled
     app.width = w;
     app.height = h;
     app.cx = w * 2 / 3;
@@ -262,42 +243,37 @@ fn main() -> i64 {
     // a 32-bit top-down DIB section: koto writes its pixels, GDI draws into it too
     let bmi = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>(), biWidth: w, biHeight: -h,   // negative height: rows top to bottom
-        biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, biSizeImage: 0,
-        biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0,
+        biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..             // the rest is zero
     };
-    let mut bits = 0 as *u32;
     app.memdc = CreateCompatibleDC(0);
-    let dib = CreateDIBSection(app.memdc, &bmi, DIB_RGB_COLORS, &bits, 0, 0);   // Windows writes `bits`
+    let dib = CreateDIBSection(app.memdc, &bmi, DIB_RGB_COLORS, &app.pixels, 0, 0);   // Windows writes `app.pixels`
     if dib == 0 {
         return 1;
     }
-    app.pixels = bits;
     let old_bitmap = SelectObject(app.memdc, dib);
-    draw(app);
+    draw();
 
     let wc = WNDCLASSEXA {
         cbSize: size_of::<WNDCLASSEXA>(), style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: wndproc,                   // a koto function, called by Windows
-        cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: 0,
-        hCursor: LoadCursorA(0, IDC_ARROW), hbrBackground: 0,
-        lpszMenuName: 0 as *u8, lpszClassName: "koto_window", hIconSm: 0,
+        hInstance: inst, hCursor: LoadCursorA(0, IDC_ARROW), lpszClassName: "koto_window", ..
     };
     if RegisterClassExA(&wc) == 0 {             // returns an ATOM (u16)
         return 2;
     }
 
     // window size for a w x h client area
-    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+    let mut r = RECT { right: w, bottom: h, .. };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, 0);
     let hwnd = CreateWindowExA(0, "koto_window", "koto - Win32 window", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                                CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
-                               0, 0, inst, app as i64);
+                               0, 0, inst, 0);
     if hwnd == 0 {
         return 3;
     }
     SetTimer(hwnd, 1, 16, 0);
 
-    let mut msg = MSG { hwnd: 0, message: 0, wParam: 0, lParam: 0, time: 0, pt: POINT { x: 0, y: 0 }, lPrivate: 0 };
+    let mut msg = MSG { .. };
     while GetMessageA(&msg, 0, 0, 0) > 0 {
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
