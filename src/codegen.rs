@@ -1730,6 +1730,32 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Ok(if self.term { V::never() } else { v })
     }
 
+    // the body of a loop: a value at its end is dropped
+    fn round(&mut self, body: &Block) -> R<()> {
+        let v = self.block(body, None)?;
+        match &body.tail {
+            Some(t) => self.dropped(&v.ty, t),
+            None => Ok(()),
+        }
+    }
+
+    // The value of `e`, of type `ty`, is not used: not allowed for a `Result`, which may be
+    // an `Err` that nobody sees (`let _ = e;` says that this is meant).
+    fn dropped(&self, ty: &Ty, e: &Expr) -> R<()> {
+        // where the value is written
+        fn end(e: &Expr) -> Pos {
+            match &e.kind {
+                ExprKind::Block(Block { tail: Some(t), .. }) | ExprKind::If { then: Block { tail: Some(t), .. }, .. } => end(t),
+                ExprKind::Match(_, arms) => arms.first().map_or(e.pos, |a| end(&a.body)),
+                _ => e.pos,
+            }
+        }
+        match self.types.ours(ty) {
+            Some(("Result", _)) => err(end(e), format!("this `{}` may be an `Err`, and nothing looks at it: hand it on with `?`, use `match` or `if let`, or write `let _ = ..;` to ignore it", self.show(ty))),
+            _ => Ok(()),
+        }
+    }
+
     // start emitting into `blk` (a block that has predecessors)
     fn enter(&mut self, blk: ir::Block) {
         self.b.switch_to_block(blk);
@@ -1795,7 +1821,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.write(&place, &newv);
             }
             Stmt::Expr(e) => {
-                self.expr(e, None)?;
+                let v = self.expr(e, None)?;
+                self.dropped(&v.ty, e)?;
             }
             Stmt::While { cond, body } => {
                 let header = self.b.create_block();
@@ -1811,7 +1838,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.ins().brif(c.vals[0], body_b, &[], exit, &[]);
                 self.enter(body_b);
                 self.loops.push(LoopCx { cont: header, exit, breaks: 0 });
-                self.block(body, None)?;
+                self.round(body)?;
                 self.loops.pop();
                 if !self.term {
                     self.b.ins().jump(header, &[]);
@@ -1824,7 +1851,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.ins().jump(body_b, &[]);
                 self.enter(body_b);
                 self.loops.push(LoopCx { cont: body_b, exit, breaks: 0 });
-                self.block(body, None)?;
+                self.round(body)?;
                 let lc = self.loops.pop().unwrap();
                 if !self.term {
                     self.b.ins().jump(body_b, &[]);
@@ -1916,7 +1943,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let scope = names(self);
         self.scopes.push(scope);
         self.loops.push(LoopCx { cont: inc, exit, breaks: 0 });
-        self.block(body, None)?;
+        self.round(body)?;
         self.loops.pop();
         self.scopes.pop();
         if !self.term {

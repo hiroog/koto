@@ -1416,11 +1416,24 @@ fn result_errors() {
         ("fn f() { match o() { Some(()) => {} None => {} } }", "a constant is needed here"),
         ("fn f() { match r() { Ok(_) => {} Err(F::A) => {} } }", "does not handle `Err(F::B)`"),
         ("fn f() { let x = Ok(3); }", "the type `E` in `Result<T, E>` is not known here"),
+        ("fn f() { r(); }", "this `Result<i32, F>` may be an `Err`, and nothing looks at it"),
+        ("fn f() { let x = r(); x; }", "nothing looks at it"),
+        ("fn f() { if true { r() } else { Err(F::A) } }", "must return `()`"),
+        ("fn f() { if true { r() } else { Err(F::A) } g(); }", "nothing looks at it"),
+        ("fn f() { match 3 { 1 => return, _ => { g(); r() } } g(); }", "nothing looks at it"),
+        ("fn f() { while true { r() } }", "nothing looks at it"),
+        ("fn f() { loop { r() } }", "nothing looks at it"),
+        ("fn f() { for i in 0..3 { r() } }", "nothing looks at it"),
+        ("fn f() { while let Some(x) = o() { r() } }", "nothing looks at it"),
+        ("inline fn f() -> Result<(), F> { r()?; Ok(()) } fn h() { f(); }", "this `Result<(), F>` may be an `Err`"),
         ("fn Ok() { }", "`Ok` is a variant of `Result` and cannot be a name"),
     ] {
         let e = compile_error(&d, &format!("extern fn exit(c: i32) -> !; enum F {{ A, B(i32) }} fn g() {{}}\nfn o() -> Option<i32> {{ None }} fn r() -> Result<i32, F> {{ Ok(1) }}\n{code}\nfn main() {{}}"));
         assert!(e.contains("error.k:3:") && e.contains(want), "{code}: {e}");
     }
+    // what may be dropped: an `Option`, the value of `?`, and a `Result` with `let _`
+    numbers("dropped", "fn o() -> Option<i32> { print(1); None } fn r() -> Result<i32, i32> { print(2); Err(5) } fn f() -> Result<(), i32> { o(); let _ = r(); let _ = r(); for i in 0..2 { o() } r()?; print(3); Ok(()) } fn main() { if let Err(e) = f() { print(e); } }", "1 2 2 1 1 2 5");
+    numbers("own_result_dropped", "enum Result<T, E> { Ok(T), Err(E) } fn f() -> Result<i32, i32> { print(4); Result::Ok(3) } fn main() { f(); }", "4");
     // types of one's own by these names, and patterns that take everything
     numbers("own_result", "enum Result { A(i32) } fn f() -> Result { Result::A(3) } fn main() { if let Result::A(x) = f() { print(x); } else { print(0); } }", "3");
 }

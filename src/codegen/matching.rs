@@ -563,19 +563,13 @@ impl FnCx<'_, '_> {
             return Ok(V::never());
         }
         let place = place.unwrap();
-        // which of the two it is, and the types in it
-        let known = |t: &Ty| match t {
-            Ty::Enum(i, _) => types.tag(*i).of.as_ref().filter(|of| types.generics[of.0].ours),
-            _ => None,
-        };
-        let Some((g, args)) = known(place.ty()) else {
+        let Some((name, args)) = types.ours(place.ty()) else {
             return err(pos, format!("`?` works on `Option<T>` and `Result<T, E>`, found `{}`", self.show(place.ty())));
         };
-        let result = types.generics[*g].def.name == "Result";
+        let result = name == "Result";
         let (good, bad) = if result { (0, 1) } else { (1, 0) };
         let to = self.ret.clone();
-        let (Ty::Enum(r, _), Some((_, wanted))) = (&to, known(&to).filter(|of| of.0 == *g)) else {
-            let name = &types.generics[*g].def.name;
+        let (Ty::Enum(r, _), Some((_, wanted))) = (&to, types.ours(&to).filter(|of| of.0 == name)) else {
             let what = if to == Ty::Unit { "nothing".into() } else { format!("`{}`", self.show(&to)) };
             return err(pos, format!("`?` on `{name}` needs a function that returns `{name}`, this one returns {what}"));
         };

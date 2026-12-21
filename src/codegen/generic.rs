@@ -119,6 +119,14 @@ impl Types {
         Ok(())
     }
 
+    // is it an `Option` or `Result` that every program has? Which, and the types in it
+    pub(super) fn ours(&self, t: &Ty) -> Option<(&str, &'static [Ty])> {
+        let Ty::Enum(i, None) = t else { return None };
+        let (g, args) = self.tag(*i).of.as_ref()?;
+        let g = &self.generics[*g];
+        g.ours.then_some((&g.def.name, args))
+    }
+
     pub(super) fn add_enum(&self, t: EnumTag) -> usize {
         let mut all = self.enums.borrow_mut();
         all.push(Box::leak(Box::new(t)));
