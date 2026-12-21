@@ -749,3 +749,23 @@ fn bind_errors() {
     let e = text(&bind(&source(&d, "header.k", "use \"d.k\" from \"no_such.h\";\nfn main() {}")).stderr);
     assert!(e.contains("no_such.h"), "{e}");
 }
+
+// the declarations in examples\ are what the headers give today
+#[test]
+fn bound_examples() {
+    let d = dir("bound_examples");
+    std::thread::scope(|s| {
+        for name in ["scene", "triangle", "window"] {
+            let d = &d;
+            s.spawn(move || {
+                let src = d.join(format!("{name}.k"));
+                std::fs::copy(example(&format!("{name}.k")), &src).unwrap();
+                let o = bind(&src);
+                assert!(o.status.success(), "{}", text(&o.stderr));
+                let read = |p: PathBuf| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n").split_once('\n').unwrap().1.to_string();
+                let file = format!("{name}_win32.k");
+                assert_eq!(read(d.join(&file)), read(example(&file)), "{file}");
+            });
+        }
+    });
+}

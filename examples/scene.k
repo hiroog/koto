@@ -10,202 +10,17 @@
 // How COM objects are declared and called is explained in triangle.k. The exit code is 0,
 // or the number of the step that failed (see `check`).
 
-// ---------------------------------------------------------------- Win32
-struct POINT { x: i32, y: i32 }
-struct RECT { left: i32, top: i32, right: i32, bottom: i32 }
-struct WNDCLASSEXA {
-    cbSize: u32, style: u32,
-    lpfnWndProc: fn(i64, u32, u64, i64) -> i64,
-    cbClsExtra: i32, cbWndExtra: i32,
-    hInstance: i64, hIcon: i64, hCursor: i64, hbrBackground: i64,
-    lpszMenuName: *u8, lpszClassName: *u8, hIconSm: i64,
-}
-struct MSG { hwnd: i64, message: u32, wParam: u64, lParam: i64, time: u32, pt: POINT, lPrivate: u32 }
+use "scene_win32.k" from "windows.h", "d3d11.h", "math.h", "string.h";
 
-const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
-const CW_USEDEFAULT: i32 = 0x8000_0000;
-const WM_DESTROY: u32 = 0x0002;
-const WM_SIZE: u32 = 0x0005;
-const WM_KILLFOCUS: u32 = 0x0008;
-const WM_QUIT: u32 = 0x0012;
-const WM_KEYDOWN: u32 = 0x0100;
-const WM_KEYUP: u32 = 0x0101;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_LBUTTONUP: u32 = 0x0202;
-const WM_MOUSEWHEEL: u32 = 0x020A;
-const PM_REMOVE: u32 = 1;
-const IDC_ARROW: i64 = 32512;
-const VK_SHIFT: i32 = 0x10;
-const VK_ESCAPE: u64 = 0x1B;
-const VK_LEFT: i32 = 0x25;
-const VK_UP: i32 = 0x26;
-const VK_RIGHT: i32 = 0x27;
-const VK_DOWN: i32 = 0x28;
 const KEYS: i32 = 256;                              // virtual key codes
-const KEY_A: i32 = 0x41;                            // letter keys are the ASCII capitals
-const KEY_D: i32 = 0x44;
-const KEY_E: i32 = 0x45;
-const KEY_Q: i32 = 0x51;
-const KEY_R: u64 = 0x52;
-const KEY_S: i32 = 0x53;
-const KEY_V: u64 = 0x56;
-const KEY_W: i32 = 0x57;
-
-extern "kernel32" fn GetModuleHandleA(name: *u8) -> i64;
-extern "kernel32" fn LoadLibraryA(name: *u8) -> i64;
-extern "kernel32" fn GetProcAddress(module: i64, name: *u8) -> i64;
-extern "kernel32" fn ExitProcess(code: u32);
-extern "kernel32" fn Sleep(ms: u32);
-extern "user32" fn RegisterClassExA(wc: *WNDCLASSEXA) -> u16;
-extern "user32" fn AdjustWindowRect(r: *RECT, style: u32, menu: i32) -> i32;
-extern "user32" fn CreateWindowExA(ex: u32, cls: *u8, title: *u8, style: u32, x: i32, y: i32, w: i32, h: i32,
-                                   parent: i64, menu: i64, inst: i64, param: i64) -> i64;
-extern "user32" fn DestroyWindow(hwnd: i64) -> i32;
-extern "user32" fn PeekMessageA(msg: *MSG, hwnd: i64, min: u32, max: u32, remove: u32) -> i32;
-extern "user32" fn TranslateMessage(msg: *MSG) -> i32;
-extern "user32" fn DispatchMessageA(msg: *MSG) -> i64;
-extern "user32" fn DefWindowProcA(hwnd: i64, msg: u32, w: u64, l: i64) -> i64;
-extern "user32" fn PostQuitMessage(code: i32);
-extern "user32" fn LoadCursorA(inst: i64, name: i64) -> i64;
-extern "user32" fn SetCapture(hwnd: i64) -> i64;
-extern "user32" fn ReleaseCapture() -> i32;
-extern "user32" fn SetWindowTextA(hwnd: i64, s: *u8) -> i32;
-extern fn strlen(s: *u8) -> i64;
-extern fn sinf(x: f32) -> f32;
-extern fn cosf(x: f32) -> f32;
-
-// ---------------------------------------------------------------- Direct3D 11 (C layout)
-struct GUID { a: u32, b: u16, c: u16, d: [u8; 8] }
-struct DXGI_RATIONAL { num: u32, den: u32 }
-struct DXGI_MODE_DESC { Width: u32, Height: u32, RefreshRate: DXGI_RATIONAL, Format: u32, ScanlineOrdering: u32, Scaling: u32 }
-struct DXGI_SAMPLE_DESC { Count: u32, Quality: u32 }
-struct DXGI_SWAP_CHAIN_DESC {
-    BufferDesc: DXGI_MODE_DESC, SampleDesc: DXGI_SAMPLE_DESC, BufferUsage: u32, BufferCount: u32,
-    OutputWindow: i64, Windowed: i32, SwapEffect: u32, Flags: u32,
-}
-struct D3D11_BUFFER_DESC { ByteWidth: u32, Usage: u32, BindFlags: u32, CPUAccessFlags: u32, MiscFlags: u32, StructureByteStride: u32 }
-struct D3D11_TEXTURE2D_DESC {
-    Width: u32, Height: u32, MipLevels: u32, ArraySize: u32, Format: u32, SampleDesc: DXGI_SAMPLE_DESC,
-    Usage: u32, BindFlags: u32, CPUAccessFlags: u32, MiscFlags: u32,
-}
-struct D3D11_SUBRESOURCE_DATA { pSysMem: *void, SysMemPitch: u32, SysMemSlicePitch: u32 }
-struct D3D11_MAPPED_SUBRESOURCE { pData: *void, RowPitch: u32, DepthPitch: u32 }
-struct D3D11_INPUT_ELEMENT_DESC {
-    SemanticName: *u8, SemanticIndex: u32, Format: u32, InputSlot: u32, AlignedByteOffset: u32,
-    InputSlotClass: u32, InstanceDataStepRate: u32,
-}
-struct D3D11_VIEWPORT { TopLeftX: f32, TopLeftY: f32, Width: f32, Height: f32, MinDepth: f32, MaxDepth: f32 }
-struct D3D11_RENDER_TARGET_BLEND_DESC {
-    BlendEnable: i32, SrcBlend: u32, DestBlend: u32, BlendOp: u32,
-    SrcBlendAlpha: u32, DestBlendAlpha: u32, BlendOpAlpha: u32, RenderTargetWriteMask: u8,
-}
-struct D3D11_BLEND_DESC { AlphaToCoverageEnable: i32, IndependentBlendEnable: i32, RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC; 8] }
-struct D3D11_DEPTH_STENCILOP_DESC { Fail: u32, DepthFail: u32, Pass: u32, Func: u32 }
-struct D3D11_DEPTH_STENCIL_DESC {
-    DepthEnable: i32, DepthWriteMask: u32, DepthFunc: u32, StencilEnable: i32, StencilReadMask: u8, StencilWriteMask: u8,
-    FrontFace: D3D11_DEPTH_STENCILOP_DESC, BackFace: D3D11_DEPTH_STENCILOP_DESC,
-}
-
-const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
-const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
-const DXGI_FORMAT_D32_FLOAT: u32 = 40;
-const DXGI_FORMAT_R32_FLOAT: u32 = 41;
-const DXGI_FORMAT_R16_UINT: u32 = 57;
-const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
-const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
-const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
-const D3D_DRIVER_TYPE_WARP: u32 = 5;
-const D3D11_SDK_VERSION: u32 = 7;
-const D3D11_USAGE_DEFAULT: u32 = 0;
-const D3D11_USAGE_IMMUTABLE: u32 = 1;
-const D3D11_USAGE_DYNAMIC: u32 = 2;
-const D3D11_BIND_VERTEX_BUFFER: u32 = 1;
-const D3D11_BIND_INDEX_BUFFER: u32 = 2;
-const D3D11_BIND_CONSTANT_BUFFER: u32 = 4;
-const D3D11_BIND_DEPTH_STENCIL: u32 = 0x40;
-const D3D11_CPU_ACCESS_WRITE: u32 = 0x10000;
-const D3D11_INPUT_PER_INSTANCE_DATA: u32 = 1;
-const D3D11_MAP_WRITE_DISCARD: u32 = 4;
-const D3D11_CLEAR_DEPTH: u32 = 1;
-const D3D11_COMPARISON_LESS: u32 = 2;
-const D3D11_BLEND_ONE: u32 = 2;
-const D3D11_BLEND_OP_ADD: u32 = 1;
-const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
-const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: u32 = 5;
-
-struct UnknownVtbl { QueryInterface: i64, AddRef: i64, Release: fn(*Unknown) -> u32 }
-struct Unknown { v: *UnknownVtbl }
-
-struct BlobVtbl { _0: [i64; 3], GetBufferPointer: fn(*Blob) -> *u8, GetBufferSize: fn(*Blob) -> u64 }
-struct Blob { v: *BlobVtbl }
-
-struct SwapChainVtbl {
-    _0: [i64; 8],
-    Present: fn(*SwapChain, u32, u32) -> i32,                                       // 8
-    GetBuffer: fn(*SwapChain, u32, *GUID, **Unknown) -> i32,                        // 9
-    _10: [i64; 3],
-    ResizeBuffers: fn(*SwapChain, u32, u32, u32, u32, u32) -> i32,                  // 13
-}
-struct SwapChain { v: *SwapChainVtbl }
-
-struct DeviceVtbl {
-    _0: [i64; 3],
-    CreateBuffer: fn(*Device, *D3D11_BUFFER_DESC, *D3D11_SUBRESOURCE_DATA, **Unknown) -> i32,   // 3
-    _4: i64,
-    CreateTexture2D: fn(*Device, *D3D11_TEXTURE2D_DESC, *D3D11_SUBRESOURCE_DATA, **Unknown) -> i32, // 5
-    _6: [i64; 3],
-    CreateRenderTargetView: fn(*Device, *Unknown, *void, **Unknown) -> i32,         // 9
-    CreateDepthStencilView: fn(*Device, *Unknown, *void, **Unknown) -> i32,         // 10
-    CreateInputLayout: fn(*Device, *D3D11_INPUT_ELEMENT_DESC, u32, *u8, u64, **Unknown) -> i32, // 11
-    CreateVertexShader: fn(*Device, *u8, u64, *void, **Unknown) -> i32,             // 12
-    _13: [i64; 2],
-    CreatePixelShader: fn(*Device, *u8, u64, *void, **Unknown) -> i32,              // 15
-    _16: [i64; 4],
-    CreateBlendState: fn(*Device, *D3D11_BLEND_DESC, **Unknown) -> i32,             // 20
-    CreateDepthStencilState: fn(*Device, *D3D11_DEPTH_STENCIL_DESC, **Unknown) -> i32, // 21
-}
-struct Device { v: *DeviceVtbl }
-
-struct ContextVtbl {
-    _0: [i64; 7],
-    VSSetConstantBuffers: fn(*Context, u32, u32, **Unknown),                        // 7
-    _8: i64,
-    PSSetShader: fn(*Context, *Unknown, *void, u32),                                // 9
-    _10: i64,
-    VSSetShader: fn(*Context, *Unknown, *void, u32),                                // 11
-    DrawIndexed: fn(*Context, u32, u32, i32),                                       // 12
-    _13: i64,
-    Map: fn(*Context, *Unknown, u32, u32, u32, *D3D11_MAPPED_SUBRESOURCE) -> i32,   // 14
-    Unmap: fn(*Context, *Unknown, u32),                                             // 15
-    PSSetConstantBuffers: fn(*Context, u32, u32, **Unknown),                        // 16
-    IASetInputLayout: fn(*Context, *Unknown),                                       // 17
-    IASetVertexBuffers: fn(*Context, u32, u32, **Unknown, *u32, *u32),              // 18
-    IASetIndexBuffer: fn(*Context, *Unknown, u32, u32),                             // 19
-    _20: i64,
-    DrawInstanced: fn(*Context, u32, u32, u32, u32),                                // 21
-    _22: [i64; 2],
-    IASetPrimitiveTopology: fn(*Context, u32),                                      // 24
-    _25: [i64; 8],
-    OMSetRenderTargets: fn(*Context, u32, **Unknown, *Unknown),                     // 33
-    _34: i64,
-    OMSetBlendState: fn(*Context, *Unknown, *f32, u32),                             // 35
-    OMSetDepthStencilState: fn(*Context, *Unknown, u32),                            // 36
-    _37: [i64; 7],
-    RSSetViewports: fn(*Context, u32, *D3D11_VIEWPORT),                             // 44
-    _45: [i64; 3],
-    UpdateSubresource: fn(*Context, *Unknown, u32, *void, *void, u32, u32),         // 48
-    _49: i64,
-    ClearRenderTargetView: fn(*Context, *Unknown, *f32),                            // 50
-    _51: [i64; 2],
-    ClearDepthStencilView: fn(*Context, *Unknown, u32, f32, u8),                    // 53
-}
-struct Context { v: *ContextVtbl }
-
-extern "d3d11" fn D3D11CreateDeviceAndSwapChain(
-    adapter: i64, driver: u32, software: i64, flags: u32, levels: *u32, nlevels: u32, sdk: u32,
-    desc: *DXGI_SWAP_CHAIN_DESC, swap: **SwapChain, device: **Device, level: *u32, context: **Context) -> i32;
+const KEY_A = 0x41;                                 // letter keys are the ASCII capitals
+const KEY_D = 0x44;
+const KEY_E = 0x45;
+const KEY_Q = 0x51;
+const KEY_R = 0x52;
+const KEY_S = 0x53;
+const KEY_V = 0x56;
+const KEY_W = 0x57;
 
 // ---------------------------------------------------------------- vectors and matrices
 // Left-handed: x right, y up, z forward. Row vectors: v * World * View * Projection.
@@ -344,27 +159,26 @@ static particle_hlsl: *u8 = """
     }
     """;
 static background: [f32; 4] = [0.03, 0.04, 0.08, 1.0];
-static IID_ID3D11Texture2D: GUID = GUID { a: 0x6f15aaf2, b: 0xd208, c: 0x4e89, d: [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c] };
 
 // ---------------------------------------------------------------- state
-static mut swap: *SwapChain;
-static mut device: *Device;
-static mut context: *Context;
-static mut target: *Unknown;                        // the view of the back buffer that is drawn to
-static mut depth: *Unknown;                         // the view of the depth buffer, the same size
-static mut mesh_layout: *Unknown;
-static mut mesh_vs: *Unknown;
-static mut mesh_ps: *Unknown;
-static mut particle_layout: *Unknown;
-static mut particle_vs: *Unknown;
-static mut particle_ps: *Unknown;
-static mut additive: *Unknown;                      // blend state: add to what is there
-static mut depth_read_only: *Unknown;               // depth state: test, but do not write
-static mut cube_vertices: *Unknown;
-static mut cube_indices: *Unknown;
-static mut particle_buffer: *Unknown;               // the arrays x, y, z, life one after another
-static mut frame_buffer: *Unknown;                  // FrameConsts
-static mut object_buffer: *Unknown;                 // ObjectConsts
+static mut swap: *IDXGISwapChain;
+static mut device: *ID3D11Device;
+static mut context: *ID3D11DeviceContext;
+static mut target: *ID3D11RenderTargetView;         // the view of the back buffer that is drawn to
+static mut depth: *ID3D11DepthStencilView;          // the view of the depth buffer, the same size
+static mut mesh_layout: *ID3D11InputLayout;
+static mut mesh_vs: *ID3D11VertexShader;
+static mut mesh_ps: *ID3D11PixelShader;
+static mut particle_layout: *ID3D11InputLayout;
+static mut particle_vs: *ID3D11VertexShader;
+static mut particle_ps: *ID3D11PixelShader;
+static mut additive: *ID3D11BlendState;             // blend state: add to what is there
+static mut depth_read_only: *ID3D11DepthStencilState; // depth state: test, but do not write
+static mut cube_vertices: *ID3D11Buffer;
+static mut cube_indices: *ID3D11Buffer;
+static mut particle_buffer: *ID3D11Buffer;          // the arrays x, y, z, life one after another
+static mut frame_buffer: *ID3D11Buffer;             // FrameConsts
+static mut object_buffer: *ID3D11Buffer;            // ObjectConsts
 static mut width: i32 = 1120;
 static mut height: i32 = 630;
 static mut minimized: bool;
@@ -469,21 +283,21 @@ fn check(hr: i32, step: u32) {
     }
 }
 
-fn release(object: *void) {                         // any COM object starts like an Unknown
-    let p = object as *Unknown;
-    if p != null { p.v.Release(p); }
+fn release(object: *void) {                         // any COM object starts like an IUnknown
+    let p = object as *IUnknown;
+    if p != null { p.lpVtbl.Release(p); }
 }
 
-fn compile(source: *u8, entry: *u8, model: *u8, step: u32) -> *Blob {
+fn compile(source: *u8, entry: *u8, model: *u8, step: u32) -> *ID3DBlob {
     // looked up by hand: the DLL is d3dcompiler_47.dll but its import library is d3dcompiler.lib
     let D3DCompile = GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")
-        as fn(*u8, u64, *u8, i64, i64, *u8, *u8, u32, u32, **Blob, **Blob) -> i32;
+        as fn(*u8, u64, *u8, *void, *IUnknown, *u8, *u8, u32, u32, **ID3DBlob, **ID3DBlob) -> i32;
     if D3DCompile == null { ExitProcess(step); }
-    let mut code: *Blob = null;
-    let mut errors: *Blob = null;
-    let hr = D3DCompile(source, strlen(source) as u64, null, 0, 0, entry, model, 0, 0, &code, &errors);
+    let mut code: *ID3DBlob = null;
+    let mut errors: *ID3DBlob = null;
+    let hr = D3DCompile(source, strlen(source), null, null, null, entry, model, 0, 0, &code, &errors);
     if errors != null {
-        print("{}", errors.v.GetBufferPointer(errors) as *u8);
+        print("{}", errors.lpVtbl.GetBufferPointer(errors) as *u8);
         release(errors);
     }
     check(hr, step);
@@ -492,26 +306,26 @@ fn compile(source: *u8, entry: *u8, model: *u8, step: u32) -> *Blob {
 
 // compiles `vs` and `ps` of one source, and the input layout that goes with them
 fn create_shaders(source: *u8, desc: [D3D11_INPUT_ELEMENT_DESC],
-                  layout: **Unknown, vertex: **Unknown, pixel: **Unknown, step: u32) {
+                  layout: **ID3D11InputLayout, vertex: **ID3D11VertexShader, pixel: **ID3D11PixelShader, step: u32) {
     let vs = compile(source, "vs", "vs_4_0", step);
     let ps = compile(source, "ps", "ps_4_0", step + 1);
-    let code = vs.v.GetBufferPointer(vs);
-    let size = vs.v.GetBufferSize(vs);
-    check(device.v.CreateVertexShader(device, code, size, null, vertex), step + 2);
-    check(device.v.CreatePixelShader(device, ps.v.GetBufferPointer(ps), ps.v.GetBufferSize(ps), null, pixel), step + 3);
-    check(device.v.CreateInputLayout(device, desc.ptr, desc.len as u32, code, size, layout), step + 4);
+    let code = vs.lpVtbl.GetBufferPointer(vs);
+    let size = vs.lpVtbl.GetBufferSize(vs);
+    check(device.lpVtbl.CreateVertexShader(device, code, size, null, vertex), step + 2);
+    check(device.lpVtbl.CreatePixelShader(device, ps.lpVtbl.GetBufferPointer(ps), ps.lpVtbl.GetBufferSize(ps), null, pixel), step + 3);
+    check(device.lpVtbl.CreateInputLayout(device, desc.ptr, desc.len as u32, code, size, layout), step + 4);
     release(vs);
     release(ps);
 }
 
 // `data` null: a buffer that is filled later
-fn create_buffer(size: u32, bind: u32, usage: u32, data: *void, out: **Unknown, step: u32) {
+fn create_buffer(size: u32, bind: u32, usage: i32, data: *void, out: **ID3D11Buffer, step: u32) {
     let bd = D3D11_BUFFER_DESC {
         ByteWidth: size, Usage: usage, BindFlags: bind,
         CPUAccessFlags: if usage == D3D11_USAGE_DYNAMIC { D3D11_CPU_ACCESS_WRITE } else { 0 }, ..
     };
     let sd = D3D11_SUBRESOURCE_DATA { pSysMem: data, .. };
-    check(device.v.CreateBuffer(device, &bd, if data == null { null } else { &sd }, out), step);
+    check(device.lpVtbl.CreateBuffer(device, &bd, if data == null { null } else { &sd }, out), step);
 }
 
 // 4 vertices and 2 triangles for each of the 6 faces of the cube from -1 to 1
@@ -539,32 +353,32 @@ fn create_cube() {
 
 // the views of the back buffer and of a depth buffer; made again whenever the window changes size
 fn create_target() {
-    let mut buffer: *Unknown = null;
-    check(swap.v.GetBuffer(swap, 0, &IID_ID3D11Texture2D, &buffer), 20);
-    check(device.v.CreateRenderTargetView(device, buffer, null, &target), 21);
+    let mut buffer: *ID3D11Texture2D = null;
+    check(swap.lpVtbl.GetBuffer(swap, 0, &IID_ID3D11Texture2D, &buffer as **void), 20);
+    check(device.lpVtbl.CreateRenderTargetView(device, buffer as *ID3D11Resource, null, &target), 21);
     release(buffer);
 
     let td = D3D11_TEXTURE2D_DESC {
         Width: width as u32, Height: height as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_D32_FLOAT,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, .. }, BindFlags: D3D11_BIND_DEPTH_STENCIL, ..
     };
-    let mut texture: *Unknown = null;
-    check(device.v.CreateTexture2D(device, &td, null, &texture), 22);
-    check(device.v.CreateDepthStencilView(device, texture, null, &depth), 23);
+    let mut texture: *ID3D11Texture2D = null;
+    check(device.lpVtbl.CreateTexture2D(device, &td, null, &texture), 22);
+    check(device.lpVtbl.CreateDepthStencilView(device, texture as *ID3D11Resource, null, &depth), 23);
     release(texture);
 }
 
-fn init(hwnd: i64) {
+fn init(hwnd: HWND) {
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, .. },      // size 0: the window's
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, .. },
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, OutputWindow: hwnd,
         Windowed: 1, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD, ..
     };
-    let mut hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_HARDWARE, 0, 0, null, 0, D3D11_SDK_VERSION,
+    let mut hr = D3D11CreateDeviceAndSwapChain(null, D3D_DRIVER_TYPE_HARDWARE, null, 0, null, 0, D3D11_SDK_VERSION,
                                                &desc, &swap, &device, null, &context);
     if hr < 0 {                                     // no usable GPU: Windows' software renderer
-        hr = D3D11CreateDeviceAndSwapChain(0, D3D_DRIVER_TYPE_WARP, 0, 0, null, 0, D3D11_SDK_VERSION,
+        hr = D3D11CreateDeviceAndSwapChain(null, D3D_DRIVER_TYPE_WARP, null, 0, null, 0, D3D11_SDK_VERSION,
                                            &desc, &swap, &device, null, &context);
     }
     check(hr, 10);
@@ -583,15 +397,15 @@ fn init(hwnd: i64) {
         SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_ONE, BlendOpAlpha: D3D11_BLEND_OP_ADD,
         RenderTargetWriteMask: 15,
     };
-    check(device.v.CreateBlendState(device, &blend, &additive), 30);
+    check(device.lpVtbl.CreateBlendState(device, &blend, &additive), 30);
     let ds = D3D11_DEPTH_STENCIL_DESC { DepthEnable: 1, DepthFunc: D3D11_COMPARISON_LESS, .. };  // write mask 0
-    check(device.v.CreateDepthStencilState(device, &ds, &depth_read_only), 31);
+    check(device.lpVtbl.CreateDepthStencilState(device, &ds, &depth_read_only), 31);
 }
 
 fn draw_cube(world: Mat4, color: [f32; 4]) {
     let o = ObjectConsts { world: world, color: color };
-    context.v.UpdateSubresource(context, object_buffer, 0, null, &o, 0, 0);
-    context.v.DrawIndexed(context, INDICES, 0, 0);
+    context.lpVtbl.UpdateSubresource(context, object_buffer as *ID3D11Resource, 0, null, &o, 0, 0);
+    context.lpVtbl.DrawIndexed(context, INDICES, 0, 0);
 }
 
 inline fn copy(to: [f32x8], from: [f32x8]) { for mut t in to, f in from { t = f; } }
@@ -599,38 +413,38 @@ inline fn copy(to: [f32x8], from: [f32x8]) { for mut t in to, f in from { t = f;
 fn draw_particles() {
     let c = context;
     let mut map = D3D11_MAPPED_SUBRESOURCE { .. };
-    check(c.v.Map(c, particle_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &map), 32);
+    check(c.lpVtbl.Map(c, particle_buffer as *ID3D11Resource, 0, D3D11_MAP_WRITE_DISCARD, 0, &map), 32);
     let to = (map.pData as *f32x8)[0..PARTICLES * 16 / size_of::<f32x8>()];      // the size of the buffer
     let p = particles;
     copy(to[..BLOCKS], p.x);
     copy(to[BLOCKS..BLOCKS * 2], p.y);
     copy(to[BLOCKS * 2..BLOCKS * 3], p.z);
     copy(to[BLOCKS * 3..], p.life);
-    c.v.Unmap(c, particle_buffer, 0);
+    c.lpVtbl.Unmap(c, particle_buffer as *ID3D11Resource, 0);
 
     let b = particle_buffer;
     let bytes = PARTICLES as u32 * 4;               // of one array
     let buffers = [b, b, b, b];
     let strides = [4u32, 4, 4, 4];
     let offsets = [0, bytes, bytes * 2, bytes * 3];
-    c.v.IASetVertexBuffers(c, 0, 4, &buffers[0], &strides[0], &offsets[0]);
-    c.v.IASetInputLayout(c, particle_layout);
-    c.v.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-    c.v.VSSetShader(c, particle_vs, null, 0);
-    c.v.PSSetShader(c, particle_ps, null, 0);
-    c.v.OMSetBlendState(c, additive, null, 0xFFFF_FFFF);
-    c.v.OMSetDepthStencilState(c, depth_read_only, 0);
-    c.v.DrawInstanced(c, 4, PARTICLES as u32, 0, 0);
+    c.lpVtbl.IASetVertexBuffers(c, 0, 4, &buffers[0], &strides[0], &offsets[0]);
+    c.lpVtbl.IASetInputLayout(c, particle_layout);
+    c.lpVtbl.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    c.lpVtbl.VSSetShader(c, particle_vs, null, 0);
+    c.lpVtbl.PSSetShader(c, particle_ps, null, 0);
+    c.lpVtbl.OMSetBlendState(c, additive, null, 0xFFFF_FFFF);
+    c.lpVtbl.OMSetDepthStencilState(c, depth_read_only, 0);
+    c.lpVtbl.DrawInstanced(c, 4, PARTICLES as u32, 0, 0);
 }
 
 fn draw() {
     let c = context;
     let viewport = D3D11_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, .. };
-    c.v.RSSetViewports(c, 1, &viewport);
+    c.lpVtbl.RSSetViewports(c, 1, &viewport);
     // every frame: Present unbinds a flip-model buffer
-    c.v.OMSetRenderTargets(c, 1, &target, depth);
-    c.v.ClearRenderTargetView(c, target, &background[0]);
-    c.v.ClearDepthStencilView(c, depth, D3D11_CLEAR_DEPTH, 1.0, 0);
+    c.lpVtbl.OMSetRenderTargets(c, 1, &target, depth);
+    c.lpVtbl.ClearRenderTargetView(c, target, &background[0]);
+    c.lpVtbl.ClearDepthStencilView(c, depth, D3D11_CLEAR_DEPTH, 1.0, 0);
 
     // the camera: `view` turns the world so that right, up, forward become x, y, z
     let at = camera.at;
@@ -645,22 +459,22 @@ fn draw() {
     ] };
     let projection = perspective(0.9, width as f32 / height as f32, 0.1, 100.0);
     let frame = FrameConsts { view_proj: mul(view, projection), eye: float4(at, 1.0), right: float4(right, 0.0), up: float4(up, 0.0) };
-    c.v.UpdateSubresource(c, frame_buffer, 0, null, &frame, 0, 0);
+    c.lpVtbl.UpdateSubresource(c, frame_buffer as *ID3D11Resource, 0, null, &frame, 0, 0);
 
     // solid things first
     let stride: u32 = size_of::<Vertex>();
     let offset: u32 = 0;
-    c.v.IASetVertexBuffers(c, 0, 1, &cube_vertices, &stride, &offset);
-    c.v.IASetIndexBuffer(c, cube_indices, DXGI_FORMAT_R16_UINT, 0);
-    c.v.IASetInputLayout(c, mesh_layout);
-    c.v.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    c.v.VSSetShader(c, mesh_vs, null, 0);
-    c.v.PSSetShader(c, mesh_ps, null, 0);
+    c.lpVtbl.IASetVertexBuffers(c, 0, 1, &cube_vertices, &stride, &offset);
+    c.lpVtbl.IASetIndexBuffer(c, cube_indices, DXGI_FORMAT_R16_UINT, 0);
+    c.lpVtbl.IASetInputLayout(c, mesh_layout);
+    c.lpVtbl.IASetPrimitiveTopology(c, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c.lpVtbl.VSSetShader(c, mesh_vs, null, 0);
+    c.lpVtbl.PSSetShader(c, mesh_ps, null, 0);
     let buffers = [frame_buffer, object_buffer];
-    c.v.VSSetConstantBuffers(c, 0, 2, &buffers[0]);
-    c.v.PSSetConstantBuffers(c, 0, 2, &buffers[0]);
-    c.v.OMSetBlendState(c, null, null, 0xFFFF_FFFF);
-    c.v.OMSetDepthStencilState(c, null, 0);
+    c.lpVtbl.VSSetConstantBuffers(c, 0, 2, &buffers[0]);
+    c.lpVtbl.PSSetConstantBuffers(c, 0, 2, &buffers[0]);
+    c.lpVtbl.OMSetBlendState(c, null, null, 0xFFFF_FFFF);
+    c.lpVtbl.OMSetDepthStencilState(c, null, 0);
 
     draw_cube(place(vec3(14.0, 0.1, 14.0), vec3(0.0, -0.1, 0.0)), [0.42, 0.45, 0.52, 0.0]);   // the floor
     for q in cubes {
@@ -675,12 +489,12 @@ fn resize(w: i32, h: i32) {
     width = w;
     height = h;
     // nothing may refer to the old buffers
-    context.v.OMSetRenderTargets(context, 0, null, null);
+    context.lpVtbl.OMSetRenderTargets(context, 0, null, null);
     release(target);
     release(depth);
     target = null;
     depth = null;
-    check(swap.v.ResizeBuffers(swap, 0, w as u32, h as u32, 0, 0), 24);
+    check(swap.lpVtbl.ResizeBuffers(swap, 0, w as u32, h as u32, 0, 0), 24);
     create_target();
 }
 
@@ -709,7 +523,7 @@ fn move_camera(dt: f32) {
     camera.at.y = max(camera.at.y + axis(KEY_E, KEY_Q) * speed, 0.3);     // stay above the floor
 }
 
-fn show_stats(hwnd: i64, now: f64) {
+fn show_stats(hwnd: HWND, now: f64) {
     let n = stats.frames as f64;
     let seconds = now - stats.since;
     let mut text: [u8; 200] = [0; 200];
@@ -721,7 +535,7 @@ fn show_stats(hwnd: i64, now: f64) {
     stats = Stats { since: now, .. };
 }
 
-fn frame(hwnd: i64) {
+fn frame(hwnd: HWND) {
     let now = clock();
     let elapsed = now - last_frame;
     last_frame = now;
@@ -734,7 +548,7 @@ fn frame(hwnd: i64) {
     let t1 = clock();
     draw();
     let t2 = clock();
-    check(swap.v.Present(swap, if vsync { 1 } else { 0 }, 0), 33);
+    check(swap.lpVtbl.Present(swap, if vsync { 1 } else { 0 }, 0), 33);
 
     stats.frames += 1;
     stats.longest = max(stats.longest, elapsed);
@@ -743,7 +557,7 @@ fn frame(hwnd: i64) {
     if now - stats.since > 0.5 { show_stats(hwnd, now); }
 }
 
-extern fn wndproc(hwnd: i64, msg: u32, wp: u64, lp: i64) -> i64 {
+extern fn wndproc(hwnd: HWND, msg: u32, wp: u64, lp: i64) -> i64 {
     if msg == WM_SIZE {
         let w = lp as u16 as i32;
         let h = (lp >> 16) as u16 as i32;
@@ -802,14 +616,14 @@ fn main() -> i64 {
     let inst = GetModuleHandleA(null);
     let wc = WNDCLASSEXA {
         cbSize: size_of::<WNDCLASSEXA>(), lpfnWndProc: wndproc, hInstance: inst,
-        hCursor: LoadCursorA(0, IDC_ARROW), lpszClassName: "koto_scene", ..
+        hCursor: LoadCursorA(null, IDC_ARROW as *u8), lpszClassName: "koto_scene", ..
     };
     if RegisterClassExA(&wc) == 0 { return 1; }
     let r = RECT { right: width, bottom: height, .. };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, 0);
     let hwnd = CreateWindowExA(0, "koto_scene", "koto scene", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                               CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, 0, 0, inst, 0);
-    if hwnd == 0 { return 2; }
+                               CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null, null, inst, null);
+    if hwnd == null { return 2; }
     init_particles();
     init(hwnd);
     camera = start_camera;
@@ -818,7 +632,7 @@ fn main() -> i64 {
 
     let mut msg = MSG { .. };
     while msg.message != WM_QUIT {
-        if PeekMessageA(&msg, 0, 0, 0, PM_REMOVE) != 0 {
+        if PeekMessageA(&msg, null, 0, 0, PM_REMOVE) != 0 {
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         } else if minimized {
@@ -829,8 +643,8 @@ fn main() -> i64 {
     }
 
     // in reverse order of creation; the device goes last
-    let objects = [additive, depth_read_only, particle_buffer, object_buffer, frame_buffer, cube_indices, cube_vertices,
-                   particle_ps, particle_vs, particle_layout, mesh_ps, mesh_vs, mesh_layout, depth, target];
+    let objects: [*void; 15] = [additive, depth_read_only, particle_buffer, object_buffer, frame_buffer, cube_indices, cube_vertices,
+                                particle_ps, particle_vs, particle_layout, mesh_ps, mesh_vs, mesh_layout, depth, target];
     for o in objects { release(o); }
     release(swap);
     release(context);
