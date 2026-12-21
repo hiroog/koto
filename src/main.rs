@@ -1,5 +1,6 @@
 mod ast;
 mod codegen;
+mod debug;
 mod format;
 mod lexer;
 mod link;
@@ -44,6 +45,7 @@ fn main() {
         verify: flag("--verify"),
         print_clif: flag("--clif"),
         print_asm: flag("--asm"),
+        file: path.to_string(),
     };
     let time = flag("--time");
     let linker = if flag("--linker=lld") { link::Linker::Lld } else { link::Linker::Msvc };
@@ -97,6 +99,7 @@ fn main() {
     let compiled = codegen::compile_jit(&prog, &opts).unwrap_or_else(|e| fail(e));
     let t2 = Instant::now();
     let ret = unsafe {
+        rt::koto_start(compiled.debug);
         if compiled.main_returns_i64 {
             let f: extern "C" fn() -> i64 = std::mem::transmute(compiled.main);
             f()

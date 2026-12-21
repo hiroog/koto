@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, UserFuncName, Value};
+use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -21,6 +21,7 @@ use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, L
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ast::*;
+use crate::debug::{self, Code};
 use crate::format::{self, Piece, Spec};
 use crate::lexer::{err, CompileError, Pos};
 
@@ -737,6 +738,7 @@ pub struct Options {
     pub verify: bool,
     pub print_clif: bool,
     pub print_asm: bool,
+    pub file: String, // the source file, as crash reports name it
 }
 
 pub struct Stats {
@@ -748,6 +750,7 @@ pub struct Stats {
 pub struct Compiled {
     pub module: JITModule,
     pub main: *const u8,
+    pub debug: *const u8, // for the runtime's koto_start
     pub main_returns_i64: bool,
     pub stats: Stats,
 }
@@ -836,16 +839,23 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol_lookup_fn(Box::new(move |name| handles.iter().find_map(|&h| win::symbol(h, name))));
     let mut module = JITModule::new(jb);
     let out = lower_program(&mut module, prog, opts, false)?;
+    let unwind = debug::define_unwind(&mut module, &out.codes);
     module.finalize_definitions().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("link error: {e}") })?;
+    if let Some(u) = unwind {
+        debug::register_unwind(&module, &out.codes, u);
+    }
     let main = module.get_finalized_function(out.main_id);
-    Ok(Compiled { module, main, main_returns_i64: out.main_returns_i64, stats: out.stats })
+    let debug = module.get_finalized_data(out.debug).0;
+    Ok(Compiled { module, main, debug, main_returns_i64: out.main_returns_i64, stats: out.stats })
 }
 
 pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
     let builder = ObjectBuilder::new(make_isa(opts), "koto", default_libcall_names()).unwrap();
     let mut module = ObjectModule::new(builder);
     let out = lower_program(&mut module, prog, opts, true)?;
-    let bytes = module.finish().emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("cannot write object file: {e}") })?;
+    let mut product = module.finish();
+    debug::unwind_sections(&mut product, &out.codes);
+    let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1 }, msg: format!("cannot write object file: {e}") })?;
     Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
 }
 
@@ -853,6 +863,8 @@ struct Lowered {
     main_id: FuncId,
     main_returns_i64: bool,
     stats: Stats,
+    codes: Vec<Code>,
+    debug: DataId,
 }
 
 // Declare and define every function of the program in `module` (JIT or object file).
@@ -963,6 +975,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut fbc = FunctionBuilderContext::new();
     let mut code_bytes = 0;
     let mut num_fns = 0;
+    let mut codes: Vec<Code> = Vec::new();
+    let mut has_code: HashMap<usize, usize> = HashMap::new(); // index in prog.fns -> index in codes
     let mut expanded: HashSet<usize> = HashSet::new();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
     order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
@@ -1014,6 +1028,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
+        has_code.insert(info.idx, codes.len());
+        codes.push(Code::of(info.id, cc, module.isa()));
         if opts.print_asm {
             if let Some(asm) = &cc.vcode {
                 println!("; ---- {} (machine code, {} bytes)\n{}", f.name, cc.code_info().total_size, asm);
@@ -1022,8 +1038,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         module.clear_context(&mut ctx);
     }
 
+    let table: Vec<_> = prog.fns.iter().enumerate().map(|(k, f)| (f.name.as_str(), f.pos.line, has_code.get(&k).map(|&c| &codes[c]))).collect();
+    let debug = debug::define_table(module, &opts.file, &table);
+
     if c_entry {
-        // int main(int argc, char **argv) { return (int)koto_main(); }
+        // int main(int argc, char **argv) { koto_start(debug); return (int)koto_main(); }
+        let start = import(module, "koto_start", &[ptr_ty], &[]);
         let mut sig = module.make_signature();
         sig.params.push(AbiParam::new(types::I32));
         sig.params.push(AbiParam::new(ptr_ty));
@@ -1036,6 +1056,10 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let blk = b.create_block();
             b.append_block_params_for_function_params(blk);
             b.switch_to_block(blk);
+            let start = module.declare_func_in_func(start, b.func);
+            let table = module.declare_data_in_func(debug, b.func);
+            let table = b.ins().symbol_value(ptr_ty, table);
+            b.ins().call(start, &[table]);
             let callee = module.declare_func_in_func(main_id, b.func);
             let call = b.ins().call(callee, &[]);
             let code = match b.inst_results(call).first().copied() {
@@ -1047,10 +1071,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             b.finalize(module.target_config());
         }
         module.define_function(id, &mut ctx).unwrap();
-        code_bytes += ctx.compiled_code().unwrap().code_info().total_size as usize;
+        let cc = ctx.compiled_code().unwrap();
+        code_bytes += cc.code_info().total_size as usize;
+        codes.push(Code::of(id, cc, module.isa()));
         module.clear_context(&mut ctx);
     }
-    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns } })
+    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug })
 }
 
 // ---------------------------------------------------------------- statics (global variables)
@@ -1339,6 +1365,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
+        self.at_line(f.pos);
         let args = self.b.block_params(entry).to_vec();
         self.mem_uses = mem_uses(&f.body, &self.types.consts);
         let mut scope = HashMap::new();
@@ -1388,7 +1415,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.term = false;
     }
 
+    // the source line of the code that follows, for crash reports; returns the previous one
+    fn at_line(&mut self, pos: Pos) -> SourceLoc {
+        let old = self.b.srcloc();
+        self.b.set_srcloc(SourceLoc::new(pos.line));
+        old
+    }
+
     fn stmt(&mut self, s: &Stmt) -> R<()> {
+        if let Stmt::Let { pos, .. } | Stmt::Assign { pos, .. } | Stmt::For { pos, .. } | Stmt::Return(_, pos) = s {
+            self.at_line(*pos);
+        }
         match s {
             Stmt::Let { name, mutable, ty, init, pos } => {
                 let declared = match ty {
@@ -1817,7 +1854,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `exp` is the type the context wants, if known: it types literals, and any `*T` becomes
     // `*void` where that is wanted (the one implicit conversion; the address is unchanged)
     fn expr(&mut self, e: &Expr, exp: Option<&Ty>) -> R<V> {
+        let outer = self.at_line(e.pos);
         let mut v = self.expr_as_written(e, exp)?;
+        self.b.set_srcloc(outer); // e.g. a call after the last of its arguments, on a later line
         if let (Some(want @ Ty::Ptr(w)), Ty::Ptr(_)) = (exp, &v.ty) {
             if **w == Ty::Void {
                 v.ty = want.clone();

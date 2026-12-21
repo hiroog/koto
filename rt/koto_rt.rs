@@ -4,6 +4,7 @@
 //  * compiled into the koto compiler (JIT: generated code calls these functions directly)
 //  * built by build.rs into a `no_std` static library that is linked into every .exe
 // It uses only `core` and Win32 (kernel32): no Rust std, no C runtime calls.
+// What happens when a program crashes is in crash.rs.
 
 use core::fmt::Write;
 use core::ptr::null_mut;
@@ -33,6 +34,8 @@ const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 const HEAP_ZERO_MEMORY: u32 = 8;
 const ALLOC_ALIGN: usize = 64; // cache-line aligned allocations
+
+include!("crash.rs");
 
 // ---------------------------------------------------------------- where text goes
 //
@@ -320,7 +323,7 @@ pub extern "C" fn koto_alloc(bytes: i64) -> *mut u8 {
     unsafe {
         let raw = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
         if raw.is_null() {
-            print_line(format_args!("koto: out of memory ({bytes} bytes)"));
+            report_here(format_args!("out of memory (alloc of {bytes} bytes)"));
             ExitProcess(3);
         }
         let p = ((raw as usize + ALLOC_ALIGN) & !(ALLOC_ALIGN - 1)) as *mut u8;
