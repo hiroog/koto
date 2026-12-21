@@ -1,12 +1,11 @@
-// A hash table from names to numbers, for programs that say `use "names.k";` (count_names.k).
+// A hash table from names to values of any type, for programs that say `use "names.k";` (count_names.k).
 
-// The names are numbered in the order in which they are first seen, so what belongs to a
-// name can be in any array with that index. `slots` is searched from the place that the
-// hash gives until the name or a 0 is found; its length is a power of two.
-struct Name { text: [u8], hash: u64 }
-struct Names {
-    slots: [u32],           // number + 1, or 0
-    all: Vec<Name>,
+// `all` has the names in the order in which they are first seen. `slots` is searched from the
+// place that the hash gives until the name or a 0 is found; its length is a power of two.
+struct Entry<V> { key: [u8], hash: u64, value: V }
+struct Map<V> {
+    slots: [u32],           // index in `all` + 1, or 0
+    all: Vec<Entry<V>>,
 }
 
 // 8 bytes at a time; the last piece may overlap the one before it
@@ -30,45 +29,47 @@ fn hash(s: [u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-// twice as many slots; the names stay where they are
-fn grow(m: *Names) {
+// twice as many slots; the entries stay where they are
+fn grow<V>(m: *Map<V>) {
     let n = max(m.slots.len * 2, 64);
     free(m.slots.ptr);
     m.slots = alloc::<u32>(n)[0..n];
-    for name in m.all, number in 1u32.. {
-        let mut at = name.hash as i64 & (n - 1);
+    for e in m.all, number in 1u32.. {
+        let mut at = e.hash as i64 & (n - 1);
         while m.slots[at] != 0 { at = (at + 1) & (n - 1); }
         m.slots[at] = number;
     }
 }
 
 // The place in `slots` of a name, or of the 0 where it belongs. There must be a 0.
-inline fn place_of(m: *Names, text: [u8], h: u64) -> i64 {
+inline fn place_of<V>(m: *Map<V>, key: [u8], h: u64) -> i64 {
     let last = m.slots.len - 1;
     let mut at = h as i64 & last;
     while m.slots[at] != 0 {
         let k = m.slots[at] as i64 - 1;
-        if m.all[k].hash == h && m.all[k].text == text { return at; }
+        if m.all[k].hash == h && m.all[k].key == key { return at; }
         at = (at + 1) & last;
     }
     at
 }
 
-// The number of a name, if it is there.
-fn find(m: *Names, text: [u8]) -> Option<i64> {
+// The value of a name, if it is there. The pointer is good until the next `get_or_add`.
+fn get<V>(m: *Map<V>, key: [u8]) -> Option<*V> {
     if m.slots.len == 0 { return None; }
-    let slot = m.slots[place_of(m, text, hash(text))];
-    if slot == 0 { None } else { Some(slot as i64 - 1) }
+    let slot = m.slots[place_of(m, key, hash(key))];
+    if slot == 0 { None } else { Some(&m.all[slot as i64 - 1].value) }
 }
 
-// The number of a name; a new one gets the next number. The text is not copied.
-fn number_of(m: *Names, text: [u8]) -> i64 {
+// The value of a name; a new one gets `value`. The text of the name is not copied.
+fn get_or_add<V>(m: *Map<V>, key: [u8], value: V) -> *V {
     // at most 3/4 full, so there is always a 0 to find
     if m.all.len * 4 >= m.slots.len * 3 { grow(m); }
-    let h = hash(text);
-    let at = place_of(m, text, h);
-    if m.slots[at] != 0 { return m.slots[at] as i64 - 1; }
-    m.all.push(Name { text: text, hash: h });
-    m.slots[at] = m.all.len as u32;
-    m.all.len - 1
+    let h = hash(key);
+    let at = place_of(m, key, h);
+    if m.slots[at] == 0 {
+        m.all.push(Entry { key: key, hash: h, value: value });
+        m.slots[at] = m.all.len as u32;
+    }
+    let k = m.slots[at] as i64 - 1;
+    &m.all[k].value
 }

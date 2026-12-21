@@ -61,16 +61,21 @@ fn stop(why: [u8]) -> ! { print("stopped: {}", why); exit(0) }
 // A list is an enum that points to itself.
 enum List<T> { End, Item(T, *List<T>) }
 
-fn before(x: i32, rest: *List<i32>) -> *List<i32> {
-    let p = alloc::<List<i32>>(1);
-    p[0] = List::Item(x, rest);
+// Functions and structs can have such parameters too. A function is made for every type that it is used with.
+fn new<T>(x: T) -> *T {
+    let p = alloc::<T>(1);
+    p[0] = x;
     p
 }
+
+fn before<T>(x: T, rest: *List<T>) -> *List<T> { new(List::Item(x, rest)) }
+
+struct Pair<A, B> { a: A, b: B }
 
 struct Settings { width: Option<i32>, height: Option<i32> }
 static mut last: Option<i64>;                       // zeros: None
 
-fn or(x: Option<i32>, other: i32) -> i32 { if let Some(n) = x { n } else { other } }
+fn or<T>(x: Option<T>, other: T) -> T { if let Some(n) = x { n } else { other } }
 // The names in the pattern can be used after the `let`; the `else` must leave.
 fn last_or(other: i64) -> i64 {
     let Some(n) = last else { return other; };
@@ -101,6 +106,8 @@ fn main() {
     print(match best { Some(x) => x, None => -1.0 });               //= -1
     let set = Settings { width: Some(80), .. };     // the other fields are zero: None
     print("{} {}", or(set.width, 0), or(set.height, 25));           //= 80 25
+    let p = Pair { a: or(None, 0.5), b: or(position("koto", 't'), -1) };        // a Pair<f64, i64>
+    print("{} {}", p.a, p.b);                       //= 0.5 2
     print(last_or(-1));                             //= -1
     last = Some(9);
     print(last_or(-1));                             //= 9

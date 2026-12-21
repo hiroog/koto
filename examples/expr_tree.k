@@ -10,9 +10,9 @@ enum Expr {
     Binary(Op, *Expr, *Expr),
 }
 
-fn node(e: Expr) -> *Expr {
-    let p = alloc::<Expr>(1);
-    p[0] = e;
+fn new<T>(x: T) -> *T {
+    let p = alloc::<T>(1);
+    p[0] = x;
     p
 }
 
@@ -37,7 +37,7 @@ fn sum(p: *Parser) -> Result<*Expr, Fault> {
             _ => return Ok(left),
         };
         p.at += 1;
-        left = node(Expr::Binary(op, left, product(p)?));
+        left = new(Expr::Binary(op, left, product(p)?));
     }
 }
 
@@ -50,15 +50,15 @@ fn product(p: *Parser) -> Result<*Expr, Fault> {
             _ => return Ok(left),
         };
         p.at += 1;
-        left = node(Expr::Binary(op, left, factor(p)?));
+        left = new(Expr::Binary(op, left, factor(p)?));
     }
 }
 
 fn factor(p: *Parser) -> Result<*Expr, Fault> {
     match peek(p) {
         '0'..='9' => Ok(number(p)),
-        'x' => { p.at += 1; Ok(node(Expr::X)) }
-        '-' => { p.at += 1; Ok(node(Expr::Neg(factor(p)?))) }
+        'x' => { p.at += 1; Ok(new(Expr::X)) }
+        '-' => { p.at += 1; Ok(new(Expr::Neg(factor(p)?))) }
         '(' => {
             p.at += 1;
             let e = sum(p)?;
@@ -75,7 +75,7 @@ fn number(p: *Parser) -> *Expr {
     loop {
         match p.text[p.at] {
             '0'..='9' => n = n * 10.0 + ((p.text[p.at] - '0') as f64),
-            _ => return node(Expr::Num(n)),
+            _ => return new(Expr::Num(n)),
         }
         p.at += 1;
     }
@@ -122,11 +122,11 @@ fn is(e: *Expr, value: f64) -> bool { match e { Expr::Num(n) => n == value, _ =>
 fn simplify(e: *Expr) -> *Expr {
     let s = match e {
         Expr::Num(_) | Expr::X => return e,
-        Expr::Neg(a) => node(Expr::Neg(simplify(a))),
-        Expr::Binary(op, a, b) => node(Expr::Binary(op, simplify(a), simplify(b))),
+        Expr::Neg(a) => new(Expr::Neg(simplify(a))),
+        Expr::Binary(op, a, b) => new(Expr::Binary(op, simplify(a), simplify(b))),
     };
     match s {
-        Expr::Neg(Expr::Num(_)) | Expr::Binary(_, Expr::Num(_), Expr::Num(_)) => node(Expr::Num(eval(s, 0.0))),
+        Expr::Neg(Expr::Num(_)) | Expr::Binary(_, Expr::Num(_), Expr::Num(_)) => new(Expr::Num(eval(s, 0.0))),
         Expr::Neg(Expr::Neg(a)) => a,
         Expr::Binary(Op::Add, a, b) => if is(a, 0.0) { b } else if is(b, 0.0) { a } else { s },
         Expr::Binary(Op::Mul, a, b) => if is(a, 1.0) { b } else if is(b, 1.0) { a } else { s },
