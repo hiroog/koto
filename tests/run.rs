@@ -1385,7 +1385,6 @@ fn option_errors() {
         ("enum G<T> { A(G<T>) } fn f(x: G<i32>) {}", "enum `G<i32>` contains itself by value"),
         ("struct S { o: Option<S> }", "struct `S` contains itself by value"),
         ("enum G<T> { A(*G<*T>), B(T) } fn f(x: G<i32>) {}", "leads to types inside types without end"),
-        ("fn f<T>(x: T) {}", "only a `struct` or an `enum` can"),
         ("fn Some(x: i32) {}", "cannot be a name"),
         ("type A = Option<A>;", "type `A` is defined by itself"),
         ("extern fn abs(x: Option<i32>) -> i32;", "cannot cross the C calling convention"),
@@ -1494,6 +1493,103 @@ fn struct_type_errors() {
         let e = compile_error(&d, &format!("struct Pair<A, B> {{ a: A, b: B }}\nstruct Plain {{ x: i32 }}\n{code}\nfn main() {{}}"));
         assert!(e.contains(want), "{code}: {e}");
     }
+}
+
+// functions with types as parameters: from the arguments, the type that is wanted, `f::<T>(..)`,
+// or a literal; inside each other, with `return` and `?`, and with `()`
+const FUNCTIONS: &str = r#"
+struct Pair<A, B> { a: A, b: B }
+struct S { n: i32 }
+struct X;
+enum F { Bad(i32) }
+enum G { Worse }
+extern fn exit(c: i32) -> !;
+inline fn or<T>(x: Option<T>, other: T) -> T { if let Some(n) = x { n } else { other } }
+inline fn new<T>(x: T) -> *T { let p = alloc::<T>(1); p[0] = x; p }
+inline fn pair<A, B>(a: A, b: B) -> Pair<A, B> { Pair { a: a, b: b } }
+inline fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { pair(p.b, p.a) }
+inline fn first<T>(s: [T]) -> Option<T> { if s.len == 0 { return None; } Some(s[0]) }
+inline fn second<T>(s: [T]) -> Option<T> { let _ = first(s)?; first(s[1..s.len]) }
+inline fn zeros<T>(n: i64) -> [T] { let mut a = alloc::<T>(n); a[0..n] }
+inline fn bytes<T>(x: *T) -> [u8] { let q = x as *u8; q[0..size_of::<T>()] }
+inline fn same<T>(x: T) -> T { let y: T = x; let z = y; z }
+inline fn fill<T>(x: T) -> [T; 2] { [x, x] }
+inline fn raw<T>(x: T) -> [u8; size_of::<T>()] { let mut a: [u8; size_of::<T>()] = [0; size_of::<T>()]; let p = &a[0] as *T; p[0] = x; a }
+inline fn map_err<T, E, U>(r: Result<T, E>, e: U) -> Result<T, U> { match r { Ok(x) => Ok(x), Err(_) => Err(e) } }
+inline fn addr<T>(p: *T) -> i64 { p as i64 }
+inline fn call<T>(f: fn(T) -> T, x: T) -> T { f(x) }
+inline fn never<T>(c: bool) -> T { if c { exit(1); } let z: Option<T> = None; or(z, zeros::<T>(1)[0]) }
+extern fn twice(x: i32) -> i32 { x * 2 }
+fn chk(n: i32) -> Result<(), F> { if n > 3 { Err(F::Bad(n)) } else { Ok(()) } }
+fn run(n: i32) -> Result<i32, G> { map_err(chk(n), G::Worse)?; Ok(same(n)) }
+fn opaque(x: *X) -> i64 { addr(x) }
+fn main() {
+    let x: Option<u8> = Some(3); let none: Option<u8> = None;
+    print(or(x, 0)); print(or(none, 7)); print(or(None, 9)); print(or(Some(1.5), 2.0));
+    let y: i32 = or(None, 5); print(y);
+    let p = new(S { n: 4 }); print(p.n);
+    let q = swap(pair(1u8, "ab")); print("{} {}", q.a, q.b);
+    let w: Pair<i32, f32> = pair(3, 0.5); print(w.b);
+    let a = [10, 20, 30];
+    print(or(second(a[..]), 0)); print(or(second(a[0..1]), -1));
+    print(zeros::<i32>(3).len); let z: [f32] = zeros(2); print(z[1]);
+    let i = 258i32; print(bytes(&i)[1]);
+    print(fill(2.5)[1]); print(raw(513i32)[1]);
+    match run(2) { Ok(n) => print(n), Err(G::Worse) => print("bad") }
+    match run(5) { Ok(n) => print(n), Err(G::Worse) => print("bad") }
+    print(call(twice, 21)); print(opaque(null)); print(never::<i32>(false));
+    let v = same(f32x4(1.0, 2.0, 3.0, 4.0)); print(v.w);
+    same(()); print(or(or(Some(x), None), 0) + 1);
+    print(1 + or(x, 0)); print(match or(x, 0) { 3 => "three", _ => "?" });
+}
+"#;
+
+#[test]
+fn functions_with_types() {
+    let want = "3\n7\n9\n1.5\n5\n4\nab 1\n0.5\n20\n-1\n3\n0\n1\n2.5\n2\n2\nbad\n42\n0\n0\n4\n4\n4\nthree\n";
+    let d = dir("functions_with_types");
+    let src = source(&d, "inline.k", FUNCTIONS);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.to_string(), String::new()));
+        }
+    }
+    // the same machine code as with the types written by hand
+    let code = |or: &str| format!("{or}\nfn get(n: i32) -> Option<i32> {{ if n > 3 {{ None }} else {{ Some(n) }} }}\nfn main() {{ print(or(get(1), 0) + or(get(9), 5)); }}");
+    let body = "{ if let Some(n) = x { n } else { other } }";
+    let made = machine_code(&d, "made.k", &code(&format!("inline fn or<T>(x: Option<T>, other: T) -> T {body}")));
+    assert_eq!(made, machine_code(&d, "by_hand.k", &code(&format!("inline fn or(x: Option<i32>, other: i32) -> i32 {body}"))));
+}
+
+#[test]
+fn function_type_errors() {
+    let d = dir("function_type_errors");
+    let or = "inline fn or<T>(x: Option<T>, other: T) -> T { if let Some(n) = x { n + 1 } else { other } }";
+    for (code, want) in [
+        ("fn main() { or(Some(true), false); }", &["error.k:1:", "operands of Add differ: `bool` vs `i64`", "\n  in `or<bool>`, used at ", "error.k:2\n"][..]),
+        ("inline fn g<T>(x: T) -> T { or(Some(x), x) }\nfn main() { g(true); }", &["in `or<bool>`, used at ", "error.k:2\n  in `g<bool>`, used at ", "error.k:3\n"]),
+        ("fn main() { or(3, 0); }", &["error.k:2:16: error: argument of `or`: expected `Option<i64>`, found `i64`"]),
+        ("fn main() { or(None, None); }", &["the type `T` in `Option<T>` is not known here"]),
+        ("fn main() { or::<i32, i32>(None, 1); }", &["`or<T>` takes 1 type(s), 2 given"]),
+        ("fn main() { or::<i32>(None, 1.5); }", &["argument of `or`: expected `i32`, found `f64`"]),
+        ("fn main() { or::<i32>(None); }", &["`or` takes 2 argument(s), 1 given"]),
+        ("fn main() { let x: Option<u8> = None; let a: i32 = or(x, 1); }", &["initializer of `a`: expected `i32`, found `u8`"]),
+        ("inline fn z<T>() -> *T { alloc::<T>(1) } fn main() { let a = z(); }", &["the type `T` in `z<T>` is not known here: write it, `z::<..>(..)`"]),
+        ("inline fn z<T>(x: T) -> i32 { z(&x) } fn main() { z(1); }", &["`inline fn z` calls itself"]),
+        ("inline fn z<T>(x: *T) { } fn g(x: *void) { z(x); } fn main() { }", &["argument of `z`: expected `*T`, found `*void`"]),
+        ("inline fn z<T, T>(x: T) { } fn main() { }", &["`T` is there twice"]),
+        ("fn g(x: i32) { } fn main() { g::<i32>(1); }", &["`g` takes no type argument"]),
+        ("fn main() { let x = size_of::<i32, i32>(); }", &["`size_of` takes one type at most, 2 given"]),
+        ("extern fn f<T>(x: T) { } fn main() { }", &["an `extern fn` cannot have types as parameters"]),
+        // never used: only the names are checked
+        ("inline fn z<T>(x: Foo) -> *T { null } fn main() { }", &["unknown type `Foo`"]),
+        ("inline fn z<T>(x: T) { let y: Foo = x; } fn main() { }", &["unknown name `Foo`"]),
+        ("inline fn z<T>(x: T) { bar(x); } fn main() { }", &["error.k:2:24: error: unknown name `bar`"]),
+    ] {
+        let e = compile_error(&d, &format!("{or}\n{code}\n"));
+        assert!(want.iter().all(|w| e.contains(w)), "{code}: {e}");
+    }
+    numbers("unused_with_types", "const A: i32 = 1; inline fn z<T>(x: T, y: Option<i32>) -> i64 { let n = match y { Some(A) => 1, Some(N) => N, _ => 0 }; for i in 0..3 { print(i); } size_of::<T>() } fn main() { print(5); }", "5");
 }
 
 // `?` on both enums, in loops, in `inline fn` and on places; `Ok(())`; functions that do not

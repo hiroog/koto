@@ -4,7 +4,7 @@
 //
 // For every list of types that is used there is one struct or enum, laid out like any other:
 // nothing about the parameters is left in the machine code. It is made when it is first named,
-// or when the values in it tell the types.
+// or when the values in it tell the types. Functions with types as parameters work the same.
 use super::*;
 
 pub(super) struct Generic {
@@ -148,7 +148,7 @@ impl Types {
         Ok(())
     }
 
-    fn check_names(&self, t: &TypeAst, params: &[String], used: &mut HashSet<String>) -> R<()> {
+    pub(super) fn check_names(&self, t: &TypeAst, params: &[String], used: &mut HashSet<String>) -> R<()> {
         match t {
             TypeAst::Named(n, _) if params.contains(n) => {
                 used.insert(n.clone());
@@ -290,6 +290,7 @@ impl Types {
     // what do the parameters in `t` stand for?
     fn learn(&self, t: &TypeAst, got: &Ty, args: &mut Args) {
         match (t, got) {
+            (TypeAst::Named(..), Ty::Void | Ty::Never) => {} // no types for a value
             (TypeAst::Named(n, _), _) => {
                 if let Some(a) = args.iter_mut().find(|a| a.0 == *n) {
                     a.1.get_or_insert_with(|| got.clone());
@@ -341,7 +342,143 @@ impl Types {
     }
 }
 
+// a type as it is written, for messages
+fn written(t: &TypeAst) -> String {
+    let list = |ts: &[TypeAst]| ts.iter().map(written).collect::<Vec<_>>().join(", ");
+    match t {
+        TypeAst::Named(n, _) => n.clone(),
+        TypeAst::Of(x) => format!("{}<{}>", x.0, list(&x.1)),
+        TypeAst::Ptr(t) => format!("*{}", written(t)),
+        TypeAst::Fn(ps, None) => format!("fn({})", list(ps)),
+        TypeAst::Fn(ps, Some(r)) => format!("fn({}) -> {}", list(ps), written(r)),
+        TypeAst::Array(t, _) => format!("[{}; _]", written(t)),
+        TypeAst::List(t) => format!("Vec<{}>", written(t)),
+        TypeAst::Slice(t) => format!("[{}]", written(t)),
+        TypeAst::Never => "!".into(),
+        TypeAst::Unit => "()".into(),
+    }
+}
+
 impl FnCx<'_, '_> {
+    // ---- functions
+
+    // What the types stand for in a call of `f`, as far as that can be told without emitting
+    // code: they are written, or known from the arguments, or from the type that is wanted.
+    fn types_of_call(&self, f: &FnDef, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Vec<(String, Option<Ty>)>> {
+        let mut known = unknown(&f.types);
+        if !type_args.is_empty() {
+            if type_args.len() != known.len() {
+                return err(pos, format!("`{}<{}>` takes {} type(s), {} given", f.name, f.types.join(", "), known.len(), type_args.len()));
+            }
+            for (k, t) in known.iter_mut().zip(type_args) {
+                k.1 = Some(self.resolve(t)?);
+            }
+            return Ok(known);
+        }
+        for (p, a) in f.params.iter().zip(args).filter(|x| !self.flexible(x.1)) {
+            self.types.learn_from(&p.ty, a, |e| self.type_of(e), &mut known);
+        }
+        if let (Some(ret), Some(want)) = (&f.ret, exp) {
+            self.types.learn(ret, want, &mut known);
+        }
+        Ok(known)
+    }
+
+    // What nothing else tells is what a number without a type is by itself: `or(None, 1)`.
+    fn learn_literals<'e>(&self, list: impl Iterator<Item = (&'e TypeAst, &'e Expr)>, args: &mut Args) {
+        fn own(e: &Expr) -> Option<Ty> {
+            match &e.kind {
+                ExprKind::Int(_, None, digits) => Some(own_type(*digits)),
+                ExprKind::Float(_, None) => Some(Ty::F64),
+                ExprKind::Unary(_, x) | ExprKind::Binary(_, x, _) => own(x),
+                _ => None,
+            }
+        }
+        for (t, e) in list.filter(|x| self.flexible(x.1)) {
+            self.types.learn_from(t, e, own, args);
+        }
+    }
+
+    // for `type_of`
+    pub(super) fn type_of_call(&self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr]) -> Option<Ty> {
+        let f = &self.prog.fns[f.idx];
+        let known = self.types_of_call(f, type_args, args, None, f.pos).ok()?;
+        f.ret.as_ref().map_or(Some(Ty::Unit), |t| self.types.resolve_in(t, &known).ok())
+    }
+
+    // The function that a call of `f`, which has types as parameters, means, and the values of
+    // the arguments, in written order. None: the code there does not go on.
+    pub(super) fn instance_of_fn(&mut self, f: &FnInfo, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<Option<(&'static FnInfo, Vec<V>)>> {
+        let types = self.types;
+        let def = &self.prog.fns[f.idx];
+        let name = &def.name;
+        if args.len() != def.params.len() {
+            return err(pos, format!("`{name}` takes {} argument(s), {} given", def.params.len(), args.len()));
+        }
+        let mut known = self.types_of_call(def, type_args, args, exp, pos)?;
+        self.learn_literals(def.params.iter().map(|p| &p.ty).zip(args), &mut known);
+        let what = format!("argument of `{name}`");
+        let mut values = Vec::new();
+        for (p, a) in def.params.iter().zip(args) {
+            let want = types.resolve_in(&p.ty, &known).ok();
+            let v = self.expr(a, want.as_ref())?;
+            if self.term {
+                return Ok(None);
+            }
+            let want = match want {
+                Some(t) => t,
+                None => {
+                    types.learn(&p.ty, &v.ty, &mut known);
+                    match types.resolve_in(&p.ty, &known) {
+                        Ok(t) => t,
+                        Err(e) if known.iter().all(|k| k.1.is_some()) => return Err(e),
+                        Err(_) => return err(a.pos, format!("{what}: expected `{}`, found `{}`", written(&p.ty), self.show(&v.ty))),
+                    }
+                }
+            };
+            self.expect_ty(a.pos, &want, &v.ty, &what)?;
+            values.push(v);
+        }
+        if let Some((p, _)) = known.iter().find(|k| k.1.is_none()) {
+            let holes = vec![".."; def.types.len()].join(", ");
+            return err(pos, format!("the type `{p}` in `{name}<{}>` is not known here: write it, `{name}::<{holes}>(..)`", def.types.join(", ")));
+        }
+        Ok(Some((self.make_fn(f, def, known, pos)?, values)))
+    }
+
+    // `def` with these types; made by the first call that needs it
+    fn make_fn(&mut self, f: &FnInfo, def: &FnDef, type_args: Vec<(String, Option<Ty>)>, pos: Pos) -> R<&'static FnInfo> {
+        let types = self.types;
+        if let Some(m) = self.made.borrow().iter().find(|m| m.idx == f.idx && m.type_args == type_args) {
+            return Ok(m);
+        }
+        let list: Vec<Ty> = type_args.iter().flat_map(|a| a.1.clone()).collect();
+        if list.iter().any(|t| types.depth(t) > DEEPEST) {
+            return err(pos, format!("`{}<{}>` leads to types inside types without end", def.name, def.types.join(", ")));
+        }
+        let mut info = FnInfo {
+            name: types.name_with(&def.name, &list),
+            idx: f.idx,
+            open: false,
+            type_args,
+            inline: f.inline,
+            has_return: block_has_return(&def.body),
+            id: f.id,
+            params: Vec::new(),
+            ret: Ty::Unit,
+            cabi: None,
+        };
+        let known = |t: &TypeAst| types.resolve_in(t, &info.type_args).map_err(|e| used_at(e, &info, self.prog, pos));
+        let params = def.params.iter().map(|p| known(&p.ty)).collect::<R<_>>()?;
+        let ret = def.ret.as_ref().map_or(Ok(Ty::Unit), known)?;
+        (info.params, info.ret) = (params, ret);
+        let info = &*Box::leak(Box::new(info));
+        self.made.borrow_mut().push(info);
+        Ok(info)
+    }
+
+    // ---- structs and enums
+
     pub(super) fn infer_variant(&mut self, g: usize, k: usize, x: &VariantLit, pos: Pos) -> R<Option<(Ty, Vec<V>)>> {
         let types = self.types;
         let Def::Enum(d, _) = &types.generics[g].def else { unreachable!("an enum") };
@@ -380,6 +517,7 @@ impl FnCx<'_, '_> {
             for &(t, e) in list.iter().filter(|x| !self.flexible(x.1)) {
                 types.learn_from(t, e, |e| self.type_of(e), &mut args);
             }
+            self.learn_literals(list.iter().copied(), &mut args);
         }
         let mut values = Vec::new();
         for (t, e) in list {

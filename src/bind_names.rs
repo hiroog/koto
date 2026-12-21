@@ -14,22 +14,23 @@ pub struct Names {
     pub wanted: Vec<(String, Pos)>, // in the order of the program
     pub fields: HashSet<String>,    // all field names in the program: `x.name`, `S { name: .. }`
     seen: HashSet<String>,
-    params: Vec<String>, // of the struct or enum being looked at
+    params: Vec<String>, // the types that are parameters of what is being looked at
     // of the function being looked at
     locals: HashSet<String>,
     vars: Vec<(String, Pos)>,
+    maybe: HashSet<String>, // in a pattern: a constant that is not declared, or a new name
 }
 
 impl Names {
+    // the first name in this function that nothing declares
+    pub fn unknown_in(p: &Program, f: &FnDef) -> Option<(String, Pos)> {
+        let mut n = Names::declared_by(p);
+        n.function(f);
+        n.wanted.into_iter().find(|w| !n.maybe.contains(&w.0))
+    }
+
     pub fn of(p: &Program) -> Names {
-        let mut n = Names::default();
-        n.declared.extend(p.types.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.structs.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.enums.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.consts.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.statics.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.externs.iter().map(|d| d.name.clone()));
-        n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
+        let mut n = Names::declared_by(p);
         p.types.iter().for_each(|d| n.ty(&d.ty));
         for d in &p.structs {
             n.params = d.params.clone();
@@ -52,16 +53,31 @@ impl Names {
             d.params.iter().map(|p| &p.ty).chain(&d.ret).for_each(|t| n.ty(t));
         }
         n.end_of_function();
-        for d in &p.fns {
-            for p in &d.params {
-                n.ty(&p.ty);
-                n.locals.insert(p.name.clone());
-            }
-            d.ret.iter().for_each(|t| n.ty(t));
-            n.block(&d.body);
-            n.end_of_function();
-        }
+        p.fns.iter().for_each(|d| n.function(d));
         n
+    }
+
+    fn declared_by(p: &Program) -> Names {
+        let mut n = Names::default();
+        n.declared.extend(p.types.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.structs.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.enums.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.consts.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.statics.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.externs.iter().map(|d| d.name.clone()));
+        n.declared.extend(p.fns.iter().map(|d| d.name.clone()));
+        n
+    }
+
+    fn function(&mut self, d: &FnDef) {
+        self.params = d.types.clone();
+        for p in &d.params {
+            self.ty(&p.ty);
+            self.locals.insert(p.name.clone());
+        }
+        d.ret.iter().for_each(|t| self.ty(t));
+        self.block(&d.body);
+        self.end_of_function();
     }
 
     fn want(&mut self, name: &str, pos: Pos) {
@@ -145,7 +161,10 @@ impl Names {
         match p {
             Pattern::Any | Pattern::Else => {}
             // a constant of a header, or a new name: told apart by how they are written
-            Pattern::Name(n, false) if !n.contains(|c: char| c.is_ascii_lowercase()) => self.vars.push((n.clone(), pos)),
+            Pattern::Name(n, false) if !n.contains(|c: char| c.is_ascii_lowercase()) => {
+                self.maybe.insert(n.clone());
+                self.vars.push((n.clone(), pos));
+            }
             Pattern::Name(n, _) => {
                 self.locals.insert(n.clone());
             }
@@ -168,9 +187,9 @@ impl Names {
                 self.expr(b);
             }
             ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::AddrOf(x) => self.expr(x),
-            ExprKind::Call { name, type_arg, args } => {
+            ExprKind::Call { name, type_args, args } => {
                 self.vars.push((name.clone(), e.pos)); // or a local function pointer
-                type_arg.iter().for_each(|t| self.ty(t));
+                type_args.iter().for_each(|t| self.ty(t));
                 args.iter().for_each(|x| self.expr(x));
             }
             ExprKind::CallPtr(f, args) => {

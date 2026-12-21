@@ -237,7 +237,7 @@ impl Parser {
 
     fn no_types(&self, what: &str) -> R<()> {
         if self.peek() == &Tok::Lt {
-            return err(self.pos(), format!("{what} cannot have types as parameters: only a `struct` or an `enum` can"));
+            return err(self.pos(), format!("{what} cannot have types as parameters"));
         }
         Ok(())
     }
@@ -349,6 +349,7 @@ impl Parser {
         };
         self.expect(Tok::Fn)?;
         let name = self.new_name()?;
+        self.no_types("an `extern fn`")?;
         let params = self.params()?;
         let ret = self.ret()?;
         if self.peek() == &Tok::LBrace {
@@ -356,7 +357,7 @@ impl Parser {
                 return err(pos, "a function with a body cannot name a library (write `extern fn name(..) { .. }`)");
             }
             let body = self.block()?;
-            return Ok(Ok(FnDef { inline: false, c_abi: true, name, params, ret, body, pos }));
+            return Ok(Ok(FnDef { inline: false, c_abi: true, name, types: Vec::new(), params, ret, body, pos }));
         }
         self.expect(Tok::Semi)?;
         Ok(Err(ExternDef { lib, name, params, ret, pos }))
@@ -383,7 +384,10 @@ impl Parser {
         let inline = self.eat(&Tok::Inline);
         self.expect(Tok::Fn)?;
         let name = self.new_name()?;
-        self.no_types("a function")?;
+        if !inline {
+            self.no_types("a function without `inline`")?;
+        }
+        let types = self.type_params()?;
         self.expect(Tok::LParen)?;
         let mut params = Vec::new();
         while self.peek() != &Tok::RParen {
@@ -398,7 +402,7 @@ impl Parser {
         self.expect(Tok::RParen)?;
         let ret = self.ret()?;
         let body = self.block()?;
-        Ok(FnDef { inline, c_abi: false, name, params, ret, body, pos })
+        Ok(FnDef { inline, c_abi: false, name, types, params, ret, body, pos })
     }
 
     // after `for`: one range `i in a..b`, or names for the elements of slices and arrays that
@@ -839,7 +843,7 @@ impl Parser {
                     self.bump();
                     let args = self.call_args()?;
                     let kind = match e.kind {
-                        ExprKind::Var(name) => ExprKind::Call { name, type_arg: None, args }, // `(f)(..)`
+                        ExprKind::Var(name) => ExprKind::Call { name, type_args: Vec::new(), args }, // `(f)(..)`
                         _ => ExprKind::CallPtr(Box::new(e), args),
                     };
                     e = Expr { kind, pos };
@@ -965,12 +969,15 @@ impl Parser {
                 self.variant(of.into(), name, true)?
             }
             Tok::Ident(name) => {
-                // call: name(...) or name::<T>(...)
-                let mut type_arg = None;
+                // call: name(...) or name::<T, U>(...)
+                let mut type_args = Vec::new();
                 if self.peek() == &Tok::ColonColon && self.peek_at(1) == &Tok::Lt {
                     self.bump();
                     self.bump();
-                    type_arg = Some(self.ty()?);
+                    type_args.push(self.type_arg()?);
+                    while self.eat(&Tok::Comma) {
+                        type_args.push(self.type_arg()?);
+                    }
                     self.close_angle()?;
                     if self.peek() != &Tok::LParen {
                         return err(self.pos(), "expected `(` after type argument");
@@ -978,7 +985,7 @@ impl Parser {
                 }
                 if self.eat(&Tok::LParen) {
                     let args = self.call_args()?;
-                    ExprKind::Call { name, type_arg, args }
+                    ExprKind::Call { name, type_args, args }
                 } else if !ns && self.at_fields() {
                     let (fields, rest) = self.fields()?;
                     ExprKind::StructLit { name, fields, rest }

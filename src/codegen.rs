@@ -22,6 +22,7 @@ use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, L
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::ast::*;
+use crate::bind_names::Names;
 use crate::debug::{self, Code};
 use crate::format::{self, Piece, Spec};
 use crate::lexer::{err, CompileError, Digits, Pos};
@@ -390,11 +391,11 @@ impl Types {
                 }
                 None => err(e.pos, format!("`{n}` is not a constant")),
             },
-            ExprKind::Call { name, type_arg: Some(t), args: given } if name == "size_of" && given.is_empty() => {
+            ExprKind::Call { name, type_args, args: given } if name == "size_of" && given.is_empty() && type_args.len() == 1 => {
                 if !self.laid_out {
                     return err(e.pos, "the length of an array in a struct cannot use `size_of`");
                 }
-                let t = self.resolve_in(t, args)?;
+                let t = self.resolve_in(&type_args[0], args)?;
                 let it = exp.filter(|t| t.is_int()).cloned().unwrap_or(Ty::I64);
                 let size = wrap(self.size_align(&t).0 as i64, &it);
                 Ok((it, Const::Int(size)))
@@ -981,7 +982,12 @@ enum Callee {
 }
 
 struct FnInfo {
-    idx: usize, // index into Program::fns
+    name: String, // with the types of its parameters: `or<i32>`
+    idx: usize,   // index into Program::fns
+    // `fn f<T>`: only its name can be used here. For the types that a call has or finds, a
+    // function is made of it (see `instance_of_fn`), and `type_args` says what they are.
+    open: bool,
+    type_args: Vec<(String, Option<Ty>)>,
     inline: bool,
     has_return: bool,
     id: FuncId,
@@ -1207,6 +1213,18 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let first = if first.file == f.pos.file { String::new() } else { format!(" (first in {}:{})", prog.files[first.file as usize].path, first.line) };
             return err(f.pos, format!("function `{}` defined twice{first}", f.name));
         }
+        if !f.types.is_empty() {
+            for t in f.params.iter().map(|p| &p.ty).chain(&f.ret) {
+                types.check_names(t, &f.types, &mut HashSet::new())?;
+            }
+            if f.name == "main" {
+                return err(f.pos, "`main` cannot have types as parameters");
+            }
+            let (idx, id) = (fns.len(), FuncId::from_u32(u32::MAX));
+            fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: true, type_args: Vec::new(), inline: f.inline, has_return: false, id, params: Vec::new(), ret: Ty::Unit, cabi: None });
+            sigs.push(module.make_signature());
+            continue;
+        }
         let params: Vec<Ty> = f.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
         let ret = match &f.ret {
             Some(t) => types.resolve(t)?,
@@ -1249,7 +1267,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             return err(f.pos, "`main` cannot be `inline`");
         }
         let idx = fns.len();
-        fns.insert(f.name.clone(), FnInfo { idx, inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
         sigs.push(sig);
     }
     // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
@@ -1264,7 +1282,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         };
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
-        fns.insert(e.name.clone(), FnInfo { idx: usize::MAX, inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
     }
     if let Some(c) = prog.consts.iter().find(|c| fns.contains_key(&c.name)) {
         return err(c.pos, format!("`{}` defined twice", c.name));
@@ -1287,10 +1305,14 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut codes: Vec<Code> = Vec::new();
     let mut has_code: HashMap<usize, usize> = HashMap::new(); // index in prog.fns -> index in codes
     let mut expanded: HashSet<usize> = HashSet::new();
+    let made: RefCell<Vec<&'static FnInfo>> = RefCell::default();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
     order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
     for (f, sig) in order {
         let info = &fns[&f.name];
+        if info.open {
+            continue;
+        }
         let check_only = f.inline; // an inline fn is never called; compile it only to type-check it
         if check_only && expanded.contains(&info.idx) {
             continue;
@@ -1303,6 +1325,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 b,
                 types: &types,
                 fns: &fns,
+                made: &made,
                 statics: &statics,
                 prog,
                 expanded: &mut expanded,
@@ -1316,10 +1339,10 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 loops: Vec::new(),
                 address_only: false,
                 ret: info.ret.clone(),
-                type_args: &[],
+                type_args: &info.type_args,
                 term: false,
             };
-            cx.function(f, &info.params)?;
+            cx.function(f, info)?;
             let cfg = cx.module.target_config();
             cx.b.finalize(cfg);
         }
@@ -1347,6 +1370,15 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             }
         }
         module.clear_context(&mut ctx);
+    }
+
+    // Of a function with types as parameters that nothing uses, only the names are checked.
+    for (f, k) in prog.fns.iter().zip(0..).filter(|(f, _)| !f.types.is_empty()) {
+        if !made.borrow().iter().any(|m| m.idx == k) {
+            if let Some((name, pos)) = Names::unknown_in(prog, f) {
+                return err(pos, format!("unknown name `{name}`"));
+            }
+        }
     }
 
     let table: Vec<_> = prog.fns.iter().enumerate().map(|(k, f)| (f.name.as_str(), prog.line(f.pos), has_code.get(&k).map(|&c| &codes[c]))).collect();
@@ -1620,6 +1652,7 @@ struct FnCx<'a, 'f> {
     b: FunctionBuilder<'f>,
     types: &'a Types,
     fns: &'a HashMap<String, FnInfo>,
+    made: &'a RefCell<Vec<&'static FnInfo>>, // of those with types as parameters; kept until the compiler ends
     statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
     expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
@@ -1704,7 +1737,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
-    fn function(&mut self, f: &FnDef, params: &[Ty]) -> R<()> {
+    fn function(&mut self, f: &FnDef, info: &FnInfo) -> R<()> {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
@@ -1713,7 +1746,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.mem_uses = mem_uses(&f.body, &self.types.consts);
         let mut scope = HashMap::new();
         let mut k = 0;
-        for (p, ty) in f.params.iter().zip(params) {
+        for (p, ty) in f.params.iter().zip(&info.params) {
             let n = self.types.nleaves(ty);
             let local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
             k += n;
@@ -1728,7 +1761,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             if v.ty != ret {
                 let pos = f.body.tail.as_ref().map(|t| t.pos).unwrap_or(f.pos);
-                return err(pos, format!("function `{}` must return `{}`, but its body ends with `{}`", f.name, self.show(&ret), self.show(&v.ty)));
+                return err(pos, format!("function `{}` must return `{}`, but its body ends with `{}`", info.name, self.show(&ret), self.show(&v.ty)));
             }
             self.b.ins().return_(&v.vals);
         }
@@ -1831,7 +1864,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if let Some(d) = &declared {
                     self.expect_ty(init.pos, d, &v.ty, &format!("initializer of `{name}`"))?;
                 }
-                if v.ty == Ty::Unit {
+                if v.ty == Ty::Unit && self.type_args.is_empty() { // (a `T` may be `()`)
                     return err(*pos, format!("`{name}` would have type `()`"));
                 }
                 let local = self.bind(name, &v.ty, &v.vals, *mutable);
@@ -2791,7 +2824,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Try(x) => self.try_expr(x, e.pos),
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
-            ExprKind::Call { name, type_arg, args } => self.call(name, type_arg.as_ref(), args, exp, e.pos),
+            ExprKind::Call { name, type_args, args } => self.call(name, type_args, args, exp, e.pos),
             ExprKind::CallPtr(callee, args) => {
                 if let ExprKind::Field(base, m) = &callee.kind {
                     if self.is_list(base) {
@@ -3061,16 +3094,19 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ty::FnPtr(_, r) => Some(*r),
                 _ => None,
             },
-            ExprKind::Call { name, type_arg, args } => {
+            ExprKind::Call { name, type_args, args } => {
                 if !self.is_builtin(name) {
                     let var = self.lookup(name).map(|l| &l.ty).or_else(|| self.statics.get(name).map(|s| &s.ty));
                     return match var {
                         Some(Ty::FnPtr(_, r)) => Some((**r).clone()),
-                        _ => self.fns.get(name).map(|f| f.ret.clone()),
+                        _ => match self.fns.get(name)? {
+                            f if f.open => self.type_of_call(f, type_args, args),
+                            f => Some(f.ret.clone()),
+                        },
                     };
                 }
                 let arg = |k: usize| args.get(k).filter(|a| !self.flexible(a)).and_then(|a| self.type_of(a));
-                let named = type_arg.as_ref().and_then(|t| self.resolve(t).ok());
+                let named = type_args.first().and_then(|t| self.resolve(t).ok());
                 match name.as_str() {
                     "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
                     "splat" => named,
@@ -3425,7 +3461,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         V::never()
     }
 
-    fn call(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
+    fn call(&mut self, name: &str, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
         // call through a function pointer held in a variable (local or static)
         let statics = self.statics;
         let ptr_ty = match self.lookup(name) {
@@ -3434,7 +3470,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         };
         if let Some(Ty::FnPtr(ps, r)) = ptr_ty {
             let (ps, r) = (ps.clone(), (**r).clone());
-            if type_arg.is_some() {
+            if !type_args.is_empty() {
                 return err(pos, format!("`{name}` takes no type argument"));
             }
             let (sig, abi) = self.types.c_sig(&*self.module, &ps, &r, true, pos, &format!("call through `{name}`"))?;
@@ -3445,16 +3481,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
         }
         if let Some(f) = self.fns.get(name) {
+            if f.open {
+                let Some((f, argv)) = self.instance_of_fn(f, type_args, args, exp, pos)? else { return Ok(V::never()) };
+                return self.expand_inline(f, argv, pos);
+            }
+            if !type_args.is_empty() {
+                return err(pos, format!("`{name}` takes no type argument"));
+            }
             if let Some(abi) = &f.cabi {
-                if type_arg.is_some() {
-                    return err(pos, format!("`{name}` takes no type argument"));
-                }
                 let Some(argv) = self.args(name, &f.params, args, pos)? else { return Ok(V::never()) };
                 let fr = self.func_ref(f.id);
                 return Ok(self.c_call(Callee::Direct(fr), abi, argv, &f.ret));
-            }
-            if type_arg.is_some() {
-                return err(pos, format!("`{name}` takes no type argument"));
             }
             if args.len() != f.params.len() {
                 return err(pos, format!("`{name}` takes {} argument(s), {} given", f.params.len(), args.len()));
@@ -3483,6 +3520,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(V { ty: ret, vals: self.b.inst_results(c).to_vec() });
         }
 
+        if type_args.len() > 1 {
+            return err(pos, format!("`{name}` takes one type at most, {} given", type_args.len()));
+        }
+        let type_arg = type_args.first();
         // vector constructors: f32x4(a, b, c, d) etc.
         if let Ok(vt @ Ty::Vec(l, n)) = self.types.resolve(&TypeAst::Named(name.to_string(), pos)) {
             if l == Lane::Mask {
@@ -3990,7 +4031,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // Expand the body of an `inline fn` at the call site. The callee sees only its own
     // parameters (fresh variables bound to the evaluated arguments), exactly as in a call.
-    fn expand_inline(&mut self, f: &FnInfo, args: Vec<V>, pos: Pos) -> R<V> {
+    fn expand_inline(&mut self, f: &'a FnInfo, args: Vec<V>, pos: Pos) -> R<V> {
         let def = &self.prog.fns[f.idx];
         if self.inline_stack.contains(&f.idx) {
             return err(pos, format!("`inline fn {}` calls itself; recursive functions cannot be inline", def.name));
@@ -4000,7 +4041,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_loops = std::mem::take(&mut self.loops);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
-        let saved_types = std::mem::replace(&mut self.type_args, &[]);
+        let saved_types = std::mem::replace(&mut self.type_args, &f.type_args);
 
         let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, &self.types.consts));
         let mut scope = HashMap::new();
@@ -4028,7 +4069,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             if !self.term && v.ty != f.ret {
                 let p = def.body.tail.as_ref().map(|t| t.pos).unwrap_or(def.pos);
-                return err(p, format!("function `{}` must return `{}`, but its body ends with `{}`", def.name, self.show(&f.ret), self.show(&v.ty)));
+                return err(p, format!("function `{}` must return `{}`, but its body ends with `{}`", f.name, self.show(&f.ret), self.show(&v.ty)));
             }
             Ok(match ret_block {
                 Some(rb) => {
@@ -4051,8 +4092,16 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.loops = saved_loops;
         self.scopes = saved_scopes;
         self.inline_stack.pop();
-        result
+        result.map_err(|e| used_at(e, f, self.prog, pos))
     }
+}
+
+// An error in a function made for some types also says which they are, and what uses it there.
+fn used_at(mut e: CompileError, f: &FnInfo, prog: &Program, pos: Pos) -> CompileError {
+    if !f.type_args.is_empty() {
+        e.msg += &format!("\n  in `{}`, used at {}:{}", f.name, prog.files[pos.file as usize].path, pos.line);
+    }
+    e
 }
 
 // ---------------------------------------------------------------- locals kept in memory
@@ -4247,10 +4296,10 @@ fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) 
         ExprKind::Block(b) => b.tail.as_deref().is_some_and(flex),
         ExprKind::Match(_, arms) => arms.iter().all(|a| flex(&a.body)),
         ExprKind::If { then, els, .. } => then.tail.as_deref().is_some_and(flex) && els.as_deref().is_some_and(flex),
-        ExprKind::Call { name, type_arg, args } => match name.as_str() {
+        ExprKind::Call { name, type_args, args } => match name.as_str() {
             "size_of" => builtin(name),
             "sqrt" | "abs" | "floor" | "min" | "max" => args.iter().all(flex) && builtin(name),
-            "splat" => type_arg.is_none() && args.iter().all(flex) && builtin(name),
+            "splat" => type_args.is_empty() && args.iter().all(flex) && builtin(name),
             "select" => args.len() == 3 && args[1..].iter().all(flex) && builtin(name),
             _ => false,
         },

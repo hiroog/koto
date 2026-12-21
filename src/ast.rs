@@ -147,6 +147,7 @@ pub struct FnDef {
     // convention, so C code (e.g. Windows) can call it through a function pointer
     pub c_abi: bool,
     pub name: String,
+    pub types: Vec<String>, // `fn f<T, U>(..)`: a function of its own for every list of types
     pub params: Vec<Param>,
     pub ret: Option<TypeAst>,
     pub body: Block,
@@ -271,7 +272,7 @@ pub enum ExprKind {
     Var(String),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
-    Call { name: String, type_arg: Option<TypeAst>, args: Vec<Expr> },
+    Call { name: String, type_args: Vec<TypeAst>, args: Vec<Expr> }, // `name::<T, U>(args)`
     CallPtr(Box<Expr>, Vec<Expr>), // `expr(args)`: call the function pointer an expression gives
     Field(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
