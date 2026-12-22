@@ -1234,6 +1234,13 @@ struct Lowered {
     debug: DataId,
 }
 
+// a function that was checked, and is to become machine code
+struct LoweredFn {
+    func: ir::Function,
+    info: &'static FnInfo,
+    pos: Pos,
+}
+
 // Symbol names are prefixed so they never clash with C/OS symbols (e.g. the C `main`).
 fn declare_fn(module: &mut dyn Module, name: &str, sig: &ir::Signature) -> FuncId {
     module.declare_function(&format!("koto_fn_{name}"), Linkage::Local, sig).unwrap()
@@ -1381,27 +1388,21 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let main_returns_i64 = main.ret == Ty::I64;
     let main_id = main.id;
 
-    let mut ctx = module.make_context();
+    // Every function is checked and lowered to CLIF first, then they become machine code.
     let mut fbc = FunctionBuilderContext::new();
-    let mut code_bytes = 0;
-    let mut num_fns = 0;
-    let mut codes: Vec<Code> = Vec::new();
-    // Index in prog.fns -> index in codes. `made_code` has the name and the index in codes of
-    // each that was made of it, for types or for functions given to it.
-    let mut has_code: HashMap<usize, usize> = HashMap::new();
-    let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
+    let mut lowered: Vec<LoweredFn> = Vec::new();
     let mut expanded: HashSet<usize> = HashSet::new();
     let made: RefCell<Vec<&'static FnInfo>> = RefCell::default();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
     order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
     let mut order = order.into_iter();
     let mut done = 0; // of `made`
-    let mut by_name: VecDeque<&FnInfo> = VecDeque::new();
+    let mut by_name: VecDeque<&'static FnInfo> = VecDeque::new();
     loop {
         // First those that are written; they and the ones made for them add to `made`. The last
         // are those that need functions by name, if nothing was made of them.
         let mut check_only = false;
-        let (f, sig, info): (&FnDef, ir::Signature, &FnInfo) = match order.next() {
+        let (f, sig, info): (&FnDef, ir::Signature, &'static FnInfo) = match order.next() {
             Some((f, sig)) => (f, sig, &fns[&f.name]),
             None => {
                 let next = made.borrow().get(done).copied();
@@ -1436,10 +1437,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         if f.inline && expanded.contains(&info.idx) {
             continue;
         }
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, info.id.as_u32());
+        let mut func = ir::Function::with_name_signature(UserFuncName::user(0, info.id.as_u32()), sig);
         {
-            let b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+            let b = FunctionBuilder::new(&mut func, &mut fbc);
             let mut cx = FnCx {
                 b,
                 types: &types,
@@ -1470,10 +1470,30 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let cfg = cx.module.target_config();
             cx.b.finalize(cfg);
         }
-        if check_only {
-            module.clear_context(&mut ctx);
-            continue;
+        if !check_only {
+            lowered.push(LoweredFn { func, info, pos: f.pos });
         }
+    }
+
+    // Of a function with types as parameters that nothing uses, only the names are checked.
+    for (f, k) in prog.fns.iter().zip(0..).filter(|(f, _)| !f.types.is_empty()) {
+        if !made.borrow().iter().any(|m| m.idx == k) {
+            if let Some((name, pos)) = Names::unknown_in(prog, f) {
+                return err(pos, format!("unknown name `{name}`"));
+            }
+        }
+    }
+
+    let mut ctx = module.make_context();
+    let mut code_bytes = 0;
+    let mut num_fns = 0;
+    let mut codes: Vec<Code> = Vec::new();
+    // Index in prog.fns -> index in codes. `made_code` has the name and the index in codes of
+    // each that was made of it, for types or for functions given to it.
+    let mut has_code: HashMap<usize, usize> = HashMap::new();
+    let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
+    for LoweredFn { func, info, pos } in lowered {
+        ctx.func = func;
         if opts.print_clif {
             println!("; ---- {} (CLIF)\n{}", info.name, ctx.func.display());
         }
@@ -1482,7 +1502,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         }
         module
             .define_function(info.id, &mut ctx)
-            .map_err(|e| CompileError { pos: f.pos, msg: format!("backend error in `{}`: {e:?}", info.name) })?;
+            .map_err(|e| CompileError { pos, msg: format!("backend error in `{}`: {e:?}", info.name) })?;
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
@@ -1498,15 +1518,6 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             }
         }
         module.clear_context(&mut ctx);
-    }
-
-    // Of a function with types as parameters that nothing uses, only the names are checked.
-    for (f, k) in prog.fns.iter().zip(0..).filter(|(f, _)| !f.types.is_empty()) {
-        if !made.borrow().iter().any(|m| m.idx == k) {
-            if let Some((name, pos)) = Names::unknown_in(prog, f) {
-                return err(pos, format!("unknown name `{name}`"));
-            }
-        }
     }
 
     let mut table = Vec::new();
