@@ -47,6 +47,7 @@ mod later;
 mod list;
 mod matching;
 use generic::Generic;
+use later::other_number;
 use matching::{EnumInfo, EnumTag, Which};
 
 #[derive(Clone, PartialEq, Debug)]

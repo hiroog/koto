@@ -87,7 +87,27 @@ fn arrays() {
     for i in from..two { print("{}", whole([from, i])); }   //= 1
 }
 
+fn larger<T>(a: T, b: T) -> T { if a > b { a } else { b } }
+fn total<T>(s: [T], from: T) -> T { let mut t = from; for x in s { t += x; } t }
+struct Pair<T> { a: T, b: T }
+
+// `T` comes from the arguments that have a type, or from the result that is needed
+fn with_types() {
+    let n = 4;
+    let x = 3i32;
+    print("{}", sum([larger(n, x), 1][..]));    //= 5
+    let m = 6;
+    let r: u16 = larger(m, 5);
+    print("{} {}", r, total([1.5f32, 2.0][..], 0.0));   //= 6 3.5
+    let k = 8;
+    let own = larger(k, 7);                     // the result of a call has a type: `k` is an `i64` so far,
+    print("{} {}", own, twice(k));              //= 8 16
+    let q = Pair { a: k, b: x };                // but here and in `twice` it has to be an `i32`
+    print("{}", q.a * q.b);                     //= 24
+}
+
 fn main() {
     numbers();
     arrays();
+    with_types();
 }

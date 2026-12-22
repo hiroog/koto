@@ -51,7 +51,7 @@ impl Later {
 }
 
 // The number that is in `want` where `have` has another one; None if they differ in more than that.
-fn other_number(have: &Ty, want: &Ty) -> Option<Ty> {
+pub(super) fn other_number(have: &Ty, want: &Ty) -> Option<Ty> {
     match (have, want) {
         (h, w) if h != w && (h.is_int() && w.is_int() || h.is_float() && w.is_float()) => Some(w.clone()),
         (Ty::Ptr(h), Ty::Ptr(w)) | (Ty::Slice(h), Ty::Slice(w)) => other_number(h, w),
@@ -141,6 +141,11 @@ impl FnCx<'_, '_> {
             first = first.or(k);
         }
         first
+    }
+
+    // may the type of `e` still change with how its number is used?
+    pub(super) fn is_open(&self, e: &Expr) -> bool {
+        self.number_of(e).is_some_and(|k| !self.later.given.contains_key(&k))
     }
 
     // `e` has the type `have`, and `want` is needed at `at`: is that because of an open number in

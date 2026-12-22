@@ -389,11 +389,22 @@ impl<'a> FnCx<'a, '_> {
             }
             return Ok(known);
         }
-        for (p, a) in f.params.iter().zip(args).filter(|x| !self.flexible(x.1)) {
+        // a variable whose number has no type yet comes last: it takes the type that the others tell
+        let (open, firm): (Vec<_>, Vec<_>) = f.params.iter().zip(args).filter(|x| !self.flexible(x.1)).partition(|x| self.is_open(x.1));
+        for (p, a) in firm {
             self.types.learn_from(&p.ty, a, |e| self.type_of(e), &mut known);
         }
+        let mut by_result = known.clone();
         if let (Some(ret), Some(want)) = (&f.ret, exp) {
-            self.types.learn(ret, want, &mut known);
+            self.types.learn(ret, want, &mut by_result);
+        }
+        for (p, a) in open {
+            self.types.learn_from(&p.ty, a, |e| self.type_of(e), &mut known);
+        }
+        for (k, r) in known.iter_mut().zip(by_result) {
+            if let (Some(want), true) = (&r.1, k.1.as_ref().zip(r.1.as_ref()).is_none_or(|(have, want)| other_number(have, want).is_some())) {
+                k.1 = Some(want.clone());
+            }
         }
         Ok(known)
     }
@@ -639,7 +650,8 @@ impl<'a> FnCx<'a, '_> {
         }
         let mut args = unknown(def.params());
         if list.len() > 1 || list.iter().any(|x| gives_text(x.1)) {
-            for &(t, e) in list.iter().filter(|x| !self.flexible(x.1)) {
+            let (open, firm): (Vec<_>, Vec<_>) = list.iter().filter(|x| !self.flexible(x.1)).partition(|x| self.is_open(x.1));
+            for &(t, e) in firm.into_iter().chain(open) {
                 types.learn_from(t, e, |e| self.type_of(e), &mut args);
             }
             self.learn_literals(list.iter().copied(), &mut args);
