@@ -1,6 +1,6 @@
-// Functions as arguments: an `inline fn`, and an `fn` with types as parameters, can take the name of any
-// function. The one is expanded for the function that is given, and of the other there is one for each function
-// that is given. So nothing is called through a pointer, and an `inline fn` given leaves no call at all.
+// Functions as arguments: every `fn` that is not `extern` can take the name of any function. An `inline fn` is
+// expanded for the function that is given, and of another `fn` there is one for each function that is given.
+// So nothing is called through a pointer, and an `inline fn` given leaves no call at all.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
 
 // ---- sort
@@ -110,6 +110,33 @@ inline fn twice_in<T>(x: Option<T>, f: fn(T) -> T) -> Option<T> { map(map(x, f),
 fn half(x: i32) -> f64 { x as f64 / 2.0 }
 fn next(x: i32) -> i32 { x + 1 }
 
+// ---- without types as parameters
+
+// `f` can be a koto function, or the address of an `extern fn`: then it is called through the pointer
+fn integral(from: f64, to: f64, f: fn(f64) -> f64) -> f64 {
+    let step = (to - from) / 1000.0;
+    let mut sum = 0.0;
+    for i in 0..1000 { sum += f(from + (i as f64 + 0.5) * step); }
+    sum * step
+}
+inline fn square(x: f64) -> f64 { x * x }
+extern fn cube(x: f64) -> f64 { x * x * x }
+
+// no `extern fn` can take a `[u8]`, so there is no pointer to such a function: only names can be given
+fn count_words(text: [u8], want: fn([u8]) -> bool) -> i64 {
+    let mut n = 0;
+    let mut start = 0;
+    for i in 0..text.len + 1 {
+        if i == text.len || text[i] == ' ' {
+            if i > start && want(text[start..i]) { n += 1; }
+            start = i + 1;
+        }
+    }
+    n
+}
+fn is_long(w: [u8]) -> bool { w.len > 3 }
+inline fn has_capital(w: [u8]) -> bool { w[0] >= 'A' && w[0] <= 'Z' }
+
 fn main() {
     let mut a = [5, 3, 9, -1, 3];
     sort(a[..], less);
@@ -146,4 +173,8 @@ fn main() {
     if let Some(x) = map(Some(5), half) { print(x); }               //= 2.5
     if let Some(x) = twice_in(Some(5), next) { print(x); }          //= 7
     print(twice(next, 1));                                          //= 3
+
+    print("{:.3} {:.3}", integral(0.0, 3.0, square), integral(0.0, 2.0, cube));     //= 9.000 4.000
+    let text: [u8] = "Alice was beginning to get very tired of sitting by Bob";
+    print("{} long, {} with a capital", count_words(text, is_long), count_words(text, has_capital));        //= 5 long, 2 with a capital
 }
