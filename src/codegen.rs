@@ -10,7 +10,7 @@
 //  * The only optimizations are Cranelift's (register allocation, instruction
 //    selection, simple local cleanups). No inlining, no vectorization, no reordering.
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -888,6 +888,11 @@ impl Types {
         sig
     }
 
+    // a function of a type that no function with an address (an `extern fn`) can have
+    fn only_by_name(&self, module: &dyn Module, t: &Ty) -> bool {
+        matches!(t, Ty::FnPtr(ps, r) if self.c_sig(module, ps, r, true, Pos { line: 1, col: 1, file: 0 }, "").is_err())
+    }
+
     // Signature of a function with the platform C calling convention, and how each koto
     // value maps onto it. Structs by value follow the Win64 rules: a struct of exactly
     // 1, 2, 4 or 8 bytes travels as one integer register (argument or return value);
@@ -1004,6 +1009,9 @@ struct FnInfo {
     // For each parameter: the koto function that was given for it. It is known here, so there is
     // no value for it, and it is not in the signature. Empty: none was given.
     given: Vec<Option<&'static FnInfo>>,
+    // A parameter is a function that no C function can be, like `fn([u8]) -> u64`: it has to be
+    // given by its name. So this one is only checked, and has code only as made for those given.
+    by_name: bool,
     used: String, // of one that was made: where, to be added to an error in it
     inline: bool,
     has_return: bool,
@@ -1022,7 +1030,7 @@ impl FnInfo {
     }
 
     fn no_code(name: &str, idx: usize) -> FnInfo {
-        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
+        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
     }
 
     // one that is in the program as it is: not made for types or for functions given to it
@@ -1038,6 +1046,11 @@ impl FnInfo {
     // the koto function that was given for parameter k
     fn given(&self, k: usize) -> Option<&'static FnInfo> {
         self.given.get(k).copied().flatten()
+    }
+
+    // the first parameter that is a function which has to be given by its name, and is not given
+    fn missing(&self, types: &Types, module: &dyn Module) -> Option<usize> {
+        (0..self.params.len()).find(|&k| self.given(k).is_none() && types.only_by_name(module, &self.params[k]))
     }
 
     fn koto_sig(&self, types: &Types, module: &dyn Module) -> ir::Signature {
@@ -1298,8 +1311,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             }
             sig
         };
+        let by_name = !f.inline && !f.c_abi && params.iter().any(|p| types.only_by_name(module, p));
         // an inline fn is never called, so it gets no symbol (an undefined one would fail to link)
-        let id = if f.inline {
+        let id = if f.inline || by_name {
             FnInfo::no_id()
         } else {
             declare_fn(module, &f.name, &sig)
@@ -1308,7 +1322,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             return err(f.pos, "`main` cannot be `inline`");
         }
         let idx = fns.len();
-        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name, used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
         sigs.push(sig);
     }
     // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
@@ -1323,7 +1337,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         };
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
-        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
     }
     // kept until the compiler ends, like those that are made for types: they refer to these
     let fns: &'static HashMap<String, FnInfo> = Box::leak(Box::new(fns));
@@ -1356,13 +1370,29 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     order.sort_by_key(|(f, _)| f.inline); // stable: non-inline first
     let mut order = order.into_iter();
     let mut done = 0; // of `made`
+    let mut by_name: VecDeque<&FnInfo> = VecDeque::new();
     loop {
-        // first those that are written; they and the ones made for them add to `made`
+        // First those that are written; they and the ones made for them add to `made`. The last
+        // are those that need functions by name, if nothing was made of them.
+        let mut check_only = false;
         let (f, sig, info): (&FnDef, ir::Signature, &FnInfo) = match order.next() {
             Some((f, sig)) => (f, sig, &fns[&f.name]),
             None => {
-                let Some(info) = made.borrow().get(done).copied() else { break };
-                done += 1;
+                let next = made.borrow().get(done).copied();
+                let info = match next {
+                    Some(info) => {
+                        done += 1;
+                        info
+                    }
+                    None => {
+                        let Some(info) = by_name.pop_front() else { break };
+                        if made.borrow().iter().any(|m| m.idx == info.idx && m.type_args == info.type_args && !m.given.is_empty()) {
+                            continue;
+                        }
+                        check_only = true;
+                        info
+                    }
+                };
                 if info.inline {
                     continue;
                 }
@@ -1372,8 +1402,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         if info.open {
             continue;
         }
-        let check_only = f.inline; // an inline fn is never called; compile it only to type-check it
-        if check_only && expanded.contains(&info.idx) {
+        if info.by_name && !check_only {
+            by_name.push_back(info);
+            continue;
+        }
+        check_only |= f.inline; // an inline fn is never called; compile it only to type-check it
+        if f.inline && expanded.contains(&info.idx) {
             continue;
         }
         ctx.func.signature = sig;
@@ -1866,7 +1900,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             let n = self.types.nleaves(ty);
             let mut local = self.bind(&p.name, ty, &args[k..k + n], p.mutable);
-            if let (true, Ty::FnPtr(ps, r)) = (f.inline, ty) {
+            if let (true, Ty::FnPtr(ps, r)) = (f.inline || info.by_name && self.types.only_by_name(self.module, ty), ty) {
                 // only the types are checked here: any function of this type
                 let any = FnInfo { params: ps.clone(), ret: (**r).clone(), ..FnInfo::no_code(&p.name, usize::MAX) };
                 local.func = Some(Box::leak(Box::new(any)));
@@ -3742,6 +3776,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if f.inline {
                     return self.expand_inline(f, argv, pos);
                 }
+                self.all_given(f, args)?;
                 let flat: Vec<Value> = argv.into_iter().flat_map(|a| a.v.vals).collect();
                 return Ok(self.koto_call(f, &flat));
             }
@@ -3769,6 +3804,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 return self.expand_inline(f, argv, pos);
             }
             let f = self.made_for(f, &argv, pos)?;
+            self.all_given(f, args)?;
             let flat: Vec<Value> = argv.into_iter().flat_map(|a| a.v.vals).collect();
             return Ok(self.koto_call(f, &flat));
         }

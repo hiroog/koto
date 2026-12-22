@@ -467,6 +467,16 @@ impl<'a> FnCx<'a, '_> {
         self.make_fn(f, &self.prog.fns[f.idx], f.type_args.clone(), given, pos)
     }
 
+    // `f`, which these arguments are for, has code: no address is there for a function that has
+    // to be given by its name
+    pub(super) fn all_given(&self, f: &FnInfo, args: &[Expr]) -> R<()> {
+        if !f.by_name {
+            return Ok(());
+        }
+        let k = f.missing(self.types, self.module).expect("see `by_name`");
+        err(args[k].pos, format!("argument of `{}`: no `extern fn` can be a `{}`, so there is no pointer to one: give the name of a function", self.prog.fns[f.idx].name, self.show(&f.params[k])))
+    }
+
     // An argument that is the name of a koto function: which one it is. `t` is the type of the
     // parameter as it is written, and `want` what that is; one of them is known.
     pub(super) fn function_arg(&mut self, a: &Expr, t: Option<&TypeAst>, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
@@ -520,6 +530,7 @@ impl<'a> FnCx<'a, '_> {
             open: false,
             type_args,
             given,
+            by_name: false,
             used: String::new(),
             inline: f.inline,
             has_return: block_has_return(&def.body),
@@ -539,8 +550,11 @@ impl<'a> FnCx<'a, '_> {
             return Ok(Box::leak(Box::new(info)));
         }
         if !f.inline {
-            let sig = info.koto_sig(types, self.module);
-            info.id = declare_fn(self.module, &info.name, &sig);
+            info.by_name = info.missing(types, self.module).is_some();
+            if !info.by_name {
+                let sig = info.koto_sig(types, self.module);
+                info.id = declare_fn(self.module, &info.name, &sig);
+            }
             // the way to the first use, up to a few steps
             let outer = self.inline_stack.iter().rev().map(|&(f, pos)| used_at(f, self.prog, pos)).collect::<String>() + self.used;
             info.used = (at + &outer).split_inclusive('\n').take(5).collect::<String>().trim_end().to_string();

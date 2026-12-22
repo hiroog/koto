@@ -1722,6 +1722,55 @@ fn functions_given_to_functions_without_types() {
     }
 }
 
+// functions that no C function can be: there is no pointer to one, so only what is made for a name has code
+const BY_NAME: &str = r#"
+fn len(s: [u8]) -> u64 { s.len as u64 }
+inline fn first(s: [u8]) -> u64 { s[0] as u64 }
+extern fn c_inc(x: u64) -> u64 { x + 100 }
+fn inc(x: u64) -> u64 { x + 1 }
+fn of(s: [u8], f: fn([u8]) -> u64) -> u64 { f(s) }
+fn both(s: [u8], f: fn([u8]) -> u64, g: fn(u64) -> u64, n: i32) -> u64 { if n == 0 { g(f(s)) } else { both(s, f, g, n - 1) } }
+fn gen<T>(x: T, f: fn(T) -> u64) -> u64 { f(x) }
+fn hof(h: fn([u8], fn([u8]) -> u64) -> u64) -> u64 { h("abc"[0..3], len) }
+fn opt(x: i32, f: fn(i32) -> Option<i32>) -> i32 { if let Some(y) = f(x) { y } else { -1 } }
+fn pos(x: i32) -> Option<i32> { if x > 0 { Some(x * 2) } else { None } }
+// used by nothing: only checked
+inline fn unused_inline(s: [u8], f: fn([u8]) -> u64) -> u64 { of(s, f) + both(s, len, inc, 1) }
+fn unused(s: [u8], f: fn([u8]) -> u64, g: fn(u64) -> u64) -> u64 { of(s, f) + gen(s, f) + g(1u64) + unused(s, f, g) + both(s, f, g, 1) }
+fn main() {
+    let s = "ABCD"[0..4];
+    print("{} {}", of(s, len), of(s, first));                         // 4 65
+    print("{} {}", both(s, len, inc, 2), both(s, first, c_inc, 2));   // 5 165
+    print("{} {}", hof(of), hof(gen));                                // 3 3
+    print("{} {}", opt(4, pos), opt(-4, pos));                        // 8 -1
+}
+"#;
+
+#[test]
+fn functions_given_only_by_name() {
+    let d = dir("given_by_name");
+    let src = source(&d, "by_name.k", BY_NAME);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("4 65\n5 165\n3 3\n8 -1\n".into(), String::new()));
+        }
+    }
+    // main, len, g<len>: no code for `g` itself
+    assert_eq!(machine_code(&d, "a.k", "fn len(s: [u8]) -> i64 { s.len } fn g(f: fn([u8]) -> i64) -> i64 { f(\"ab\"[0..2]) } fn main() { print(g(len)); }").len(), 3);
+    let no_pointer = "argument of `g`: no `extern fn` can be a `fn([u8]) -> u64`, so there is no pointer to one";
+    for (code, want) in [
+        ("fn g(f: fn([u8]) -> u64) -> u64 { 1 } fn main() { g(null); }", no_pointer),
+        ("fn g(f: fn([u8]) -> u64) -> u64 { 1 } fn main() { let p: fn([u8]) -> u64 = null; g(p); }", no_pointer),
+        ("fn g<T>(x: T, f: fn(T) -> u64) -> u64 { f(x) } fn main() { g(\"a\"[0..1], null); }", no_pointer),
+        ("fn g(f: fn([u8]) -> u64) -> u64 { f(1) } fn main() { }", "argument of `f`: expected `[u8]`, found `i64`"),
+        ("fn g(f: fn([u8]) -> u64) { let h = f; } fn main() { g(len); }", "`f` is a koto function here, not a value"),
+        ("extern fn g(f: fn([u8]) -> u64) -> u64 { f(\"a\"[0..1]) } fn main() { }", "cannot cross the C calling convention"),
+    ] {
+        let e = compile_error(&d, &format!("fn len(s: [u8]) -> u64 {{ 1u64 }}\n{code}\n"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
 // a statement that starts with `if`, `match` or `{` ends after its `}`, as in Rust
 #[test]
 fn statement_after_block() {
