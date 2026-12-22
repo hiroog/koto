@@ -161,10 +161,17 @@ pub struct FnDef {
 #[derive(Debug)]
 pub struct ExternDef {
     pub lib: Option<String>,
-    pub name: String,
+    pub name: String, // `memcpy`, or `arena::memcpy` (see names.rs)
     pub params: Vec<Param>,
     pub ret: Option<TypeAst>,
     pub pos: Pos,
+}
+
+impl ExternDef {
+    // its name in C
+    pub fn symbol(&self) -> &str {
+        self.name.rsplit("::").next().unwrap()
+    }
 }
 
 // `const NAME: T = constant expression;`, or without a type `const NAME = literals;`, which has
@@ -320,6 +327,14 @@ impl Program {
     // the number of a line, counted through all files
     pub fn line(&self, pos: Pos) -> u32 {
         self.files[pos.file as usize].before + pos.line
+    }
+
+    // where `x` is, as an error at `from` says it
+    pub fn place(&self, x: Pos, from: Pos) -> String {
+        match x.file == from.file {
+            true => format!("on line {}", x.line),
+            false => format!("in {}:{}", self.files[x.file as usize].path, x.line),
+        }
     }
 
     // take over all that `p` defines

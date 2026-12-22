@@ -894,6 +894,18 @@ impl Types {
         matches!(t, Ty::FnPtr(ps, r) if self.c_sig(module, ps, r, true, Pos { line: 1, col: 1, file: 0 }, "").is_err())
     }
 
+    // What a C function gets of a value, or gives back (see c_sig): a register, or the address
+    // of so many bytes
+    fn passed(&self, t: &Ty) -> (Option<ir::Type>, u32) {
+        match t {
+            Ty::Struct(_) => match self.size_align(t).0 {
+                size @ (1 | 2 | 4 | 8) => (ir::Type::int(size as u16 * 8), 0),
+                size => (None, size),
+            },
+            _ => (Self::scalar_ir(t), 0),
+        }
+    }
+
     // Signature of a function with the platform C calling convention, and how each koto
     // value maps onto it. Structs by value follow the Win64 rules: a struct of exactly
     // 1, 2, 4 or 8 bytes travels as one integer register (argument or return value);
@@ -1022,6 +1034,9 @@ struct FnInfo {
     // Some for functions with the C calling convention (`extern fn`): they can be
     // called from C and used as function pointers
     cabi: Option<CAbi>,
+    // of a C function that an earlier file declares with types that extend differently (`i32`
+    // and `u32`): how it is called with the types of this declaration
+    own_sig: Option<ir::Signature>,
 }
 
 impl FnInfo {
@@ -1031,7 +1046,7 @@ impl FnInfo {
     }
 
     fn no_code(name: &str, idx: usize) -> FnInfo {
-        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
+        FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None, own_sig: None }
     }
 
     // one that is in the program as it is: not made for types or for functions given to it
@@ -1371,10 +1386,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             return err(f.pos, "`main` cannot be `inline`");
         }
         let idx = fns.len();
-        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name, used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi });
+        fns.insert(f.name.clone(), FnInfo { name: f.name.clone(), idx, open: false, type_args: Vec::new(), given: Vec::new(), by_name, used: String::new(), inline: f.inline, has_return: block_has_return(&f.body), id, params, ret, cabi, own_sig: None });
         sigs.push(sig);
     }
-    // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
+    // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value).
+    // `first`: for each function of C, its first declaration.
+    let mut first: HashMap<&str, usize> = HashMap::new();
     for (k, e) in prog.externs.iter().enumerate() {
         if prog.fns.iter().any(|f| f.name == e.name) {
             return err(e.pos, format!("function `{}` defined twice", e.name));
@@ -1384,29 +1401,47 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             Some(t) => types.resolve(t)?,
             None => Ty::Unit,
         };
-        // the same function declared again, by another file: it has to be the same declaration
-        if let Some(f) = fns.get(&e.name) {
-            let earlier = || prog.externs[..k].iter().filter(|x| x.name == e.name);
-            let place = |x: &ExternDef| match x.pos.file == e.pos.file {
-                true => format!("on line {}", x.pos.line),
-                false => format!("in {}:{}", prog.files[x.pos.file as usize].path, x.pos.line),
-            };
-            if f.params != params || f.ret != ret {
-                let show = |ps: &[Ty], r: &Ty| types.show(&Ty::FnPtr(ps.to_vec(), Box::new(r.clone())));
-                let first = place(earlier().next().unwrap());
-                return err(e.pos, format!("`{}` is declared here as `{}`, but as `{}` {first}", e.name, show(&params, &ret), show(&f.params, &f.ret)));
+        let earlier = || prog.externs[..k].iter().filter(|x| x.symbol() == e.symbol());
+        // it is declared as another type than in `x`, or in another library
+        let differs = |x: &ExternDef, f: &FnInfo, why: &str| {
+            let show = |ps: &[Ty], r: &Ty| types.show(&Ty::FnPtr(ps.to_vec(), Box::new(r.clone())));
+            err(e.pos, format!("`{}` is declared here as `{}`, but as `{}` {}{why}", e.symbol(), show(&params, &ret), show(&f.params, &f.ret), prog.place(x.pos, e.pos)))
+        };
+        if let (Some(l), Some(x)) = (&e.lib, earlier().find(|x| x.lib.is_some())) {
+            let other = x.lib.as_ref().unwrap();
+            if !l.eq_ignore_ascii_case(other) {
+                return err(e.pos, format!("`{}` is declared here in \"{l}\", but in \"{other}\" {}", e.symbol(), prog.place(x.pos, e.pos)));
             }
-            if let (Some(l), Some(x)) = (&e.lib, earlier().find(|x| x.lib.is_some())) {
-                let other = x.lib.as_ref().unwrap();
-                if !l.eq_ignore_ascii_case(other) {
-                    return err(e.pos, format!("`{}` is declared here in \"{l}\", but in \"{other}\" {}", e.name, place(x)));
-                }
+        }
+        // the same function declared again, under the same name: it has to be the same declaration
+        if let Some(f) = fns.get(&e.name) {
+            if f.params != params || f.ret != ret {
+                return differs(earlier().find(|x| x.name == e.name).unwrap(), f, "");
             }
             continue;
         }
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
-        let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
-        fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
+        let mut own_sig = None;
+        // by another file, with types of its own (see names.rs): C has to get the same from both
+        let id = match first.get(e.symbol()) {
+            Some(&x) => {
+                let x = &prog.externs[x];
+                let f = &fns[&x.name];
+                let passed = |ps: &[Ty], r: &Ty| ps.iter().chain([r]).map(|t| types.passed(t)).collect::<Vec<_>>();
+                if passed(&params, &ret) != passed(&f.params, &f.ret) {
+                    return differs(x, f, ": these are not passed in the same way, so one of them is wrong");
+                }
+                if sig != module.declarations().get_function_decl(f.id).signature {
+                    own_sig = Some(sig);
+                }
+                f.id
+            }
+            None => {
+                first.insert(e.symbol(), k);
+                module.declare_function(e.symbol(), Linkage::Import, &sig).unwrap()
+            }
+        };
+        fns.insert(e.name.clone(), FnInfo { id, params, ret, cabi: Some(abi), own_sig, ..FnInfo::no_code(&e.name, usize::MAX) });
     }
     // kept until the compiler ends, like those that are made for types: they refer to these
     let fns: &'static HashMap<String, FnInfo> = Box::leak(Box::new(fns));
@@ -3927,7 +3962,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             if let Some(abi) = &f.cabi {
                 let Some(argv) = self.args(name, &f.params, args, pos)? else { return Ok(V::never()) };
-                let fr = self.func_ref(f.id);
+                let mut fr = self.func_ref(f.id);
+                if let Some(sig) = &f.own_sig {
+                    let signature = self.b.import_signature(sig.clone());
+                    let data = self.b.func.dfg.ext_funcs[fr].clone();
+                    fr = self.b.import_function(ir::ExtFuncData { signature, ..data });
+                }
                 return Ok(self.c_call(Callee::Direct(fr), abi, argv, &f.ret));
             }
             if args.len() != f.params.len() {

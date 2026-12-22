@@ -538,6 +538,7 @@ impl<'a> FnCx<'a, '_> {
             params: Vec::new(),
             ret: Ty::Unit,
             cabi: None,
+            own_sig: None,
         };
         info.name = self.name_of_made(&info, def, &list);
         let at = used_at(&info, self.prog, pos);
