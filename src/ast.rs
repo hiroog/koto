@@ -110,7 +110,7 @@ impl Pattern {
 }
 
 // `type NAME = T;`: another name for a type
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TypeDef {
     pub name: String,
     pub ty: TypeAst,
@@ -136,7 +136,7 @@ pub struct UseDef {
     pub pos: Pos,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
     pub mutable: bool,
@@ -158,7 +158,7 @@ pub struct FnDef {
 }
 
 // `extern ["lib"] fn name(params) -> ret;` — a C function (lib: DLL / import library name)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExternDef {
     pub lib: Option<String>,
     pub name: String, // `memcpy`, or `arena::memcpy` (see names.rs)

@@ -1429,7 +1429,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 let f = &fns[&x.name];
                 let passed = |ps: &[Ty], r: &Ty| ps.iter().chain([r]).map(|t| types.passed(t)).collect::<Vec<_>>();
                 if passed(&params, &ret) != passed(&f.params, &f.ret) {
-                    return differs(x, f, ": these are not passed in the same way, so one of them is wrong");
+                    return differs(x, f, "; C would get different values from these, so one of them is wrong");
                 }
                 if sig != module.declarations().get_function_decl(f.id).signature {
                     own_sig = Some(sig);

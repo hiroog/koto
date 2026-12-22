@@ -2134,7 +2134,7 @@ fn extern_declared_twice() {
         assert_eq!((text(&o.stdout), text(&o.stderr)), ("3\n7\n".into(), String::new()));
     }
     for (code, want) in [
-        ("use \"a.k\";\nextern fn strlen(s: *u8) -> u64;", "error.k:2:1: error: `strlen` is declared here as `fn(*u8) -> u64`, but as `fn(*u8) -> i64` in "),
+        ("extern fn strlen(s: *u8) -> i64;\nextern fn strlen(s: *u8) -> u64;", "error.k:2:1: error: `strlen` is declared here as `fn(*u8) -> u64`, but as `fn(*u8) -> i64` on line 1"),
         ("use \"a.k\";\nextern fn strlen(s: *u8);", "is declared here as `fn(*u8)`, but as `fn(*u8) -> i64` in "),
         ("extern fn abs2(a: i32) -> i32;\nextern fn abs2(a: i32, b: i32) -> i32;", "`abs2` is declared here as `fn(i32, i32) -> i32`, but as `fn(i32) -> i32` on line 1"),
         ("extern \"user32\" fn f();\nextern fn f();\nextern \"gdi32\" fn f();", "error.k:3:1: error: `f` is declared here in \"gdi32\", but in \"user32\" on line 1"),
@@ -2143,6 +2143,64 @@ fn extern_declared_twice() {
     ] {
         let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
         assert!(e.contains(want), "{code}\n{e}");
+    }
+}
+
+// Each file has declarations of its own, with other types, if C gets the same.
+#[test]
+fn externs_of_files() {
+    expected_output("c_decls.k", &["--verify"]);
+    expected_output("c_decls.k", &["--debug", "--verify"]);
+    let d = dir("externs_of_files");
+    // two examples that could not be used together: arena.k has `n: i64`, null_void.k `n: u64`
+    std::fs::copy(example("arena.k"), d.join("arena.k")).unwrap();
+    let alone = std::fs::read_to_string(example("null_void.k")).unwrap();
+    let keeps = "use \"arena.k\";\nfn kept() { let mut a = Arena { .. }; let t: [u8] = \"kept\"; print(\"{}\", keep(&a, t)); release(&a); }\n";
+    let together = format!("{keeps}{}", alone.replacen("fn main() -> i64 {", "fn main() -> i64 {\n    kept();", 1));
+    let want = text(&output(command(Path::new(KOTO)).arg(example("null_void.k"))).stdout);
+    for o in both_with(&source(&d, "together.k", &together), &d, &["--verify"]) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), (format!("kept\n{want}"), String::new()));
+    }
+
+    // `labs` takes and returns a `long`: 32 bits, with or without a sign
+    source(&d, "u.k", "struct Two { a: i32, b: i32 }\nextern fn abs(x: u32) -> u32;\nextern fn labs(x: u32) -> u32;\nextern fn strlen(s: *u8) -> u64;\nextern fn _abs64(x: Two) -> Two;\n\
+        fn u(x: u32) -> u32 { labs(x) + abs(x) }\nfn two() -> i32 { _abs64(Two { a: -1, b: -1 }).a }");
+    source(&d, "same.k", "type Text = *u8;\nextern fn strlen(s: Text) -> u64;\nextern fn labs(x: i32) -> i32;");
+    let code = "use \"u.k\" as u;\nextern fn labs(x: i32) -> i32;\nextern fn strlen(s: *void) -> i64;\nextern fn _abs64(x: i64) -> i64;\nstatic f: fn(*void) -> i64 = strlen;\nstatic g: fn(*u8) -> u64 = u::strlen;\n\
+        fn main() { print(\"{} {} {}\", labs(-5), u::u(4294967291), u::labs(4294967290)); print(\"{} {}\", _abs64(-7), u::two());\n\
+        print(\"{} {} {}\", f(\"abc\"), g(\"ab\"), u::strlen(\"a\")); print(abs(-1.5)); }"; // (`abs`: not that of u.k)
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&source(&d, "t.k", code), &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("5 10 6\n7 1\n3 2 1\n1.5\n".into(), String::new()));
+        }
+    }
+    // the same types in two files that are used: one function
+    for o in both(&source(&d, "one.k", "use \"u.k\"; use \"same.k\"; fn main() { print(strlen(\"abcd\")); }"), &d) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), ("4\n".into(), String::new()));
+    }
+    source(&d, "narrow.k", "extern fn strlen(s: *u8) -> i32;");
+    source(&d, "library.k", "extern \"msvcrt\" fn labs(x: i32) -> i32;");
+    for (code, want) in [
+        ("use \"u.k\"; use \"same.k\"; fn main() { labs(1); }", "error.k:1:38: error: `labs` is in "),
+        ("use \"u.k\" as u; fn main() { u::strlen(1.5); }", "argument of `strlen`"),
+        ("use \"u.k\" as u; extern fn strlen(s: *u8) -> i64; fn main() { u::strlen(1.5); }", "argument of `u::strlen`"),
+        ("use \"u.k\"; use \"narrow.k\"; fn main() {}", "narrow.k:1:1: error: `strlen` is declared here as `fn(*u8) -> i32`, but as `fn(*u8) -> u64` in "),
+        ("use \"u.k\"; extern fn strlen(s: *u8, n: i64) -> u64; fn main() {}", "C would get different values from these, so one of them is wrong"),
+        ("use \"u.k\"; extern fn strlen(s: f64) -> u64; fn main() {}", "C would get different values from these"),
+        ("use \"library.k\"; extern \"ucrtbase\" fn labs(x: u32) -> u32; fn main() {}", "`labs` is declared here in \"ucrtbase\", but in \"msvcrt\" in "),
+    ] {
+        let e = compile_error(&d, code);
+        assert!(e.contains(want), "{code}: {e}");
+    }
+
+    // what `koto bind` writes, next to a file that declares the same function in another way
+    source(&d, "test.h", "#include <string.h>\n");
+    let src = source(&d, "bound.k", "use \"decls.k\" from \"test.h\";\nuse \"arena.k\" as arena;\nfn main() {\n    let mut a = arena::Arena { .. };\n    let x = [1i64, 2];\n\
+        let y = arena::keep(&a, x[..]);\n    let n: u64 = 8;\n    memcpy(&y[0], &x[1], n);\n    print(y[0]);\n    arena::release(&a);\n}\n");
+    let o = output(command(Path::new(KOTO)).arg("bind").arg(&src));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    for o in both(&src, &d) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), ("2\n".into(), String::new()));
     }
 }
 

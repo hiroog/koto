@@ -2,7 +2,8 @@
 // the locals, then in its own file, then in the files that this one uses; `file::name` only in
 // the file that has this name after `as`. Code generation has one table for the whole program,
 // so where several files define a name, all but one of them become `file::name` there (from the
-// name of the file), and so does what refers to them.
+// name of the file), and so does what refers to them. A C function that several files declare
+// with the same types is one definition; with other types, each declaration is one of its own.
 use crate::ast::*;
 use crate::bind_names::BUILTIN;
 use crate::lexer::{err, CompileError, Pos};
@@ -99,7 +100,7 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
             labels[k] = files[k].path.trim_end_matches(".k").to_string();
         }
     }
-    let table = |defs: &[(&str, Pos, bool)], externs: &[ExternDef]| {
+    let table = |defs: &[(&str, Pos, bool)]| {
         let mut t = Table::with_capacity_and_hasher(defs.len(), Default::default());
         for &(name, pos, constant) in defs {
             let list: &mut Vec<Def> = t.entry(name.to_string()).or_default();
@@ -107,27 +108,53 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
                 list.push(Def { file: pos.file, renamed: None, constant });
             }
         }
-        for (name, list) in &mut t {
-            // The name of a C function is what it is. In a file that does not see it, a name
-            // like `min` is the function that every program has.
+        t
+    };
+    let rename = |t: &mut Table, same: &Same| {
+        for (name, list) in t {
+            let same = same.get(name);
+            let first = |d: &Def| same.and_then(|l| l.iter().find(|s| s.0 == d.file)).map_or(d.file, |s| s.1);
+            // In a file that does not see it, a name like `min` is the function that every
+            // program has.
             let builtin = BUILTIN.contains(&name.as_str());
-            if list.len() == 1 && !builtin || name == "main" {
+            if name == "main" || !builtin && (list.len() == 1 || list.iter().all(|d| first(d) == list[0].file)) {
                 continue;
             }
-            let c = externs.iter().any(|e| e.name == *name);
+            // the name as it is: for that of the program, and what is the same as that
+            let program = list.iter().find(|d| d.file == 0).map(first);
             for d in list {
-                let keeps = if c { externs.iter().any(|e| e.name == *name && e.pos.file == d.file) } else { d.file == 0 && !builtin };
-                if !keeps {
-                    d.renamed = Some(format!("{}::{name}", labels[d.file as usize]));
+                let file = first(d);
+                if builtin || program != Some(file) {
+                    d.renamed = Some(format!("{}::{name}", labels[file as usize]));
                 }
             }
         }
-        t
     };
-    let (values, types) = (table(&values, &p.externs), table(&types, &[]));
+    let (mut values, mut types) = (table(&values), table(&types));
+    rename(&mut types, &Same::new());
 
     let links = std::mem::take(&mut p.links);
-    let mut w = Walk { files, links: &links, values: &values, types: &types, locals: Vec::new(), params: Vec::new() };
+    // the types of C functions first: they say which declarations are the same
+    let several: Vec<bool> = p.externs.iter().map(|e| values.get(&e.name).is_some_and(|l| l.len() > 1)).collect();
+    let mut same = Same::new();
+    if several.contains(&true) {
+        // (what is looked up here is types, and constants in the length of an array)
+        rename(&mut values, &same);
+        let mut w = Walk::new(files, &links, &values, &types);
+        let mut aliases = p.types.clone();
+        for d in &mut aliases {
+            w.ty(&mut d.ty)?;
+            define(&types, &mut d.name, d.pos);
+        }
+        let mut externs: Vec<ExternDef> = p.externs.iter().zip(&several).filter(|x| *x.1).map(|x| x.0.clone()).collect();
+        for d in &mut externs {
+            d.params.iter_mut().map(|p| &mut p.ty).chain(&mut d.ret).try_for_each(|t| w.ty(t))?;
+        }
+        same = same_externs(&externs, &aliases);
+        values.values_mut().flatten().for_each(|d| d.renamed = None);
+    }
+    rename(&mut values, &same);
+    let mut w = Walk::new(files, &links, &values, &types);
     for d in &mut p.types {
         w.ty(&mut d.ty)?;
         define(&types, &mut d.name, d.pos);
@@ -159,6 +186,7 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
     }
     for d in &mut p.externs {
         d.params.iter_mut().map(|p| &mut p.ty).chain(&mut d.ret).try_for_each(|t| w.ty(t))?;
+        define(&values, &mut d.name, d.pos);
     }
     for d in &mut p.fns {
         w.params.clone_from(&d.types);
@@ -173,6 +201,79 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
     }
     p.links = links;
     Ok(())
+}
+
+// For the name of a C function: each file that declares it with the same types as an earlier
+// file, and that file.
+type Same = HashMap<String, Vec<(u32, u32)>>;
+
+fn same_externs(externs: &[ExternDef], aliases: &[TypeDef]) -> Same {
+    let mut same = Same::new();
+    let mut seen: HashMap<&str, Vec<&ExternDef>> = HashMap::new(); // one for each list of types
+    for e in externs {
+        let list = seen.entry(&e.name).or_default();
+        let file = e.pos.file;
+        if list.iter().any(|x| x.pos.file == file) || same.get(&e.name).is_some_and(|l| l.iter().any(|s| s.0 == file)) {
+            continue; // a second one in the same file has to be the same (code generation tells)
+        }
+        let mut c = Compare { aliases, going_on: Vec::new() };
+        match list.iter().find(|x| c.externs(x, e)) {
+            Some(x) => same.entry(e.name.clone()).or_default().push((file, x.pos.file)),
+            None => list.push(e),
+        }
+    }
+    same
+}
+
+// Whether two types are the same, by the names that they have in the whole program. Where that
+// cannot be told here, they are: then they get one name, and code generation, which knows the
+// types, does not accept two declarations with that name if they differ.
+struct Compare<'a> {
+    aliases: &'a [TypeDef],
+    going_on: Vec<(&'a str, &'a str)>, // an alias that leads to itself ends here
+}
+
+impl<'a> Compare<'a> {
+    fn externs(&mut self, a: &'a ExternDef, b: &'a ExternDef) -> bool {
+        a.params.len() == b.params.len() && a.params.iter().zip(&b.params).all(|(x, y)| self.types(&x.ty, &y.ty)) && self.rets(a.ret.as_ref(), b.ret.as_ref())
+    }
+
+    fn rets(&mut self, a: Option<&'a TypeAst>, b: Option<&'a TypeAst>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => self.types(a, b),
+            (Some(TypeAst::Unit), None) | (None, Some(TypeAst::Unit)) | (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn alias(&self, t: &TypeAst) -> Option<&'a TypeAst> {
+        let TypeAst::Named(n, _) = t else { return None };
+        self.aliases.iter().find(|d| d.name == *n).map(|d| &d.ty)
+    }
+
+    fn types(&mut self, a: &'a TypeAst, b: &'a TypeAst) -> bool {
+        if let (TypeAst::Named(x, _), TypeAst::Named(y, _)) = (a, b) {
+            if x == y || self.going_on.contains(&(x, y)) {
+                return true;
+            }
+            self.going_on.push((x, y));
+        }
+        match (self.alias(a), self.alias(b)) {
+            (None, None) => {}
+            (x, y) => return self.types(x.unwrap_or(a), y.unwrap_or(b)),
+        }
+        match (a, b) {
+            (TypeAst::Never, TypeAst::Never) | (TypeAst::Unit, TypeAst::Unit) => true,
+            (TypeAst::Of(x), TypeAst::Of(y)) => x.0 == y.0 && x.1.len() == y.1.len() && x.1.iter().zip(&y.1).all(|(x, y)| self.types(x, y)),
+            (TypeAst::Ptr(x), TypeAst::Ptr(y)) | (TypeAst::Slice(x), TypeAst::Slice(y)) | (TypeAst::List(x), TypeAst::List(y)) => self.types(x, y),
+            (TypeAst::Array(x, n), TypeAst::Array(y, m)) => match (&n.kind, &m.kind) {
+                (ExprKind::Int(n, ..), ExprKind::Int(m, ..)) if n != m => false,
+                _ => self.types(x, y),
+            },
+            (TypeAst::Fn(ps, r), TypeAst::Fn(qs, s)) => ps.len() == qs.len() && ps.iter().zip(qs).all(|(x, y)| self.types(x, y)) && self.rets(r.as_deref(), s.as_deref()),
+            _ => false,
+        }
+    }
 }
 
 fn define(t: &Table, name: &mut String, pos: Pos) {
@@ -190,7 +291,11 @@ struct Walk<'a> {
     params: Vec<String>, // the types that are parameters of what is being looked at
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(files: &'a [SourceFile], links: &'a [Vec<Link>], values: &'a Table, types: &'a Table) -> Walk<'a> {
+        Walk { files, links, values, types, locals: Vec::new(), params: Vec::new() }
+    }
+
     // What `name` in the file of `pos` means: its name in the whole program, and whether it is a
     // constant. None: no file defines it.
     fn find<'n>(&'n self, table: &'n Table, name: &'n str, pos: Pos) -> R<Option<(&'n str, bool)>> {
@@ -243,6 +348,13 @@ impl Walk<'_> {
     }
 
     fn rename(&self, table: &Table, name: &mut String, pos: Pos) -> R<()> {
+        // for `koto bind`: it can be in the file that is to be written, although another file has
+        // the same name (`::name` is not taken for that one; see `Names::want`)
+        let unread = self.links[pos.file as usize].iter().any(|l| l.file == NOT_READ && l.alias.is_none());
+        if unread && table.contains_key(name.as_str()) && !BUILTIN.contains(&name.as_str()) && self.find(table, name, pos)?.is_none() {
+            name.insert_str(0, "::");
+            return Ok(());
+        }
         let to = self.global(table, name, pos)?.filter(|to| to != name).map(str::to_string);
         if let Some(to) = to {
             *name = to;
