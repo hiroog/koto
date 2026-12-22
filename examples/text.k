@@ -40,8 +40,7 @@ fn names_of(out: *Vec<u8>, name: [u8], variants: [[u8]]) {
 fn main() {
     let mut out: Vec<u8> = Vec::new();
     defer free(out.ptr);
-    let variants: [[u8]; 3] = ["Add", "Sub", "Mul"];
-    names_of(&out, "Op", variants[..]);
+    names_of(&out, "Op", ["Add", "Sub", "Mul"][..]);
     print(out[..]);
     //= enum Op { Add, Sub, Mul }
     //= fn name_of(x: Op) -> *u8 {

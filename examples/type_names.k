@@ -64,8 +64,7 @@ fn main() {
     let int = add(&t, Type::Name("i64"));
     let byte = add(&t, Type::Name("u8"));
     let text = add(&t, Type::Slice(byte));
-    let two = [text, add(&t, Type::Pointer(int))];
-    let map = add(&t, Type::With("Map", arena::keep(&t.memory, two[..])));     // `two` is gone after `main`, the copy is not
+    let map = add(&t, Type::With("Map", arena::keep(&t.memory, [text, add(&t, Type::Pointer(int))][..])));   // the array is gone after `main`, the copy is not
     add(&t, Type::Array(map, 4));
     list(t.all[..]);                    //= i64, u8, [u8], *i64, Map<[u8], *i64>, [Map<[u8], *i64>; 4]
     sort(t.all[..], by_name);
