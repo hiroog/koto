@@ -60,7 +60,7 @@ enum To {
 // Collects text and passes it on in pieces of up to BUF bytes (so a line up to that long
 // is one write).
 struct Out {
-    buf: [u8; BUF],
+    buf: [core::mem::MaybeUninit<u8>; BUF], // the first `len` are set
     len: usize,
     to: To,
     total: usize, // bytes stored by To::Memory, or that To::End would need
@@ -75,16 +75,25 @@ impl Write for Out {
 
 impl Out {
     fn new(to: To) -> Out {
-        Out { buf: [0; BUF], len: 0, to, total: 0 }
+        Out { buf: [const { core::mem::MaybeUninit::uninit() }; BUF], len: 0, to, total: 0 }
     }
 
+    #[inline(never)] // it would be in every executable many times
     fn bytes(&mut self, mut b: &[u8]) {
+        if let To::End { at, room } = self.to {
+            // straight to where it belongs
+            if b.len() <= room.saturating_sub(self.total) {
+                unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), at.add(self.total), b.len()) };
+            }
+            self.total += b.len();
+            return;
+        }
         while !b.is_empty() {
             if self.len == BUF {
                 self.flush(false);
             }
             let n = b.len().min(BUF - self.len);
-            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.buf.as_mut_ptr().add(self.len).cast(), n) };
             self.len += n;
             b = &b[n..];
         }
@@ -92,8 +101,9 @@ impl Out {
 
     // pass the text on; unless it is the end, a character that is not complete yet stays
     fn flush(&mut self, end: bool) {
-        let n = if end { self.len } else { whole_chars(&self.buf[..self.len]) };
-        let text = &self.buf[..n];
+        let text = unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len) };
+        let n = if end { self.len } else { whole_chars(text) };
+        let text = &text[..n];
         match &mut self.to {
             To::Memory { at, room } => {
                 // what does not fit is dropped, again without splitting a character
@@ -105,12 +115,7 @@ impl Out {
                 *room = if fit == n { *room - fit } else { 0 };
                 self.total += fit;
             }
-            To::End { at, room } => {
-                self.total += n;
-                if self.total <= *room {
-                    unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at.add(self.total - n), n) };
-                }
-            }
+            To::End { .. } => {} // see `bytes`
             to => {
                 let sent = send(if *to == To::Output { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE }, text);
                 if !sent || unsafe { IsDebuggerPresent() } != 0 {
@@ -357,7 +362,6 @@ unsafe fn append_format(list: *mut [usize; 3], desc: *const u8, args: *const u64
         let write = |p: *mut u8, cap: usize| {
             let mut o = Out::new(To::End { at: p.wrapping_add(len), room: cap.saturating_sub(len) });
             write_desc(&mut o, desc, args);
-            o.flush(true);
             len + o.total
         };
         let mut end = write(p as *mut u8, cap);
