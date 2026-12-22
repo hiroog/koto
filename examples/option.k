@@ -55,7 +55,7 @@ fn check(all: [[u8]]) -> Result<(), Fault> {
 
 // `-> !`: a function that does not return. It can end an `else` or an arm.
 extern fn exit(code: i32) -> !;
-fn stop(why: [u8]) -> ! { print("stopped: {}", why); exit(0) }
+fn stop(why: Format) -> ! { print("stopped: {}", why); exit(0) }
 
 // An enum of one's own with types as parameters. For every list of types there is one enum.
 // A list is an enum that points to itself.
@@ -141,6 +141,6 @@ fn main() {
     free(left.ptr);
     print("{} {} {}", size_of::<Option<u8>>(), size_of::<Option<i64>>(), size_of::<Option<[u8]>>());        //= 2 16 24
 
-    let Some(n) = number("4x") else { stop("4x is no number"); };   //= stopped: 4x is no number
+    let Some(n) = number("4x") else { stop("{} is no number", "4x"); };   //= stopped: 4x is no number
     print(n);                                       // not reached
 }
