@@ -1025,6 +1025,11 @@ impl FnInfo {
         FnInfo { name: name.to_string(), idx, open: false, type_args: Vec::new(), given: Vec::new(), used: String::new(), inline: false, has_return: false, id: Self::no_id(), params: Vec::new(), ret: Ty::Unit, cabi: None }
     }
 
+    // one that is in the program as it is: not made for types or for functions given to it
+    fn is_written(&self) -> bool {
+        self.type_args.is_empty() && self.given.is_empty()
+    }
+
     // any function of some type (see `FnCx::function`)
     fn is_unknown(&self) -> bool {
         self.idx == usize::MAX && self.cabi.is_none()
@@ -1341,8 +1346,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut code_bytes = 0;
     let mut num_fns = 0;
     let mut codes: Vec<Code> = Vec::new();
-    // Index in prog.fns -> index in codes. Of those with types as parameters, `made_code` has
-    // the name and the index in codes of each that was made.
+    // Index in prog.fns -> index in codes. `made_code` has the name and the index in codes of
+    // each that was made of it, for types or for functions given to it.
     let mut has_code: HashMap<usize, usize> = HashMap::new();
     let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
     let mut expanded: HashSet<usize> = HashSet::new();
@@ -1421,7 +1426,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
-        if info.type_args.is_empty() {
+        if info.is_written() {
             has_code.insert(info.idx, codes.len());
         } else {
             made_code.entry(info.idx).or_default().push((&info.name, codes.len()));
@@ -1447,10 +1452,11 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut table = Vec::new();
     for (k, f) in prog.fns.iter().enumerate() {
         let line = prog.line(f.pos);
-        match made_code.get(&k) {
-            Some(all) => table.extend(all.iter().map(|&(name, c)| (name, line, Some(&codes[c])))),
-            None => table.push((f.name.as_str(), line, has_code.get(&k).map(|&c| &codes[c]))),
+        let (own, made) = (has_code.get(&k), made_code.get(&k));
+        if own.is_some() || made.is_none() {
+            table.push((f.name.as_str(), line, own.map(|&c| &codes[c])));
         }
+        table.extend(made.into_iter().flatten().map(|&(name, c)| (name, line, Some(&codes[c]))));
     }
     let debug = debug::define_table(module, &prog.files, &table);
 
@@ -2395,7 +2401,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Ok(Some(match &e.kind {
             ExprKind::Var(name) => match self.lookup(name) {
                 Some(l) if l.func.is_some() && l.vars.is_empty() && l.mem.is_none() => {
-                    return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to an `inline fn` or an `fn` with types as parameters"));
+                    return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to an `fn` that is not `extern`"));
                 }
                 // a local kept in memory (its address is taken somewhere)
                 Some(Local { ty, mem: Some(addr), mutable, .. }) => {
@@ -2416,7 +2422,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     if let Some(f) = fns.get(name) {
                         // a function used as a value: its address
                         if f.cabi.is_none() {
-                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer (an `inline fn`, or an `fn` with types as parameters, can take any function as an argument)"));
+                            return err(e.pos, format!("`{name}` uses koto's own calling convention; only an `extern fn` can be used as a function pointer (an `fn` that is not `extern` can take any function as an argument)"));
                         }
                         let fr = self.func_ref(f.id);
                         let a = self.b.ins().func_addr(types::I64, fr);
@@ -3750,24 +3756,20 @@ impl<'a, 'f> FnCx<'a, 'f> {
             if args.len() != f.params.len() {
                 return err(pos, format!("`{name}` takes {} argument(s), {} given", f.params.len(), args.len()));
             }
+            let mut argv = Vec::new();
+            for (a, pty) in args.iter().zip(&f.params) {
+                let arg = match self.function_arg(a, None, &[], Some(pty))? {
+                    Some(f) => f,
+                    None => Arg { v: val!(self, a, Some(pty)), func: None },
+                };
+                self.expect_ty(a.pos, pty, &arg.v.ty, &format!("argument of `{name}`"))?;
+                argv.push(arg);
+            }
             if f.inline {
-                let mut argv = Vec::new();
-                for ((a, pty), decl) in args.iter().zip(&f.params).zip(&self.prog.fns[f.idx].params) {
-                    let arg = match self.function_arg(a, &decl.ty, &[], Some(pty))? {
-                        Some(f) => f,
-                        None => Arg { v: val!(self, a, Some(pty)), func: None },
-                    };
-                    self.expect_ty(a.pos, pty, &arg.v.ty, &format!("argument of `{name}`"))?;
-                    argv.push(arg);
-                }
                 return self.expand_inline(f, argv, pos);
             }
-            let mut flat = Vec::new();
-            for (a, pty) in args.iter().zip(&f.params) {
-                let v = val!(self, a, Some(pty));
-                self.expect_ty(a.pos, pty, &v.ty, &format!("argument of `{name}`"))?;
-                flat.extend(v.vals);
-            }
+            let f = self.made_for(f, &argv, pos)?;
+            let flat: Vec<Value> = argv.into_iter().flat_map(|a| a.v.vals).collect();
             return Ok(self.koto_call(f, &flat));
         }
 
@@ -4358,7 +4360,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 // What is added to an error in a function that was made for some types: which they are, and
 // what uses it there.
 fn used_at(f: &FnInfo, prog: &Program, pos: Pos) -> String {
-    if f.type_args.is_empty() {
+    if f.is_written() {
         return String::new();
     }
     format!("\n  in `{}`, used at {}:{}", f.name, prog.files[pos.file as usize].path, pos.line)

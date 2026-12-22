@@ -421,7 +421,7 @@ impl<'a> FnCx<'a, '_> {
         let mut values = Vec::new();
         for (p, a) in def.params.iter().zip(args) {
             let want = types.resolve_in(&p.ty, &known).ok();
-            let arg = match self.function_arg(a, &p.ty, &known, want.as_ref())? {
+            let arg = match self.function_arg(a, Some(&p.ty), &known, want.as_ref())? {
                 Some(g) => g,
                 None => Arg { v: self.expr(a, want.as_ref())?, func: None },
             };
@@ -453,11 +453,25 @@ impl<'a> FnCx<'a, '_> {
         Ok(Some((self.make_fn(f, def, known, given, pos)?, values)))
     }
 
-    // An argument that is the name of a koto function: which one it is. `t` is
-    // the type of the parameter as it is written, and `want` what that is, if it is known.
-    pub(super) fn function_arg(&mut self, a: &Expr, t: &TypeAst, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
+    // The same for `f` that has no types as parameters: `f` itself, unless functions are given to
+    // it. `f` may also be a function that was given, for which the call says what it is given.
+    pub(super) fn made_for(&mut self, f: &'static FnInfo, args: &[Arg], pos: Pos) -> R<&'static FnInfo> {
+        if args.iter().all(|a| a.func.is_none()) {
+            return Ok(f);
+        }
+        let given = args.iter().map(|a| a.func).collect();
+        if f.is_unknown() {
+            let any = FnInfo { given, params: f.params.clone(), ret: f.ret.clone(), ..FnInfo::no_code(&f.name, usize::MAX) };
+            return Ok(Box::leak(Box::new(any)));
+        }
+        self.make_fn(f, &self.prog.fns[f.idx], f.type_args.clone(), given, pos)
+    }
+
+    // An argument that is the name of a koto function: which one it is. `t` is the type of the
+    // parameter as it is written, and `want` what that is; one of them is known.
+    pub(super) fn function_arg(&mut self, a: &Expr, t: Option<&TypeAst>, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
         let ExprKind::Var(name) = &a.kind else { return Ok(None) };
-        if !matches!((t, want), (TypeAst::Fn(..), _) | (_, Some(Ty::FnPtr(..)))) {
+        if !matches!((t, want), (Some(TypeAst::Fn(..)), _) | (_, Some(Ty::FnPtr(..)))) {
             return Ok(None);
         }
         let func = match self.lookup(name) {
@@ -470,7 +484,7 @@ impl<'a> FnCx<'a, '_> {
             let (types, def) = (self.types, &self.prog.fns[func.idx]);
             let (ps, r): (Vec<Option<Ty>>, Option<Ty>) = match (t, want) {
                 (_, Some(Ty::FnPtr(ps, r))) => (ps.iter().cloned().map(Some).collect(), Some((**r).clone())),
-                (TypeAst::Fn(ps, r), _) => (ps.iter().map(|p| types.resolve_in(p, known).ok()).collect(), r.as_ref().and_then(|r| types.resolve_in(r, known).ok())),
+                (Some(TypeAst::Fn(ps, r)), _) => (ps.iter().map(|p| types.resolve_in(p, known).ok()).collect(), r.as_ref().and_then(|r| types.resolve_in(r, known).ok())),
                 _ => unreachable!("see above"),
             };
             let mut args = unknown(&def.types);
@@ -509,7 +523,7 @@ impl<'a> FnCx<'a, '_> {
             used: String::new(),
             inline: f.inline,
             has_return: block_has_return(&def.body),
-            id: f.id,
+            id: FnInfo::no_id(),
             params: Vec::new(),
             ret: Ty::Unit,
             cabi: None,

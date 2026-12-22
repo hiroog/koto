@@ -1585,7 +1585,7 @@ fn functions_as_arguments() {
     let ap = "inline fn ap<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn inc(x: i32) -> i32 { x + 1 }";
     for (code, want) in [
         ("fn main() { ap(inc, 1.5); }", "argument of `ap`: expected `i32`, found `f64`"),
-        ("fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { g(inc); }", "(an `inline fn`, or an `fn` with types as parameters, can take any function as an argument)"),
+        ("extern fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { g(inc); }", "(an `fn` that is not `extern` can take any function as an argument)"),
         ("inline fn g(f: fn(i32) -> i32) { let h = f; } fn main() { g(inc); }", "`f` is a koto function here, not a value"),
         ("inline fn g(f: fn(i32) -> i32) { f(1, 2); } fn main() { g(inc); }", "`f` takes 1 argument(s), 2 given"),
         ("inline fn g(f: fn(i32) -> i32) { f(true); } fn main() { }", "argument of `f`: expected `i32`, found `bool`"),
@@ -1655,6 +1655,67 @@ fn functions_given_to_plain_functions() {
         ("fn g<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn main() { g(inc, 1.5); }", &["argument of `g`: expected `i32`, found `f64`"]),
         ("fn g<T>(f: fn(T) -> bool, x: T) -> bool { f(x) } fn main() { g(inc, 1); }", &["argument of `g`: expected `fn(i32) -> bool`, found `fn(i32) -> i32`"]),
         ("fn add<T>(x: T) -> T { x + 1 } fn g<T>(f: fn(T) -> T, x: T) -> T { f(x) } fn main() { g(add, true); }", &["in `add<bool>`, used at "]),
+    ] {
+        let e = compile_error(&d, &format!("fn inc(x: i32) -> i32 {{ x + 1 }}\n{code}\n"));
+        assert!(want.iter().all(|w| e.contains(w)), "{code}: {e}");
+    }
+}
+
+// the same without types as parameters: it also stays what it was, for the address of a C function
+const GIVEN_PLAIN: &str = r#"
+fn apply(x: i32, f: fn(i32) -> i32) -> i32 { f(x) }
+fn inc(x: i32) -> i32 { x + 1 }
+inline fn neg<T>(x: T) -> T { -x }
+extern fn c_inc(x: i32) -> i32 { x + 100 }
+// given on, in another order
+fn zig(f: fn(i32) -> i32, g: fn(i32) -> i32, x: i32, n: i32) -> i32 { if n == 0 { x } else { zig(g, f, f(x), n - 1) } }
+fn both(f: fn(i32) -> i32, g: fn(i32) -> i32, x: i32) -> i32 { f(x) * 10 + g(x) }
+// functions that take functions
+fn hof(h: fn(i32, fn(i32) -> i32) -> i32, x: i32) -> i32 { h(x, c_inc) }
+fn gen<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }
+inline fn thru(h: fn(i32, fn(i32) -> i32) -> i32, f: fn(i32) -> i32) -> i32 { h(1, f) + apply(2, f) }
+// used by nothing: only checked
+inline fn unused(h: fn(i32, fn(i32) -> i32) -> i32, f: fn(i32) -> i32) -> i32 { h(1, f) + h(1, inc) + apply(2, f) }
+fn main() {
+    print("{} {} {}", apply(4, inc), apply(4, neg), apply(4, c_inc));                      // 5 -4 104
+    print(zig(inc, neg, 5, 3));                                                            // -5
+    print("{} {} {}", both(inc, c_inc, 1), both(c_inc, inc, 1), both(c_inc, c_inc, 1));    // 121 1012 1111
+    print("{} {}", hof(apply, 7), hof(gen, 7));                                            // 107 207
+    print("{} {} {}", thru(apply, inc), thru(gen, inc), thru(gen, neg));                   // 5 6 -1
+    let p = c_inc; print(apply(1, p));                                                     // 101
+}
+"#;
+
+#[test]
+fn functions_given_to_functions_without_types() {
+    let d = dir("given_without_types");
+    let src = source(&d, "given.k", GIVEN_PLAIN);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("5 -4 104\n-5\n121 1012 1111\n107 207\n5 6 -1\n101\n".into(), String::new()));
+        }
+    }
+    // the same machine code as with the function written there, also when it calls itself; it
+    // comes after the one for the address of a C function
+    let code = |f: &str, given: &str, call: &str| {
+        format!("inline fn less(a: i32, b: i32) -> bool {{ a < b }}
+            fn main() {{ let a = [3i32, 9, 4]; print(best(a[..], 0{given})); }}
+            fn best(v: [i32], n: i64{f}) -> i32 {{ if n + 1 == v.len {{ return v[n]; }} let r = best(v, n + 1{given}); if {call} {{ v[n] }} else {{ r }} }}")
+    };
+    let given = machine_code(&d, "a.k", &code(", less: fn(i32, i32) -> bool", ", less", "less(r, v[n])"));
+    let there = machine_code(&d, "b.k", &code("", "", "less(r, v[n])"));
+    assert_eq!((given.len(), there.len()), (3, 2)); // main, best, best<less>
+    assert_eq!(given[2].replace("best<less>", "best"), there[1]);
+    // both are in a crash report
+    let src = source(&d, "crash.k", "fn at(p: *i32) -> i32 { p[0] }\nextern fn c_at(p: *i32) -> i32 { let mut x = 1i32; down(at, 1) + x }\nfn down(f: fn(*i32) -> i32, n: i32) -> i32 { if n == 0 { f(null) } else { down(f, n - 1) + 1 } }\nfn main() { print(down(c_at, 1)); }");
+    for o in both_with(&src, &d, &[]) {
+        let e = text(&o.stderr);
+        assert!(e.contains("at down<at> (") && e.contains("at down ("), "{e}");
+    }
+    for (code, want) in [
+        ("fn g(f: fn(i32) -> i32) { let h = f; } fn main() { g(inc); }", &["`f` is a koto function here, not a value", "in `g<inc>`, used at "][..]),
+        ("fn g(f: fn(i32) -> bool) -> bool { f(1) } fn main() { g(inc); }", &["argument of `g`: expected `fn(i32) -> bool`, found `fn(i32) -> i32`"]),
+        ("fn g(f: fn(i32) -> i32) -> i32 { f(1) } fn main() { let x = inc; }", &["only an `extern fn` can be used as a function pointer"]),
     ] {
         let e = compile_error(&d, &format!("fn inc(x: i32) -> i32 {{ x + 1 }}\n{code}\n"));
         assert!(want.iter().all(|w| e.contains(w)), "{code}: {e}");
