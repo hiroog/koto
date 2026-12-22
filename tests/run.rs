@@ -2958,7 +2958,7 @@ fn main() {
         ("has(\"abc\", 300);", "300 does not fit in u8"),
         ("both(p, p);", "argument of `both`: expected `[T]`, found `*u8`"),
     ] {
-        let e = compile_error(&d, &format!("fn has<T>(s: [T], x: T) {{ }}\nfn both<T>(a: [T], b: [T]) {{ }}\nfn main() {{ let v = [1, 2]; let p = \"abc\"; {line} }}"));
+        let e = compile_error(&d, &format!("fn has<T>(s: [T], x: T) {{ }}\nfn both<T>(a: [T], b: [T]) {{ }}\nfn main() {{ let v = [1i64, 2]; let p = \"abc\"; {line} }}"));
         assert!(e.contains(want), "{line}: {e}");
     }
 }
@@ -3257,6 +3257,9 @@ fn number_type_errors() {
         ("let n = 0;\nb(n);\na(n);", 5, "expected `i64`, found `i32` (the number has the type `i32` because of its use on line 6)"),
         ("let n = 300;\nc(n);", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
         ("let mut n = 0; let x = 1i32; let y = 2i64;\nn += x;\nn += y;", 6, "operands of Add differ: `i32` vs `i64` (use `as` to convert) (the number has the type `i32` because of its use on line 5)"),
+        ("let v = [0; 2];\nlet p = &v[0]; let q: *i32 = p;\nlet r: *i64 = p;", 6, "expected `*i64`, found `*i32` (the number has the type `i32` because of its use on line 5)"),
+        ("for i in 0..300 {\nc(i); }", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
+        ("let v = [0, 1];\nlet n = v[..].len; a(n);", 5, "expected `i32`, found `i64`"),
         ("let n = 0;\nf(n);", 5, "expected `f32`, found `i64`"),
         ("let n = 0i64;\na(n);", 5, "expected `i32`, found `i64`"),
         ("let n = 'a';\na(n);", 5, "expected `i32`, found `u8`"),

@@ -54,6 +54,8 @@ impl Later {
 fn other_number(have: &Ty, want: &Ty) -> Option<Ty> {
     match (have, want) {
         (h, w) if h != w && (h.is_int() && w.is_int() || h.is_float() && w.is_float()) => Some(w.clone()),
+        (Ty::Ptr(h), Ty::Ptr(w)) | (Ty::Slice(h), Ty::Slice(w)) => other_number(h, w),
+        (Ty::Array(h, n), Ty::Array(w, m)) if n == m => other_number(h, w),
         _ => None,
     }
 }
@@ -62,6 +64,9 @@ fn other_number(have: &Ty, want: &Ty) -> Option<Ty> {
 fn with_number(t: &Ty, number: &Ty) -> Option<Ty> {
     match t {
         Ty::I64 | Ty::F64 => Some(number.clone()),
+        Ty::Ptr(t) => Some(Ty::Ptr(Box::new(with_number(t, number)?))),
+        Ty::Slice(t) => Some(Ty::Slice(Box::new(with_number(t, number)?))),
+        Ty::Array(t, n) => Some(Ty::Array(Box::new(with_number(t, number)?), *n)),
         _ => None,
     }
 }
@@ -90,7 +95,7 @@ impl FnCx<'_, '_> {
         if *seen == Ty::Never {
             *seen = ty.clone();
         }
-        (self.later.given.contains_key(&k) || with_number(ty, ty).is_some()).then_some(k)
+        (self.later.given.contains_key(&k) || with_number(ty, &Ty::I64).is_some()).then_some(k)
     }
 
     // an error in the first value of a variable whose type is `known` from a later use
@@ -103,16 +108,13 @@ impl FnCx<'_, '_> {
 
     // Is the type of `e` that of an open number, and nothing else? (A number that has got its type
     // in an earlier round counts as well: see `need`.)
-    fn number_of(&self, e: &Expr) -> Option<u32> {
-        // both have the same type: neither may have one of its own
-        let all = |xs: &[&Expr]| {
-            let ks: Vec<Option<u32>> = xs.iter().map(|x| self.number_of(x)).collect();
-            let open = xs.iter().zip(&ks).all(|(x, k)| k.is_some() || self.flexible(x));
-            ks.into_iter().flatten().next().filter(|_| open)
-        };
+    pub(super) fn number_of(&self, e: &Expr) -> Option<u32> {
+        let all = |xs: &[&Expr]| self.number_of_all(xs);
         match &e.kind {
             ExprKind::Var(n) => self.lookup(n)?.number,
-            ExprKind::Unary(_, x) => self.number_of(x),
+            ExprKind::Unary(_, x) | ExprKind::AddrOf(x) | ExprKind::Index(x, _) | ExprKind::SliceOf(x, ..) | ExprKind::ArrayRepeat(x, _) => self.number_of(x),
+            ExprKind::Field(x, f) if f == "ptr" => self.number_of(x), // (a struct is not a number)
+            ExprKind::ArrayLit(xs) => all(&xs.iter().collect::<Vec<_>>()),
             ExprKind::Binary(op, l, r) => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => None,
                 _ => all(&[l, r]),
@@ -126,6 +128,19 @@ impl FnCx<'_, '_> {
             },
             _ => None,
         }
+    }
+
+    // The same for several that have one type: none of them may have a type of its own.
+    pub(super) fn number_of_all(&self, xs: &[&Expr]) -> Option<u32> {
+        let mut first = None;
+        for x in xs {
+            let k = self.number_of(x);
+            if k.is_none() && !self.flexible(x) {
+                return None;
+            }
+            first = first.or(k);
+        }
+        first
     }
 
     // `e` has the type `have`, and `want` is needed at `at`: is that because of an open number in

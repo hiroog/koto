@@ -57,6 +57,37 @@ fn numbers() {
     print("{} {}", big, a[last]);                                //= 3000000000 9
 }
 
+fn add(p: *i32, x: i32) { p[0] += x; }
+fn first(s: [u8]) -> u8 { s[0] }
+fn whole(a: [i32; 2]) -> i32 { a[0] * a[1] }
+
+struct Cell { x: i32, y: u8 }
+
+// in an array it is the type of the elements; in a `for` over numbers, that of the number
+fn arrays() {
+    let mut a = [0; 3];                         // `[i32; 3]`: `add` takes a `*i32`
+    let mut n = 0;
+    for i in 0..3 { add(&a[i], 5); add(&n, i); }    // `i` is an `i32` as well
+    print("{} {}", sum(a[..]), n);              //= 15 3
+    let bytes = [7, 8];                         // `[u8; 2]`
+    let part = bytes[1..];
+    print("{} {}", first(bytes[..]), first(part));  //= 7 8
+    let mut grid = [[1, 2], [3, 4]];
+    let two = 2i32;
+    grid[1][0] = two;                           // one element decides for all
+    print("{} {}", whole(grid[0]), whole(grid[1])); //= 2 8
+    let mut cells = [Cell { x: 0, y: 0 }; 7];
+    for i in 0..7 { cells[i].x = i % 5; }
+    for mut c in cells, i in 0.., k in 3.. { c.y = i; c.x += k; }
+    print("{} {}", cells[6].x, cells[6].y);     //= 10 6
+    let mut t = 0;
+    for x in [10, 20, 30], y in a { t += x * y; }
+    print("{}", t);                             //= 300
+    let from = 1;
+    for i in from..two { print("{}", whole([from, i])); }   //= 1
+}
+
 fn main() {
     numbers();
+    arrays();
 }

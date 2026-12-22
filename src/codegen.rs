@@ -2435,7 +2435,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 // for i in a..b  ==  let i = a; let end = b; while i < end { body; i += 1 }
                 // `0..n`: an untyped literal start takes the type of the end (a literal has
                 // no side effects, so evaluating the end first changes nothing)
-                let (s, e) = if Self::is_untyped_literal(start) && !Self::is_untyped_literal(end) {
+                let (number, known) = if self.flexible(end) { self.open_number(start) } else { (self.number_of_all(&[start, end]), None) };
+                let (s, e) = if let Some(t) = &known {
+                    let s = self.expr(start, Some(t)).map_err(|e| self.first_value_error(e, number, &known))?;
+                    (s, self.expr(end, Some(t)).map_err(|e| self.first_value_error(e, number, &known))?)
+                } else if Self::is_untyped_literal(start) && !Self::is_untyped_literal(end) {
                     let e = self.expr(end, None)?;
                     if self.term {
                         return Ok(());
@@ -2448,7 +2452,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     if self.term {
                         return Ok(());
                     }
-                    let e = self.expr(end, Some(&s.ty))?;
+                    let e = self.expr_like(end, &s.ty, start)?;
                     (s, e)
                 };
                 if self.term {
@@ -2459,11 +2463,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 self.expect_ty(end.pos, &s.ty, &e.ty, "range end")?;
                 let ity = s.ty.clone();
+                let number = self.opened(number, &ity);
                 let iv = self.b.declare_var(Types::scalar_ir(&ity).unwrap());
                 self.b.def_var(iv, s.vals[0]);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
                 self.count(&[iv], cc, e.vals[0], body, |_| {
-                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, number: None })])
+                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, number })])
                 })?;
             }
             Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
@@ -2544,7 +2549,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let mut counters = vec![k];
         for it in items {
             if it.number {
-                let v = self.expr(&it.over, None)?;
+                let (number, known) = self.open_number(&it.over);
+                let v = self.expr(&it.over, known.as_ref()).map_err(|e| self.first_value_error(e, number, &known))?;
                 if self.term {
                     return Ok(());
                 }
@@ -2557,11 +2563,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     self.b.def_var(var, v.vals[0]);
                     counters.push(var);
                 }
-                over.push(Err((v.ty, var, from_zero)));
+                let number = self.opened(number, &v.ty);
+                over.push((Err((v.ty, var, from_zero)), number));
                 continue;
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
-            let Some(e) = self.elements(base, true, true, None, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
+            let (number, known) = self.open_number(base);
+            let e = self.elements(base, true, true, known.as_ref(), "a `for` goes over arrays, slices and ranges (`a..b`)").map_err(|e| self.first_value_error(e, number, &known))?;
+            let Some(e) = e else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
             if let (true, Some(name)) = (it.mutable, &e.ro) {
                 return err(it.pos, format!("`{}` cannot be `mut`: declare `{name}` with `{}`", it.name, self.how_mutable(name)));
@@ -2582,14 +2591,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Some((first, _)) if first.is_some() && e.n.is_some() => {}
                 Some((_, first)) => self.check_lengths(first, len, base.pos),
             }
-            over.push(Ok(e));
+            let number = self.opened(number, &e.elem);
+            over.push((Ok(e), number));
         }
         let zero = self.b.ins().iconst(types::I64, 0);
         self.b.def_var(k, zero);
         self.count(&counters, IntCC::SignedLessThan, count.unwrap().1, body, |s| {
             let k = s.b.use_var(k);
             let mut names = HashMap::new();
-            for (it, e) in items.iter().zip(over) {
+            for (it, (e, number)) in items.iter().zip(over) {
                 let local = match e {
                     Err((ty, var, from_zero)) => {
                         // `0..` is the loop's own counter, or its low bits: no second one to keep
@@ -2598,7 +2608,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                             let i = if t == types::I64 { k } else { s.b.ins().ireduce(t, k) };
                             s.b.def_var(var, i);
                         }
-                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None, number: None }
+                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None, number }
                     }
                     Ok(e) => {
                         let (size, _) = s.types.size_align(&e.elem);
@@ -2607,7 +2617,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         if e.off != 0 {
                             addr = s.b.ins().iadd_imm_s(addr, e.off as i64);
                         }
-                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None, number: None }
+                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None, number }
                     }
                 };
                 names.insert(it.name.clone(), local);
@@ -3277,7 +3287,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let mut et = want.or_else(|| elems[1..].iter().find(|x| !self.flexible(x)).and_then(|x| self.type_from(&elems[0], x)));
                 let mut vals = Vec::new();
                 for x in elems {
-                    let v = val!(self, x, et.as_ref());
+                    let v = match &et {
+                        Some(t) => self.expr_like(x, t, &elems[0])?,
+                        None => self.expr(x, None)?,
+                    };
+                    if self.term {
+                        return Ok(V::never());
+                    }
                     match &et {
                         Some(t) => self.expect_ty(x.pos, t, &v.ty, "array element")?,
                         None => et = Some(v.ty.clone()),
