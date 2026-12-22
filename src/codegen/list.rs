@@ -350,6 +350,12 @@ impl FnCx<'_, '_> {
         Ok(self.b.block_params(done)[0])
     }
 
+    // `a < b` for text: by the bytes, by one call of the runtime
+    pub(super) fn text_order(&mut self, cc: IntCC, a: &V, b: &V) -> Value {
+        let order = self.call_runtime("koto_order", &[a.vals[0], a.vals[1], b.vals[0], b.vals[1]], &[types::I64]).unwrap();
+        self.b.ins().icmp_imm_s(cc, order, 0)
+    }
+
     // `s == "text"`
     pub(super) fn is_text(&mut self, s: &V, text: &[u8]) -> Value {
         let same = self.b.ins().icmp_imm_s(IntCC::Equal, s.vals[1], text.len() as i64);

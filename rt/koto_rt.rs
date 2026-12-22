@@ -460,6 +460,37 @@ pub unsafe extern "C" fn koto_same(a: *const u8, b: *const u8, n: i64) -> bool {
     }
 }
 
+// Which text comes first, by its bytes; one that the other starts with is before it.
+// Below 0: `a`, 0: they are the same, above 0: `b`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_order(a: *const u8, a_len: i64, b: *const u8, b_len: i64) -> i64 {
+    let n = a_len.min(b_len).max(0) as usize;
+    unsafe {
+        // as numbers whose highest byte is the first one
+        let eight = |p: *const u8, k: usize| u64::from_be(p.add(k).cast::<u64>().read_unaligned());
+        let four = |p: *const u8, k: usize| u32::from_be(p.add(k).cast::<u32>().read_unaligned()) as u64;
+        let one = |p: *const u8, k: usize| *p.add(k) as u64;
+        // the last piece may overlap the one before it: those bytes are the same in both
+        let (x, y) = if n >= 8 {
+            let mut k = 0;
+            while k + 8 < n && eight(a, k) == eight(b, k) {
+                k += 8;
+            }
+            let k = k.min(n - 8);
+            (eight(a, k), eight(b, k))
+        } else if n >= 4 {
+            let all = |p| four(p, 0) << 32 | four(p, n - 4);
+            (all(a), all(b))
+        } else if n > 0 {
+            let all = |p| one(p, 0) << 16 | one(p, n / 2) << 8 | one(p, n - 1);
+            (all(a), all(b))
+        } else {
+            (0, 0)
+        };
+        if x != y { if x < y { -1 } else { 1 } } else { a_len - b_len }
+    }
+}
+
 static CLOCK_START: AtomicI64 = AtomicI64::new(0);
 
 // seconds since the first call

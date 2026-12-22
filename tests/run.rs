@@ -982,7 +982,7 @@ fn vec_and_text_errors() {
         ("if v == v {}", "Eq is not defined for `Vec<i32>` (write a function)"),
         ("if p == \"a\" {}", "this would compare addresses, not text: compare a `[u8]` (`p[0..n] == \"..\"`)"),
         ("let a = [1.5]; if a[..] == a[..] {}", "slices of `f64` cannot be compared with `==` (write a function)"),
-        ("if s < s {}", "Lt is not defined for `[u8]` (write a function)"),
+        ("if v < v {}", "Lt is not defined for `Vec<i32>` (write a function)"),
         ("match s { \"a\" => {} }", "a `match` on `[u8]` needs an arm `_ => ..` for all other values"),
         ("match s { \"a\" => {} \"a\" => {} _ => {} }", "never reached: the patterns above take all of its values"),
         ("match s { 3 => {} _ => {} }", "a pattern cannot compare a `[u8]`: give it a name, and look at it in the arm"),
@@ -1893,6 +1893,64 @@ fn append_format() {
         ("let w = v; w.format(\"a\");", "`w`"),
     ] {
         let e = compile_error(&d, &format!("fn main() {{ let mut v: Vec<u8> = Vec::new(); {code} }}\n"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
+// `<`, `<=`, `>`, `>=` of `[u8]`: by the bytes, and a text before those that start with it
+const TEXT_ORDER: &str = r#"
+struct W { t: [u8], n: i64 }
+inline fn least<T>(a: T, b: T) -> T { if b < a { b } else { a } }
+fn order(a: [u8], b: [u8]) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+fn main() {
+    let list: [[u8]; 14] = ["", "\0", "\0\0", "a", "aa", "ab", "abc", "abcd", "abcdefgh", "abcdefghi", "abcdefgi", "b", "z", "あ"];
+    let mut wrong = 0;
+    for a in list, i in 0.. {
+        for b in list, k in 0.. {
+            if (a < b) != (i < k) || (a <= b) != (i <= k) || (a > b) != (i > k) || (a >= b) != (i >= k) { wrong += 1; print("{} {}", i, k); }
+        }
+    }
+    print("{} wrong", wrong);
+    let w = W { t: "let", n: 1 };
+    print("{} {}", w.t < "lex", "lex" <= w.t);
+    print(least(w.t, "if"));
+    // every length and every place of the difference, with nothing readable assumed around the texts
+    let mut r = 1u32;
+    let x = alloc::<u8>(40)[0..40];
+    let y = alloc::<u8>(40)[0..40];
+    wrong = 0;
+    for _ in 0..20000 {
+        for i in 0..40 { r = r * 1664525 + 1013904223; x[i] = (r >> 24) as u8; y[i] = x[i]; }
+        r = r * 1664525 + 1013904223;
+        let n = (r >> 8) as i64 % 41;
+        let m = (r >> 16) as i64 % 41;
+        y[(r >> 20) as i64 % 40] = (r >> 5) as u8;
+        let mut want = 0;
+        for i in 0..min(n, m) { if x[i] != y[i] { want = if x[i] < y[i] { -1 } else { 1 }; break; } }
+        if want == 0 && n != m { want = if n < m { -1 } else { 1 }; }
+        if order(x[..n], y[..m]) != want { wrong += 1; }
+    }
+    print("{} wrong", wrong);
+}
+"#;
+
+#[test]
+fn text_order() {
+    let d = dir("text_order");
+    let src = source(&d, "order.k", TEXT_ORDER);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("0 wrong\n1 0\nif\n0 wrong\n".into(), String::new()));
+        }
+    }
+    for (code, want) in [
+        ("let p: *u8 = \"a\"; print(p < \"b\");", "this would compare addresses, not text: compare a `[u8]` (`p[0..n] < \"..\"`)"),
+        ("print(\"a\" >= \"b\");", "this would compare addresses, not text"),
+        ("let a = [1i32]; print(a[..] < a[..]);", "Lt is not defined for `[i32]` (write a function)"),
+        ("let a = [1i32]; print(a[..] < \"a\");", "operands of Lt differ: `[i32]` vs `*u8`"),
+        ("let a: [u8] = \"a\"; print(a > 1);", "operands of Gt differ"),
+    ] {
+        let e = compile_error(&d, &format!("fn main() {{ {code} }}\n"));
         assert!(e.contains(want), "{code}: {e}");
     }
 }

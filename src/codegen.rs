@@ -1177,6 +1177,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_append_format", crate::rt::koto_append_format as *const u8);
     jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
+    jb.symbol("koto_order", crate::rt::koto_order as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
     jb.symbol("koto_args", crate::rt::koto_args as *const u8);
     if opts.debug {
@@ -3448,6 +3449,23 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 _ => {}
             }
         }
+        if let (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Some(s)) = (op, match (&l.kind, &r.kind) {
+            (_, ExprKind::Str(_)) => Some(l),
+            (ExprKind::Str(_), _) => Some(r),
+            _ => None,
+        }) {
+            match self.type_of(s) {
+                Some(t @ Ty::Slice(_)) => {
+                    let lv = val!(self, l, Some(&t));
+                    let rv = val!(self, r, Some(&t));
+                    return self.binop_values(op, lv, rv, pos);
+                }
+                Some(Ty::Ptr(e)) if *e == Ty::U8 => {
+                    return err(pos, "this would compare addresses, not text: compare a `[u8]` (`p[0..n] < \"..\"`)");
+                }
+                _ => {}
+            }
+        }
         let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         // in `p + 1` where a `*void` is wanted, p keeps its own type: the 1 is scaled by it
         let exp = exp.filter(|t| !matches!(t, Ty::Ptr(_)));
@@ -3491,6 +3509,17 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let same = self.same_slices(&lv, &rv, pos)?;
             let r = if op == BinOp::Eq { same } else { self.b.ins().bxor_imm_s(same, 1) };
             return Ok(V::one(Ty::Bool, r));
+        }
+        if let (Ty::Slice(e), Some(cc)) = (&lv.ty, match op {
+            BinOp::Lt => Some(IntCC::SignedLessThan),
+            BinOp::Le => Some(IntCC::SignedLessThanOrEqual),
+            BinOp::Gt => Some(IntCC::SignedGreaterThan),
+            BinOp::Ge => Some(IntCC::SignedGreaterThanOrEqual),
+            _ => None,
+        }) {
+            if **e == Ty::U8 {
+                return Ok(V::one(Ty::Bool, self.text_order(cc, &lv, &rv)));
+            }
         }
         let ty = lv.ty;
         let (Some(&a), Some(&b)) = (lv.vals.first(), rv.vals.first()) else {
