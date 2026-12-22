@@ -2018,6 +2018,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 (Ty::Slice(w), Ty::Array(g, _)) if w == g => " (`x[..]` is a slice of the whole array `x`)",
                 (Ty::Slice(w), Ty::Ptr(g)) if w == g => " (`p[0..n]` is a slice of `n` elements)",
                 (Ty::Slice(w), Ty::List(g)) if w == g => " (`v[..]` is a slice of the elements of a `Vec`)",
+                (Ty::Slice(w), Ty::Slice(g)) if matches!(&**g, Ty::List(t) if t == w) => " (of a pointer to a `Vec`, `v[0][a..b]` is a slice of the elements)",
                 (Ty::Ptr(w), Ty::Slice(g)) if w == g => " (`s.ptr` is the pointer in a slice `s`)",
                 (w, g) if self.types.ours(g).is_some_and(|of| of.1[0] == *w) => " (get the value out with `?`, `let .. else` or `match`)",
                 _ => "",
@@ -2528,7 +2529,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 continue;
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
-            let Some(e) = self.elements(base, true, None, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
+            let Some(e) = self.elements(base, true, true, None, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
             if let (true, Some(name)) = (it.mutable, &e.ro) {
                 return err(it.pos, format!("`{}` cannot be `mut`: declare `{name}` with `{}`", it.name, self.how_mutable(name)));
@@ -2754,6 +2755,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.set_srcloc(outer);
     }
 
+    fn has_length(t: &Ty) -> bool {
+        matches!(t, Ty::Array(..) | Ty::Slice(_) | Ty::List(_))
+    }
+
     // `[u8]`, if that is the type of the elements in an array without a name: some are string
     // literals, and nothing else is a `*u8`
     fn texts(&self, xs: &[Expr]) -> Option<Ty> {
@@ -2773,9 +2778,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // The elements that `base` has or points to; None if the code there does not go on.
     // `other` is the error for a value without elements. `unnamed`: an array that is a value is put
     // into memory; its elements are of the type `want`, if that is known. If not, string literals in
-    // it are `[u8]` if nothing else in it is a `*u8`.
-    fn elements(&mut self, base: &Expr, unnamed: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
-        let bp = if Self::is_place(base) {
+    // it are `[u8]` if nothing else in it is a `*u8`. `open`: nothing says where they end, so of a
+    // pointer to something that knows its length, they are the elements of that.
+    fn elements(&mut self, base: &Expr, unnamed: bool, open: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
+        let mut bp = if Self::is_place(base) {
             match self.base_place(base)? {
                 Some(p) => p,
                 None => return Ok(None),
@@ -2793,6 +2799,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             Place::Val(v)
         };
+        if open && matches!(bp.ty(), Ty::Ptr(t) if Self::has_length(t)) {
+            bp = self.follow(bp, base.pos);
+        }
         Ok(Some(match bp.ty().clone() {
             Ty::Array(elem, n) => {
                 if let (true, Place::Val(v)) = (unnamed, &bp) {
@@ -2821,7 +2830,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
         let as_arg = std::mem::take(&mut self.as_arg);
         let want = if let Some(Ty::Slice(t)) = exp { Some(&**t) } else { None };
-        let Some(e) = self.elements(base, as_arg, want, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
+        let Some(e) = self.elements(base, as_arg, to.is_none(), want, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
         let Elements { elem, addr, off, n, len, .. } = e;
         if n.is_none() && len.is_none() && to.is_none() {
             return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
@@ -3530,7 +3539,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::SliceOf(b, ..) if matches!(&b.kind, ExprKind::ArrayLit(xs) if self.texts(xs).is_some()) => {
                 Some(Ty::Slice(Box::new(Ty::Slice(Box::new(Ty::U8)))))
             }
-            ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
+            ExprKind::SliceOf(b, _, to) => match self.type_of(b)? {
+                Ty::Ptr(p) if to.is_none() && Self::has_length(&p) => match *p {
+                    Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
+                    _ => unreachable!("see has_length"),
+                },
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
                 _ => None,
             },
