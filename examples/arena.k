@@ -1,7 +1,7 @@
 // Memory that never moves and is given back all at once, for programs that say `use "arena.k";` (type_names.k, expr_tree.k, names.k).
 //   let mut a = Arena { .. };
-//   defer free_all(&a);
-//   let s = keep(&a, text);        // a copy: good until `free_all`
+//   defer release(&a);
+//   let s = keep(&a, text);        // a copy: good until `release`
 
 extern fn memcpy(to: *void, from: *void, n: i64) -> *void;
 
@@ -11,7 +11,7 @@ struct Arena {
     all: Vec<*u8>,          // every block, also those of a single large thing
 }
 
-fn free_all(a: *Arena) {
+fn release(a: *Arena) {
     for p in a.all { free(p); }
     free(a.all.ptr);
     a[0] = Arena { .. };

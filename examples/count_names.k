@@ -4,32 +4,32 @@
 //   koto examples\count_names.k -- examples\scene.k examples\window.k
 // Without arguments it reads examples\tokens.k (from the directory above `examples`).
 // What follows `//=` on a line is the expected output of that (tests/run.rs checks it, for the JIT and for an exe).
-use "names.k";
-use "koto_lexer.k";
+use "names.k" as names;         // `names::release` and `release`, that of arena.k, are two functions
+use "koto_lexer.k" as lexer;
 use "file.k";
 use "arena.k";
 use "sort.k";
 
-struct Counts { tokens: i64, names: Map<i64>, texts: Arena }       // how often each name occurs
+struct Counts { tokens: i64, names: names::Map<i64>, texts: Arena }       // how often each name occurs
 
 fn count(n: *Counts, source: [u8]) {
-    let mut l = Lexer { text: source.ptr, at: 0 };
+    let mut l = lexer::Lexer { text: source.ptr, at: 0 };
     loop {
-        match next(&l) {
-            Token::End => return,
-            Token::Name(s) => get_or_keep(&n.names, &n.texts, s, 0)[0] += 1,
+        match lexer::next(&l) {
+            lexer::Token::End => return,
+            lexer::Token::Name(s) => names::get_or_keep(&n.names, &n.texts, s, 0)[0] += 1,
             _ => {}
         }
         n.tokens += 1;
     }
 }
 
-inline fn more_often(a: Entry<i64>, b: Entry<i64>) -> bool { a.value > b.value }
-inline fn by_name(a: Entry<i64>, b: Entry<i64>) -> bool { a.key < b.key }
+inline fn more_often(a: names::Entry<i64>, b: names::Entry<i64>) -> bool { a.value > b.value }
+inline fn by_name(a: names::Entry<i64>, b: names::Entry<i64>) -> bool { a.key < b.key }
 
 // the names that occur most often (among equals, the one seen first), and the first ones by the alphabet
 fn show(n: *Counts, lines: i64) {
-    let mut all: Vec<Entry<i64>> = Vec::new();      // a copy: the map finds its entries by their places
+    let mut all: Vec<names::Entry<i64>> = Vec::new();      // a copy: the map finds its entries by their places
     defer free(all.ptr);
     all.append(n.names.all[..]);
     let lines = min(lines, all.len);
@@ -46,7 +46,7 @@ fn show(n: *Counts, lines: i64) {
 fn main() -> i64 {
     // each `defer` stands next to what it gives back; they run at every `return`, the last one first
     let mut n = Counts { .. };
-    defer { release(&n.names); free_all(&n.texts); }
+    defer { names::release(&n.names); release(&n.texts); }
     let mut paths: Vec<[u8]> = Vec::new();
     defer free(paths.ptr);
     paths.append(args());
@@ -60,7 +60,7 @@ fn main() -> i64 {
         free(s.ptr);        // the names are kept, not the file
     }
     print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1400 tokens, 78 different names
-    if let Some(c) = get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 9 times
+    if let Some(c) = names::get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 9 times
     show(&n, 5);
     //=    33 Token
     //=    30 at

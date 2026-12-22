@@ -1,8 +1,8 @@
 // An arena (arena.k) for what is made one by one and is not needed any more all at the same time: here the types
-// of a small compiler, and the text that shows each of them. The memory does not move while more is added, so
-// pointers and slices into it can be kept in tables. Then the names are sorted (sort.k): `<` compares `[u8]`.
+// of a small compiler, and the text that shows each of them. The memory does not move, so pointers and slices into
+// it can be kept in tables. `arena::release` is not the `release` of this file. The names are sorted by sort.k.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
-use "arena.k";
+use "arena.k" as arena;
 use "sort.k";
 
 enum Type {
@@ -28,19 +28,19 @@ fn show(out: *Vec<u8>, t: *Type) {
 }
 
 struct Entry { name: [u8], is: *Type }
-struct Types { memory: Arena, all: Vec<Entry>, text: Vec<u8> }
+struct Types { memory: arena::Arena, all: Vec<Entry>, text: Vec<u8> }
 
 // `text` is used again for each name; the copy of the name stays where it is
 fn add(t: *Types, x: Type) -> *Type {
-    let is = keep_one(&t.memory, x);
+    let is = arena::keep_one(&t.memory, x);
     t.text.len = 0;
     show(&t.text, is);
-    t.all.push(Entry { name: keep(&t.memory, t.text[..]), is: is });
+    t.all.push(Entry { name: arena::keep(&t.memory, t.text[..]), is: is });
     is
 }
 
 fn release(t: *Types) {
-    free_all(&t.memory);
+    arena::release(&t.memory);
     free(t.all.ptr);
     free(t.text.ptr);
 }
@@ -65,7 +65,7 @@ fn main() {
     let byte = add(&t, Type::Name("u8"));
     let text = add(&t, Type::Slice(byte));
     let two = [text, add(&t, Type::Pointer(int))];
-    let map = add(&t, Type::With("Map", keep(&t.memory, two[..])));     // `two` is gone after `main`, the copy is not
+    let map = add(&t, Type::With("Map", arena::keep(&t.memory, two[..])));     // `two` is gone after `main`, the copy is not
     add(&t, Type::Array(map, 4));
     list(t.all[..]);                    //= i64, u8, [u8], *i64, Map<[u8], *i64>, [Map<[u8], *i64>; 4]
     sort(t.all[..], by_name);
@@ -85,6 +85,6 @@ fn main() {
     print("{} wrong", wrong);           //= 0 wrong
 
     // room for values of any type, all zero
-    let numbers = room::<f64>(&t.memory, 100000);
+    let numbers = arena::room::<f64>(&t.memory, 100000);
     print("{} {}", numbers.len, numbers[99999]);        //= 100000 0
 }

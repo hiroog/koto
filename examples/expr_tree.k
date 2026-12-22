@@ -87,7 +87,7 @@ fn parse(nodes: *Arena, text: *u8) -> Result<*Expr, Fault> {
 
 fn simplified(text: *u8) {
     let mut nodes = Arena { .. };
-    defer free_all(&nodes);
+    defer release(&nodes);
     match parse(&nodes, text) {
         Ok(e) => print_tree(simplify(&nodes, e)),
         Err(Fault::NoValue(at)) => print("{}: a value is missing at {}", text, at),
@@ -161,7 +161,7 @@ fn print_tree(e: *Expr) {
 
 fn main() {
     let mut nodes = Arena { .. };
-    defer free_all(&nodes);
+    defer release(&nodes);
     let Ok(e) = parse(&nodes, "2 * (3 + x) - -4 / 8") else { return; };
     print_tree(e);
     //= sub

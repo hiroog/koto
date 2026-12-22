@@ -2220,10 +2220,10 @@ fn main() {
     big[999999] = 1;
     if a.block.ptr != before { bad += 1; }
     print("{} bad, {} empty", bad, room::<i64>(&a, 0).len);
-    free_all(&a);
+    release(&a);
     print("{} blocks", a.all.len);
     print(keep::<u8>(&a, "again"));
-    free_all(&a);
+    release(&a);
     let mut r = 1u32;
     for n in 0..200 {
         let v = alloc::<N>(n)[0..n];
@@ -2240,7 +2240,7 @@ fn main() {
             assert_eq!((text(&o.stdout), text(&o.stderr)), ("0 bad, 0 empty\n0 blocks\nagain\n0 bad\n".into(), String::new()));
         }
     }
-    let src = source(&d, "freed.k", "use \"arena.k\";\nfn main() {\n let mut a = Arena { .. }; let p = keep_one(&a, 5); free_all(&a);\n print(p[0]); }");
+    let src = source(&d, "freed.k", "use \"arena.k\";\nfn main() {\n let mut a = Arena { .. }; let p = keep_one(&a, 5); release(&a);\n print(p[0]); }");
     for o in both_with(&src, &d, &["--debug"]) {
         let e = text(&o.stderr);
         assert!(e.contains("of memory that was freed") && e.contains("freed.k:4"), "{e}");
