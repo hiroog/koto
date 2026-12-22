@@ -412,6 +412,7 @@ impl<'a> FnCx<'a, '_> {
     // compared first (see `decide`), then the names of the arm get their values.
     pub(super) fn match_expr(&mut self, on: &Expr, arms: &[Arm], exp: Option<&Ty>, pos: Pos) -> R<V> {
         let Some(place) = self.matched(on, pos)? else { return Ok(V::never()) };
+        let open = self.open_value(on, &place);
         let pats: Vec<(&Pattern, Pos)> = arms.iter().map(|a| (&a.pat, a.pos)).collect();
         let Ways { blocks, names, mut known } = self.compare(place, &pats, None, pos)?;
 
@@ -421,7 +422,8 @@ impl<'a> FnCx<'a, '_> {
         for (k, arm) in arms.iter().enumerate() {
             self.enter(blocks[k]);
             self.at_line(arm.pos);
-            let names = self.arm_names(&names[k], known[k].take().unwrap(), false)?;
+            let mut names = self.arm_names(&names[k], known[k].take().unwrap(), false)?;
+            self.open_locals(&arm.pat, &open, &mut names);
             self.scopes.push(names);
             let v = self.expr(&arm.body, result.as_ref().or(exp.as_ref()))?;
             self.scopes.pop();
@@ -557,6 +559,7 @@ impl<'a> FnCx<'a, '_> {
             }
         };
         let Some(place) = place else { return Ok(()) };
+        let open = if l.ty.is_none() { self.open_value(&l.init, &place) } else { (Ty::Unit, Open::Firm) };
         let Ways { blocks, names, mut known } = self.compare(place, &[(&l.pat, l.pat_pos)], Some(l.els_pos), l.pos)?;
         self.enter(blocks[1]);
         self.block(&l.els, None)?;
@@ -565,7 +568,8 @@ impl<'a> FnCx<'a, '_> {
         }
         self.enter(blocks[0]);
         self.at_line(l.pos);
-        let names = self.arm_names(&names[0], known[0].take().unwrap(), true)?;
+        let mut names = self.arm_names(&names[0], known[0].take().unwrap(), true)?;
+        self.open_locals(&l.pat, &open, &mut names);
         self.scopes.last_mut().unwrap().extend(names);
         Ok(())
     }

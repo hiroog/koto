@@ -3262,6 +3262,8 @@ fn number_type_errors() {
         ("let v = [0, 1];\nlet n = v[..].len; a(n);", 5, "expected `i32`, found `i64`"),
         ("let v = Some(0);\noa(v);\nob(v);", 6, "expected `Option<i64>`, found `Option<i32>` (the number has the type `i32` because of its use on line 5)"),
         ("let v = P { a: 1, b: 300 };\npc(v);", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
+        ("let v = Some(0);\nif let Some(n) = v { c(n); }\nif let Some(n) = v { b(n); }", 6, "expected `i64`, found `u8` (the number has the type `u8` because of its use on line 5)"),
+        ("let v = P { a: 1, b: 2 };\na(v.a);\na(v.b); c(v.b);", 6, "expected `u8`, found `i32` (the number has the type `i32` because of its use on line 6)"),
         ("let v = Some(0i64);\noa(v);", 5, "expected `Option<i32>`, found `Option<i64>`"),
         ("let v = Some(0.5);\noa(v);", 5, "expected `Option<i32>`, found `Option<f64>`"),
         ("let v = P { a: 1, b: 2i64 };\npc(v);", 5, "expected `P<i32, u8>`, found `P<i64, i64>`"),

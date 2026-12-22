@@ -78,6 +78,24 @@ impl Open {
     }
 }
 
+// what is open in a part of the type `t` of a definition, where `all` is that for its parameters
+fn open_part(t: &TypeAst, params: &[String], all: &[Open]) -> Open {
+    match t {
+        TypeAst::Named(n, _) => params.iter().position(|p| p == n).map_or(Open::Firm, |i| all[i].clone()),
+        TypeAst::Ptr(t) | TypeAst::Slice(t) | TypeAst::List(t) | TypeAst::Array(t, _) => open_part(t, params, all),
+        TypeAst::Of(x) => Open::Args(x.1.iter().map(|t| open_part(t, params, all)).collect()),
+        TypeAst::Fn(..) | TypeAst::Never | TypeAst::Unit => Open::Firm,
+    }
+}
+
+// a name in a pattern
+#[derive(Clone)]
+pub(super) struct Name {
+    name: String,
+    ty: Ty,
+    open: Open,
+}
+
 impl Later {
     // Is there something to lower the function again for?
     pub(super) fn again(&mut self) -> bool {
@@ -199,7 +217,7 @@ impl FnCx<'_, '_> {
 
     // The variable has the type `ty`, which is that of all `values`: what is open in it?
     pub(super) fn opened(&mut self, k: u32, values: &[&Expr], ty: &Ty) -> Open {
-        let mut open = self.open_in(values);
+        let mut open = self.open_in(values, &[]);
         self.name_numbers(k, &mut 0, ty, &mut open);
         let own = open.any(&mut |n| n.0 == k);
         let seen = &mut self.later.seen;
@@ -252,31 +270,56 @@ impl FnCx<'_, '_> {
 
     // What is open in the type of `e`? (A number that has got its type in an earlier round counts
     // as well: see `need`.)
-    fn open(&self, e: &Expr) -> Open {
+    fn open_with(&self, e: &Expr, names: &[Name]) -> Open {
         match &e.kind {
+            ExprKind::Var(n) if names.iter().any(|x| x.name == *n) => names.iter().rfind(|x| x.name == *n).unwrap().open.clone(),
             ExprKind::Var(n) if !self.is_untyped(n) => self.lookup(n).map_or(Open::Firm, |l| l.open.clone()),
-            ExprKind::AddrOf(x) | ExprKind::Index(x, _) | ExprKind::SliceOf(x, ..) => self.open(x).part(),
-            ExprKind::Field(x, f) if f == "ptr" => self.open(x).part(), // (`Args` is no slice)
-            ExprKind::Unary(_, x) | ExprKind::ArrayRepeat(x, _) => self.open(x),
-            ExprKind::ArrayLit(xs) => self.open_in(&xs.iter().collect::<Vec<_>>()),
+            ExprKind::AddrOf(x) | ExprKind::Index(x, _) | ExprKind::SliceOf(x, ..) => self.open_with(x, names).part(),
+            ExprKind::Field(x, f) => match self.open_with(x, names).part() {
+                Open::Firm => Open::Firm,
+                open => self.open_field(x, f, open, names).unwrap_or_default(),
+            },
+            // the value of `Some` or `Ok`
+            ExprKind::Try(x) => match self.open_with(x, names) {
+                Open::Args(all) => all[0].clone().part(),
+                _ => Open::Firm,
+            },
+            ExprKind::Match(on, arms) if !self.flexible(e) => {
+                let (ty, open) = match self.open_with(on, names).part() {
+                    Open::Firm => (Ty::Unit, Open::Firm),
+                    open => (self.type_with(on, names).unwrap_or(Ty::Unit), open),
+                };
+                arms.iter().fold(Open::Free, |o, arm| {
+                    if let Open::Firm = o {
+                        return o;
+                    }
+                    let mut names = names.to_vec();
+                    self.open_names(&arm.pat, &ty, &open, &mut names);
+                    o.and(&self.open_with(&arm.body, &names))
+                })
+            }
+            // leaves, so it has no value
+            ExprKind::Block(b) if b.tail.is_none() && matches!(b.stmts.last(), Some(Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_))) => Open::Free,
+            ExprKind::Unary(_, x) | ExprKind::ArrayRepeat(x, _) => self.open_with(x, names),
+            ExprKind::ArrayLit(xs) => self.open_in(&xs.iter().collect::<Vec<_>>(), names),
             ExprKind::Binary(op, l, r) => match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => Open::Firm,
-                _ => self.open_in(&[l, r]),
+                _ => self.open_in(&[l, r], names),
             },
-            ExprKind::Block(b) if only_tail(b).is_some() => self.open(only_tail(b).unwrap()),
-            ExprKind::If { then, els: Some(els), .. } if only_tail(then).is_some() => self.open_in(&[only_tail(then).unwrap(), els]),
+            ExprKind::Block(b) if only_tail(b).is_some() => self.open_with(only_tail(b).unwrap(), names),
+            ExprKind::If { then, els: Some(els), .. } if only_tail(then).is_some() => self.open_in(&[only_tail(then).unwrap(), els], names),
             ExprKind::Call { name, args, .. } if self.is_builtin(name) => match (name.as_str(), args.as_slice()) {
-                ("sqrt" | "abs" | "floor", [x]) => self.open(x),
-                ("min" | "max", [x, y]) => self.open_in(&[x, y]),
+                ("sqrt" | "abs" | "floor", [x]) => self.open_with(x, names),
+                ("min" | "max", [x, y]) => self.open_in(&[x, y], names),
                 _ if self.flexible(e) => Open::Free,
                 _ => Open::Firm,
             },
             ExprKind::StructLit { name, fields, .. } => match self.types.struct_named(name, None) {
-                Some(Which::Open(g, _)) => self.open_args(g, 0, fields),
+                Some(Which::Open(g, _)) => self.open_args(g, 0, fields, names),
                 _ => Open::Firm,
             },
             ExprKind::Variant(x) => match self.types.variant(&x.ty, &x.name, None, e.pos) {
-                Ok(Which::Open(g, k)) => self.open_args(g, k, &x.fields),
+                Ok(Which::Open(g, k)) => self.open_args(g, k, &x.fields, names),
                 _ => Open::Firm,
             },
             _ if self.flexible(e) => Open::Free,
@@ -285,20 +328,103 @@ impl FnCx<'_, '_> {
     }
 
     // of several that have one type
-    fn open_in(&self, xs: &[&Expr]) -> Open {
-        xs.iter().fold(Open::Free, |o, x| if let Open::Firm = o { o } else { o.and(&self.open(x)) })
+    fn open_in(&self, xs: &[&Expr], names: &[Name]) -> Open {
+        xs.iter().fold(Open::Free, |o, x| if let Open::Firm = o { o } else { o.and(&self.open_with(x, names)) })
     }
 
     // of `Struct { .. }` or `Enum::Variant(..)`, number k of `g`
-    fn open_args(&self, g: usize, k: usize, given: &[(String, Expr)]) -> Open {
+    fn open_args(&self, g: usize, k: usize, given: &[(String, Expr)], names: &[Name]) -> Open {
         let def = &self.types.generics[g];
         let mut out = vec![Open::Free; def.params().len()];
         for (name, e) in given {
             if let Some((_, t)) = def.fields_of(k).iter().find(|f| f.0 == *name) {
-                self.open(e).learn(t, def.params(), &mut out);
+                self.open_with(e, names).learn(t, def.params(), &mut out);
             }
         }
         Open::Args(out.into())
+    }
+
+    // `x.f`, where `open` is what is open in `x`
+    fn open_field(&self, x: &Expr, f: &str, open: Open, names: &[Name]) -> Option<Open> {
+        let ty = match self.type_with(x, names)? {
+            Ty::Ptr(t) => *t,
+            t => t,
+        };
+        match (&ty, &open) {
+            (Ty::Slice(_) | Ty::List(_), _) => (f == "ptr").then_some(open),
+            (Ty::Struct(_), Open::Args(all)) => {
+                let def = &self.types.generics[self.types.args_of(&ty)?.0];
+                let (_, t) = def.fields_of(0).iter().find(|x| x.0 == *f)?;
+                Some(open_part(t, def.params(), all))
+            }
+            _ => None,
+        }
+    }
+
+    // `type_of`, with names that are not in the scopes yet
+    fn type_with(&self, e: &Expr, names: &[Name]) -> Option<Ty> {
+        match &e.kind {
+            _ if names.is_empty() => self.type_of(e),
+            ExprKind::Var(n) => match names.iter().rfind(|x| x.name == *n) {
+                Some(x) => Some(x.ty.clone()),
+                None => self.type_of(e),
+            },
+            _ => None,
+        }
+    }
+
+    // The names in the pattern `p` for a value of the type `ty`, and what is open in their types.
+    pub(super) fn open_names(&self, p: &Pattern, ty: &Ty, open: &Open, out: &mut Vec<Name>) {
+        let ty = match ty {
+            Ty::Ptr(t) if matches!(p, Pattern::Variant(_)) => &**t,
+            t => t,
+        };
+        let known = match (p, open) {
+            (Pattern::Variant(v), Open::Args(all)) => match self.types.variant(&v.ty, &v.name, Some(ty), Pos { line: 1, col: 1, file: 0 }) {
+                Ok(Which::Known(i, k)) => self.types.args_of(ty).map(|of| (v, all, &self.types.generics[of.0], k, &self.types.info(i).variants[k])),
+                _ => None,
+            },
+            _ => None,
+        };
+        match (p, known) {
+            (Pattern::Name(n, _), _) => out.push(Name { name: n.clone(), ty: ty.clone(), open: open.clone() }),
+            (_, Some((v, all, def, k, info))) => {
+                for (name, p, _) in &v.fields {
+                    let declared = def.fields_of(k).iter().find(|f| f.0 == *name);
+                    if let (Some((_, t)), Some(f)) = (declared, info.fields.iter().find(|f| f.name == *name)) {
+                        self.open_names(p, &f.ty, &open_part(t, def.params(), all), out);
+                    }
+                }
+            }
+            // (they hide other names)
+            _ => p.names(&mut |n, _| out.push(Name { name: n.into(), ty: Ty::Unit, open: Open::Firm })),
+        }
+    }
+
+    // the same for the variables that were made for `p`, which was compared with `on`
+    pub(super) fn open_locals(&self, p: &Pattern, on: &(Ty, Open), locals: &mut HashMap<String, Local>) {
+        if let Open::Firm = on.1 {
+            return;
+        }
+        let mut names = Vec::new();
+        self.open_names(p, &on.0, &on.1, &mut names);
+        for n in names {
+            if let Some(l) = locals.get_mut(&n.name) {
+                l.open = n.open;
+            }
+        }
+    }
+
+    // what is open in the value `e` that patterns are compared with, which is at `place`
+    pub(super) fn open_value(&self, e: &Expr, place: &Place) -> (Ty, Open) {
+        match self.open(e).part() {
+            Open::Firm => (Ty::Unit, Open::Firm),
+            open => (place.ty().clone(), open),
+        }
+    }
+
+    fn open(&self, e: &Expr) -> Open {
+        self.open_with(e, &[])
     }
 
     // may the type of `e` still change with how its numbers are used?

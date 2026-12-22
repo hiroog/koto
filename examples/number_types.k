@@ -142,9 +142,43 @@ fn inside() {
     show(swap);                                 //= 3
 }
 
+fn twice_of(x: i32) -> i32 { x * 2 }
+fn small(x: u8) { print("{}", x); }
+enum Shape<T> { Dot, Box { w: T, h: T }, Named(T, [u8]) }
+
+fn double(first: bool) -> Option<i64> {
+    let a = Some(4);
+    let n = a?;                                 // `a?` gives the number in `a`
+    if first { print("{}", twice_of(n)); }
+    Some(5)
+}
+
+// What is taken out of a value decides, too.
+fn taken_out() {
+    let mut t = Two { a: 1, b: 2 };
+    small(t.a);                                 //= 1
+    t.b += 3i32;                                // `Two<u8, i32>`
+    print("{}", twice_of(t.b));                 //= 10
+    let some = Some(6);
+    if let Some(n) = some { print("{}", twice_of(n)); }     //= 12
+    let Some(n) = some else { return; };
+    small(match some { Some(m) => 1, None => 0 });          //= 1
+    print("{}", n);                             //= 6
+    double(true);                               //= 8
+    let box = Shape::Box { w: 3, h: 4 };
+    match box { Shape::Box { w, h } => small(w * h), Shape::Named(x, name) => print(name), Shape::Dot => {} }   //= 12
+    let mut best = Some(0);
+    for i in 0..4 { if let Some(mut b) = best { b += i; } }
+    let sum = match best { Some(b) => b, None => 0 };       // of the type in `best`
+    print("{}", twice_of(sum));                 //= 12
+    let deep = Some(Two { a: Some(9), b: 1 });
+    if let Some(two) = deep { if let Some(x) = two.a { small(x); } }  //= 9
+}
+
 fn main() {
     numbers();
     arrays();
     with_types();
     inside();
+    taken_out();
 }
