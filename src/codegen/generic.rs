@@ -437,7 +437,7 @@ impl<'a> FnCx<'a, '_> {
             let want = types.resolve_in(&p.ty, &known).ok();
             let arg = match self.function_arg(a, Some(&p.ty), &known, want.as_ref())? {
                 Some(g) => g,
-                None => Arg { v: self.expr(a, want.as_ref())?, func: None },
+                None => Arg { v: self.arg(a, want.as_ref())?, func: None },
             };
             let v = &arg.v;
             if self.term {

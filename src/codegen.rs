@@ -1539,6 +1539,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 loops: Vec::new(),
                 defers: Vec::new(),
                 address_only: false,
+                as_arg: false,
                 ret: info.ret.clone(),
                 type_args: &info.type_args,
                 term: false,
@@ -1953,6 +1954,7 @@ struct FnCx<'a, 'f> {
     defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
     ret: Ty,
     type_args: &'a generic::Args, // what the types that are parameters of the function stand for
+    as_arg: bool, // the expression that comes now is an argument, a slice of an array that has no name
     address_only: bool, // the place being evaluated is the operand of `&`: no access, only its address
     term: bool, // current block already ended (return/break/continue)
 }
@@ -2489,7 +2491,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 continue;
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
-            let Some(e) = self.elements(base, true, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
+            let Some(e) = self.elements(base, true, None, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
             if let (true, Some(name)) = (it.mutable, &e.ro) {
                 return err(it.pos, format!("`{}` cannot be `mut`: declare `{name}` with `{}`", it.name, self.how_mutable(name)));
@@ -2712,26 +2714,40 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.set_srcloc(outer);
     }
 
+    // `[u8]`, if that is the type of the elements in an array without a name: some are string
+    // literals, and nothing else is a `*u8`
+    fn texts(&self, xs: &[Expr]) -> Option<Ty> {
+        let text = Ty::Slice(Box::new(Ty::U8));
+        let is_literal = |x: &&Expr| matches!(x.kind, ExprKind::Str(_));
+        let fits = xs.iter().any(|x| is_literal(&x)) && xs.iter().find(|x| !is_literal(x)).is_none_or(|x| self.type_of(x).as_ref() == Some(&text));
+        fits.then_some(text)
+    }
+
+    // An argument. Only here can it be a slice of an array that has no name: that is put into
+    // memory which is there until this function returns.
+    fn arg(&mut self, e: &Expr, want: Option<&Ty>) -> R<V> {
+        self.as_arg = matches!(&e.kind, ExprKind::SliceOf(base, ..) if !Self::is_place(base));
+        self.expr(e, want)
+    }
+
     // The elements that `base` has or points to; None if the code there does not go on.
-    // `other` is the error for a value without elements. `in_for`: an array that is a value is put
-    // into memory, and string literals in it are `[u8]` if nothing else in it is a `*u8`.
-    fn elements(&mut self, base: &Expr, in_for: bool, other: &str) -> R<Option<Elements>> {
+    // `other` is the error for a value without elements. `unnamed`: an array that is a value is put
+    // into memory; its elements are of the type `want`, if that is known. If not, string literals in
+    // it are `[u8]` if nothing else in it is a `*u8`.
+    fn elements(&mut self, base: &Expr, unnamed: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
         let bp = if Self::is_place(base) {
             match self.base_place(base)? {
                 Some(p) => p,
                 None => return Ok(None),
             }
         } else {
-            let texts = match &base.kind {
-                ExprKind::ArrayLit(xs) if in_for => {
-                    let text = Ty::Slice(Box::new(Ty::U8));
-                    let is_literal = |x: &&Expr| matches!(x.kind, ExprKind::Str(_));
-                    let fits = xs.iter().any(|x| is_literal(&x)) && xs.iter().find(|x| !is_literal(x)).is_none_or(|x| self.type_of(x).as_ref() == Some(&text));
-                    fits.then(|| Ty::Array(Box::new(text), xs.len() as u32))
-                }
+            let of = |t: Ty, n: u32| Ty::Array(Box::new(t), n);
+            let want = match &base.kind {
+                ExprKind::ArrayLit(xs) if unnamed => want.cloned().or_else(|| self.texts(xs)).map(|t| of(t, xs.len() as u32)),
+                ExprKind::ArrayRepeat(_, n) if unnamed => want.cloned().zip(self.types.array_len(n, self.type_args).ok()).map(|(t, n)| of(t, n)),
                 _ => None,
             };
-            let v = self.expr(base, texts.as_ref())?;
+            let v = self.expr(base, want.as_ref())?;
             if self.term {
                 return Ok(None);
             }
@@ -2739,12 +2755,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
         };
         Ok(Some(match bp.ty().clone() {
             Ty::Array(elem, n) => {
-                if let (true, Place::Val(v)) = (in_for, &bp) {
+                if let (true, Place::Val(v)) = (unnamed, &bp) {
                     let addr = self.put_in_slot(v.clone());
                     return Ok(Some(Elements { elem: *elem, addr, off: 0, n: Some(n as i64), len: None, ro: None, unnamed: true }));
                 }
                 let Place::Mem { addr, off, ro, .. } = bp else {
-                    return err(base.pos, "cannot take a slice of a temporary array (store it in a variable first)");
+                    return err(base.pos, "cannot take a slice of a temporary array, except as an argument (store it in a variable first)");
                 };
                 Elements { elem: *elem, addr, off, n: Some(n as i64), len: None, ro, unnamed: false }
             }
@@ -2762,8 +2778,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // `x[from..to]`: a slice of an array in memory, of another slice, or of what a pointer
     // points to (which has no end of its own, so `to` must be given).
-    fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, pos: Pos) -> R<V> {
-        let Some(e) = self.elements(base, false, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
+    fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let as_arg = std::mem::take(&mut self.as_arg);
+        let want = if let Some(Ty::Slice(t)) = exp { Some(&**t) } else { None };
+        let Some(e) = self.elements(base, as_arg, want, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
         let Elements { elem, addr, off, n, len, .. } = e;
         if n.is_none() && len.is_none() && to.is_none() {
             return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
@@ -3130,7 +3148,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 None => err(e.pos, "the pointer type of `null` is not known here (write `null as *T`, or give the variable a type)"),
             },
             ExprKind::Var(_) | ExprKind::Index(..) => unreachable!(),
-            ExprKind::SliceOf(base, from, to) => self.slice_of(base, from.as_deref(), to.as_deref(), e.pos),
+            ExprKind::SliceOf(base, from, to) => self.slice_of(base, from.as_deref(), to.as_deref(), exp, e.pos),
             ExprKind::Field(base, fname) => {
                 // field of a non-place value, e.g. `make_vec().x` or `(lp as *CREATESTRUCT).x`
                 let v = val!(self, base, None);
@@ -3469,6 +3487,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(*t),
                 t => t.lane_ty(),
             },
+            ExprKind::SliceOf(b, ..) if matches!(&b.kind, ExprKind::ArrayLit(xs) if self.texts(xs).is_some()) => {
+                Some(Ty::Slice(Box::new(Ty::Slice(Box::new(Ty::U8)))))
+            }
             ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
                 _ => None,
@@ -4003,7 +4024,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             for (a, pty) in args.iter().zip(&f.params) {
                 let arg = match self.function_arg(a, None, &[], Some(pty))? {
                     Some(f) => f,
-                    None => Arg { v: val!(self, a, Some(pty)), func: None },
+                    None => {
+                        let v = self.arg(a, Some(pty))?;
+                        if self.term {
+                            return Ok(V::never());
+                        }
+                        Arg { v, func: None }
+                    }
                 };
                 self.expect_ty(a.pos, pty, &arg.v.ty, &format!("argument of `{name}`"))?;
                 argv.push(arg);

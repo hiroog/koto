@@ -376,7 +376,7 @@ fn for_each_errors() {
         ("for x in a, x in s { }", "`x` is there twice in this `for`"),
         ("for mut x in [s[0], 2] { }", "`x` cannot be `mut`: the array has no name, so nothing could read what is stored in it"),
         ("for x in [1, 2], y in [1, 2, 3] { }", "this `for` goes over 2 elements, but here the length is 3"),
-        ("for x in [1, 2][..] { }", "cannot take a slice of a temporary array (store it in a variable first)"),
+        ("for x in [1, 2][..] { }", "cannot take a slice of a temporary array, except as an argument (store it in a variable first)"),
     ] {
         let e = compile_error(&d, &format!("static table: [i32; 3] = [1, 2, 3];\nstatic mut grid: [[i32; 2]; 2];\nfn main() {{ let a = [1i32, 2, 3, 4]; let s = a[..]; {line} }}"));
         assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
@@ -454,7 +454,7 @@ fn slice_errors() {
         ("take(a[FIVE..]);", "range 5..4 is out of bounds for `[i32; 4]`"),
         ("take(a[..][3..2]);", "range 3..2 is out of bounds"),
         ("take((&a[0])[1..]);", "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)"),
-        ("take([1i32, 2][..]);", "cannot take a slice of a temporary array (store it in a variable first)"),
+        ("let t = [1i32, 2][..];", "cannot take a slice of a temporary array, except as an argument (store it in a variable first)"),
         ("take(7[..]);", "only arrays, slices and pointers have slices, found `i64`"),
         ("take(a[0.5..]);", "the ends of a slice must be integers, found `f64`"),
         ("let mut s = a[..]; s.len = 9;", "cannot assign to a temporary value"),
@@ -3046,4 +3046,64 @@ fn more() {
         let e = compile_error(&d, &format!("use \"arena.k\";\nfn bad(a: *Arena, n: i32) -> [u8] {{ room(a, 3) }}\nfn main() {{ let mut a = Arena {{ .. }}; {line} }}"));
         assert!(e.contains(want), "{line}: {e}");
     }
+}
+
+// `f([a, b][..])`: an argument can be a slice of an array that has no name
+#[test]
+fn slices_of_arrays_without_names() {
+    let d = dir("slices_of_arrays_without_names");
+    let src = source(&d, "uses.k", r#"
+struct P { a: [i32; 3], n: i64 }
+struct G { t: [u8], k: i32 }
+fn show(l: [[u8]]) -> i64 { for x in l { print(x); } l.len }
+fn sum<T>(l: [T]) -> T { let mut s = l[0]; for x in l[1..] { s += x; } s }
+inline fn twice<T>(l: [T]) -> T { sum(l) + sum(l) }
+inline fn first(l: [i32]) -> i32 { return l[0]; }
+fn has<T>(l: [T], x: T) -> bool { for y in l { if y == x { return true; } } false }
+fn table(k: i32) -> [i32; 4] { [k, k + 1, k + 2, k + 3] }
+fn make() -> P { P { a: [7, 8, 9], n: 1 } }
+fn same<T>(l: [T]) -> [T] { l }
+fn names<T>(l: [T]) -> i64 { size_of::<T>() }
+fn down(n: i32) -> i32 { if n == 0 { 0 } else { sum([n, down(n - 1)][..]) } }
+fn total(l: [G]) -> i64 { let mut n = 0; for g in l { n += g.t.len + g.k as i64; } n }
+fn next(n: *i32) -> i32 { n[0] += 1; n[0] }
+fn main() {
+    let w: [u8] = "word"; let p = "ptr";
+    print(show(["a", w][..])); print(show(["x", "y", "z"][1..]));
+    let x = 2.5f32;
+    print("{} {} {}", sum([1, 2, 3][..]), sum([1.0, x][..]), twice([1.5, 2.0][..]));
+    print("{} {}", first([4, 5][..]), first([4, 5][1..]));
+    print("{} {}", has([1, 2, 3][..], 3u8), has(["a", "b"][..], "b"));
+    print("{} {} {}", sum(table(3)[..]), sum(table(3)[1..3]), sum(make().a[..]));
+    print("{} {} {}", names(["a", p][..]), names(["a", "b"][..]), sum([5i16; 4][..]));
+    print("{} {}", first([0; 3][..]), down(10));
+    print(total([G { t: "ab", k: 1 }, G { t: "c", k: 2 }][..]));
+    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    v.append(['a', 'b', 'c'][..]); v.append([100, 101][1..]); print(v[..]);
+    let mut t = 0;
+    for i in 0..1000 { let s = same([i, i * 2][..]); t += s[0] + s[1]; }
+    print(t);
+    let mut n = 0i32;
+    let a = same([next(&n), next(&n)][..]); let b = same([next(&n), next(&n)][..]);
+    print("{} {} {} {}", a[0], a[1], b[0], b[1]);
+}
+"#);
+    let want = "a\nword\n2\ny\nz\n2\n6 3.5 7\n4 5\n1 1\n18 9 24\n8 16 20\n0 55\n6\nabce\n1498500\n1 2 3 4\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout).as_str(), text(&o.stderr).as_str()), (want, ""));
+        }
+    }
+    let temporary = "cannot take a slice of a temporary array, except as an argument (store it in a variable first)";
+    for (line, want) in [
+        ("let s = [1, 2][..];", temporary),
+        ("f(if true { [1, 2][..] } else { [3][..] });", temporary),
+        ("f([1, 2.5][..]);", "array element: expected `i32`, found `f64`"),
+        ("f([1, 2][1..3]);", "range 1..3 is out of bounds for `[i32; 2]`"),
+    ] {
+        let e = compile_error(&d, &format!("fn f(l: [i32]) {{ }}\nfn main() {{ {line} }}"));
+        assert!(e.contains(want), "{line}: {e}");
+    }
+    let e = compile_error(&d, "fn f() -> [i32] { return [1, 2][..]; }\nfn main() { f(); }");
+    assert!(e.contains(temporary), "{e}");
 }

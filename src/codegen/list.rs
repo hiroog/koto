@@ -125,7 +125,10 @@ impl FnCx<'_, '_> {
             Some(_) => None,
             None => {
                 let want = Ty::Slice(Box::new(elem));
-                let v = val!(self, s, Some(&want));
+                let v = self.arg(s, Some(&want))?;
+                if self.term {
+                    return Ok(V::never());
+                }
                 self.expect_ty(s.pos, &want, &v.ty, "argument of `append`")?;
                 Some((v.vals[0], v.vals[1]))
             }
