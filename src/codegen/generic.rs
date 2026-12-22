@@ -335,10 +335,24 @@ impl Types {
     // `e` is the value for a field of the type `t`
     fn learn_from(&self, t: &TypeAst, e: &Expr, type_of: impl Fn(&Expr) -> Option<Ty>, args: &mut Args) {
         if self.resolve_in(t, args).is_err() {
-            if let Some(got) = type_of(e) {
+            // by itself a string literal is a `*u8`, but for a `[T]` it can only be a `[u8]`
+            let text = matches!(t, TypeAst::Slice(_)) && gives_text(e);
+            if let Some(got) = if text { Some(Ty::Slice(Box::new(Ty::U8))) } else { type_of(e) } {
                 self.learn(t, &got, args);
             }
         }
+    }
+}
+
+// Is `e` a string literal, or one of its results?
+fn gives_text(e: &Expr) -> bool {
+    let tail = |b: &Block| b.tail.as_deref().is_some_and(gives_text);
+    match &e.kind {
+        ExprKind::Str(_) => true,
+        ExprKind::Block(b) => tail(b),
+        ExprKind::If { then, els, .. } => tail(then) || els.as_deref().is_some_and(gives_text),
+        ExprKind::Match(_, arms) => arms.iter().any(|a| gives_text(&a.body)),
+        _ => false,
     }
 }
 
@@ -615,7 +629,7 @@ impl<'a> FnCx<'a, '_> {
             }
         }
         let mut args = unknown(def.params());
-        if list.len() > 1 {
+        if list.len() > 1 || list.iter().any(|x| gives_text(x.1)) {
             for &(t, e) in list.iter().filter(|x| !self.flexible(x.1)) {
                 types.learn_from(t, e, |e| self.type_of(e), &mut args);
             }

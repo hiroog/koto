@@ -2916,3 +2916,49 @@ fn defer_errors() {
         assert!(e.trim_end().ends_with(&format!("error: {want}")), "{code}\n{e}");
     }
 }
+
+// a string literal for `[T]`: `T` is `u8`
+#[test]
+fn text_tells_the_type() {
+    let d = dir("text_tells_the_type");
+    std::fs::copy(example("arena.k"), d.join("arena.k")).unwrap();
+    let src = source(&d, "uses.k", r#"
+use "arena.k";
+struct Span<T> { s: [T], n: i64 }
+struct One<T> { s: [T] }
+enum E<T> { A([T]), B }
+fn has<T>(s: [T], x: T) -> bool { for y in s { if y == x { return true; } } false }
+fn count<T>(x: T, s: [T]) -> i64 { let mut n = 0; for y in s { if y == x { n += 1; } } n }
+inline fn len<T>(s: [T]) -> i64 { s.len }
+fn both<T>(a: [T], b: [T]) -> i64 { a.len + b.len }
+fn ptr<T>(x: T) -> i64 { size_of::<T>() }
+fn main() {
+    let mut a = Arena { .. }; defer release(&a);
+    let s = keep(&a, "abc"); print(s);
+    let t: [u8] = "whole";
+    for b in [true, false] { print(keep(&a, if b { "yes" } else { t })); print(keep(&a, if b { t } else { "no" })); }
+    print(keep(&a, match s.len { 3 => "three", _ => { let q = 1; "other" } }));
+    print(has("abc", 98)); print(has("abc", 'x')); print(count('a', "banana")); print(count(97, "banana"));
+    print(len("hello")); print(both("ab", s)); print(both(s, "")); print(ptr("abc"));
+    let x = Span { s: "span", n: 3 }; print(x.s);
+    let y = One { s: "one" }; print(y.s);
+    if let E::A(z) = E::A("enum") { print(z); }
+    print(keep_one(&a, "ptr")[0]);
+    print(keep::<u8>(&a, "old"));
+}
+"#);
+    let want = "abc yes whole whole no three 1 0 3 3 5 5 3 8 span one enum ptr old";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "), want, "{}", text(&o.stderr));
+        }
+    }
+    for (line, want) in [
+        ("both(\"ab\", v[..]);", "argument of `both`: expected `[u8]`, found `[i64]`"),
+        ("has(\"abc\", 300);", "300 does not fit in u8"),
+        ("both(p, p);", "argument of `both`: expected `[T]`, found `*u8`"),
+    ] {
+        let e = compile_error(&d, &format!("fn has<T>(s: [T], x: T) {{ }}\nfn both<T>(a: [T], b: [T]) {{ }}\nfn main() {{ let v = [1, 2]; let p = \"abc\"; {line} }}"));
+        assert!(e.contains(want), "{line}: {e}");
+    }
+}
