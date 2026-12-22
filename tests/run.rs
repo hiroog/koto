@@ -1324,6 +1324,90 @@ fn main() {
     assert!(e.contains("back.k:1:20: error: `mine` is in ") && e.contains("which this file does not `use`"), "{e}");
 }
 
+// `use .. as`: `file::name` wherever a name can be
+#[test]
+fn files_with_names() {
+    let d = dir("files_with_names");
+    source(&d, "shapes.k", r#"
+struct Point { x: i64, y: i64 }
+struct Pair<T> { a: T, b: T }
+enum Shape<T> { Dot(T), Line { from: T, to: T }, Nothing }
+type Number = i64;
+const SIZE: i64 = 3;
+const PLUS = '+';
+static mut calls: i64 = 0;
+static table: [i64; 3] = [5, 6, 7];
+extern fn twice(x: i64) -> i64 { x * 2 }
+extern fn labs(x: i32) -> i32;
+fn count(x: i64) -> i64 { calls += 1; x + 100 }
+fn swap<T>(p: Pair<T>) -> Pair<T> { Pair { a: p.b, b: p.a } }
+fn min(a: i64, b: i64) -> i64 { -1 }
+inline fn less<T>(a: T, b: T) -> bool { a < b }
+fn best<T>(a: T, b: T, first: fn(T, T) -> bool) -> T { if first(a, b) { a } else { b } }
+"#);
+    let src = source(&d, "t.k", r#"
+use "shapes.k" as s;
+struct Point { p: s::Point, more: [s::Number; s::SIZE] }
+enum Shape { Mine(s::Shape<i64>) }
+const TWO: s::Number = s::SIZE - 1;
+static f: fn(i64) -> i64 = s::twice;
+fn count(x: i64) -> i64 { x + 1 }
+fn less(a: i64, b: i64) -> bool { a > b }
+fn sign(c: u8) -> i64 { match c { s::PLUS => 1, '-' => 2, _ => 3 } }
+fn size(o: Option<i64>) -> i64 { match o { Some(s::SIZE) => 1, Some(n) => n, None => 0 } }
+fn length(x: *Shape) -> i64 {
+    match x {
+        Shape::Mine(s::Shape::Dot(_)) => 0,
+        Shape::Mine(s::Shape::Line { from, to }) => to - from,
+        Shape::Mine(s::Shape::Nothing) => -1,
+    }
+}
+fn main() {
+    let p = Point { p: s::Point { x: 1, y: 2 }, more: [1, 2, 3] };
+    print("{} {} {}", p.p.y, p.more[s::SIZE - 1], TWO);
+    print("{} {} {} {}", sign('+'), sign('-'), size(Some(3)), size(Some(8)));
+    let x = Shape::Mine(s::Shape::Line { from: 3, to: 9 }); print(length(&x));
+    let y = Shape::Mine(s::Shape::Nothing); print(length(&y));
+    let q = s::swap::<i64>(s::Pair { a: 1, b: 2 }); print("{} {}", q.a, q.b);
+    let count = s::count(count(1)); print(count); print(s::count(count)); print(count(count));
+    s::calls += 10; print(s::calls); print(s::table[1]);
+    print("{} {} {}", f(4), s::labs(-5), min(3, 4) + s::min(3, 4));
+    print("{} {}", s::best(3, 4, less), s::best(3, 4, s::less));
+    let s = 7; print(s + s::SIZE); print(s as s::Number < 8); print(size_of::<s::Pair<i32>>());
+    let v = alloc::<s::Pair<u8>>(2); v[1].b = 9; print(v[1].b); let w = v as *s::Pair<u8>; print(w[1].b); free(v);
+}
+"#);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("2 3 2\n1 2 1 8\n6\n-1\n2 1\n102\n202\n103\n12\n6\n8 5 2\n4 3\n10\n1\n8\n9\n9\n".into(), String::new()));
+        }
+    }
+    for (code, want) in [
+        ("fn main() { count(1); }", "error.k:2:13: error: unknown name `count`: write `s::count`"),
+        ("fn main() { s::nothing(1); }", "error.k:2:13: error: there is no function, constant or static `nothing` in "),
+        ("fn f(x: s::Nothing) {} fn main() {}", "there is no type `Nothing` in "),
+        ("fn s::f() {} fn main() {}", "expected a name without a file, found `s::f`"),
+        ("fn main() { let s::x = 1; }", "expected a name without a file, found `s::x`"),
+        ("fn f(o: Option<i64>) { match o { Some(s::count) => {}, _ => {} } } fn main() {}", "`s::count` is not a constant"),
+        ("struct s { x: i32 } fn main() {}", "`s` is also the name of a file here"),
+        ("use \"t.k\" as s; fn main() {}", "two files are called `s` here"),
+        ("use \"t.k\" as min; fn main() {}", "`min` is there in every program"),
+    ] {
+        let e = compile_error(&d, &format!("use \"shapes.k\" as s;\n{code}"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+    // a file can be used both ways, and by itself
+    numbers("own_name", "use \"t.k\" as me; fn f() -> i64 { 4 } fn main() { let f = 1; print(f + me::f()); }", "5");
+    // headers too
+    source(&d, "test.h", "#include <stdlib.h>\n#define LIMIT 12\n");
+    let src = source(&d, "bound.k", "use \"decls.k\" as c from \"test.h\";\nfn labs(x: i32) -> i32 { c::labs(x) + c::LIMIT }\nfn main() { print(labs(-3)); let atoi = c::atoi(\"5\"); print(match atoi { c::RAND_MAX => 0, _ => atoi }); }\n");
+    let o = output(command(Path::new(KOTO)).arg("bind").arg(&src));
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    for o in both(&src, &d) {
+        assert_eq!(text(&o.stdout), "15\n5\n", "{}", text(&o.stderr));
+    }
+}
+
 // `koto bind` also declares what the functions of used files need
 #[test]
 fn bind_for_used_files() {

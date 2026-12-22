@@ -1,5 +1,6 @@
 // Recursive-descent parser: tokens -> AST.
 use crate::ast::*;
+use crate::bind_names::BUILTIN;
 use crate::lexer::{err, CompileError, Pos, Tok};
 use std::rc::Rc;
 
@@ -12,9 +13,34 @@ pub struct Parser {
 
 type R<T> = Result<T, CompileError>;
 
+// With `use "arena.k" as arena;` in the file, `arena::release` is one name from here on, and can
+// be wherever `release` can. Everywhere else `a::b` is a variant of the enum `a`.
+fn join_names(toks: Vec<(Tok, Pos)>) -> Vec<(Tok, Pos)> {
+    let files: Vec<String> = toks.windows(4).filter_map(|w| match (&w[0].0, &w[1].0, &w[2].0, &w[3].0) {
+        (Tok::Ident(w), Tok::Str(_), Tok::As, Tok::Ident(name)) if w == "use" => Some(name.clone()),
+        _ => None,
+    }).collect();
+    if files.is_empty() {
+        return toks;
+    }
+    let mut out: Vec<(Tok, Pos)> = Vec::with_capacity(toks.len());
+    for (t, pos) in toks {
+        if let (Tok::Ident(n), [.., (Tok::Ident(file), _), (Tok::ColonColon, _)]) = (&t, &out[..]) {
+            if files.contains(file) {
+                let name = format!("{file}::{n}");
+                out.pop();
+                out.last_mut().unwrap().0 = Tok::Ident(name);
+                continue;
+            }
+        }
+        out.push((t, pos));
+    }
+    out
+}
+
 impl Parser {
     pub fn new(toks: Vec<(Tok, Pos)>) -> Self {
-        Parser { toks, i: 0, halved: Vec::new(), deferred: None }
+        Parser { toks: join_names(toks), i: 0, halved: Vec::new(), deferred: None }
     }
 
     fn peek(&self) -> &Tok {
@@ -51,6 +77,7 @@ impl Parser {
     }
     fn ident(&mut self) -> R<String> {
         match self.peek().clone() {
+            Tok::Ident(s) if s.contains("::") => err(self.pos(), format!("expected a name without a file, found `{s}`")),
             Tok::Ident(s) => {
                 self.bump();
                 Ok(s)
@@ -84,7 +111,13 @@ impl Parser {
                 Tok::Const => p.consts.push(self.const_def()?),
                 Tok::Static => p.statics.push(self.static_def()?),
                 Tok::Ident(w) if w == "type" => p.types.push(self.type_def()?),
-                Tok::Ident(w) if w == "use" => p.uses.push(self.use_def()?),
+                Tok::Ident(w) if w == "use" => {
+                    let u = self.use_def()?;
+                    if let Some(name) = u.alias.as_ref().filter(|_| p.uses.iter().any(|x| x.alias == u.alias)) {
+                        return err(u.pos, format!("two files are called `{name}` here"));
+                    }
+                    p.uses.push(u);
+                }
                 t => return err(self.pos(), format!("expected `fn`, `struct`, `enum`, `extern`, `const`, `static`, `type` or `use`, found {:?}", t)),
             }
         }
@@ -120,7 +153,13 @@ impl Parser {
             return Ok(TypeAst::Fn(ps, self.ret()?.map(Box::new)));
         }
         let pos = self.pos();
-        let name = self.ident()?;
+        let name = match self.peek().clone() {
+            Tok::Ident(s) => {
+                self.bump(); // also `file::name`
+                s
+            }
+            _ => self.ident()?,
+        };
         if name == "Vec" && self.eat(&Tok::Lt) {
             let elem = self.ty()?;
             self.close_angle()?;
@@ -200,11 +239,20 @@ impl Parser {
         Ok(TypeDef { name, ty, pos })
     }
 
-    // `use "file.k";` or `use "file.k" from "a.h", "b.h";`
+    // `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`
     fn use_def(&mut self) -> R<UseDef> {
         let pos = self.pos();
         self.bump();
         let path = self.file_name()?;
+        let mut alias = None;
+        if self.eat(&Tok::As) {
+            let at = self.pos();
+            let name = self.new_name()?;
+            if name == "Vec" || BUILTIN.contains(&name.as_str()) {
+                return err(at, format!("`{name}` is there in every program and cannot be the name of a file"));
+            }
+            alias = Some(name);
+        }
         let mut headers = Vec::new();
         if matches!(self.peek(), Tok::Ident(w) if w == "from") {
             self.bump();
@@ -214,7 +262,7 @@ impl Parser {
             }
         }
         self.expect(Tok::Semi)?;
-        Ok(UseDef { path, alias: None, headers, pos })
+        Ok(UseDef { path, alias, headers, pos })
     }
 
     fn file_name(&mut self) -> R<String> {

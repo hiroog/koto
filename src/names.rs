@@ -171,7 +171,7 @@ impl Walk<'_> {
         if let Some((file, n)) = name.split_once("::") {
             let Some(l) = links.iter().find(|l| l.alias.as_deref() == Some(file)) else { return Ok(None) };
             if l.file == NOT_READ {
-                return Ok(Some((n, false)));
+                return Ok(Some((name, true))); // as it is (see `Names::want`); it may be a constant
             }
             return match table.get(n).and_then(|list| list.iter().find(|d| d.file == l.file)) {
                 Some(d) => Ok(Some((&d.name, d.constant))),
@@ -318,6 +318,9 @@ impl Walk<'_> {
             Pattern::Any | Pattern::Else => Ok(()),
             Pattern::Name(n, mutable) => {
                 if n.contains("::") {
+                    if self.find(self.values, n, pos)?.is_some_and(|d| !d.1) {
+                        return err(pos, format!("`{n}` is not a constant"));
+                    }
                     return self.rename(self.values, n, pos);
                 }
                 // a constant, or a new name

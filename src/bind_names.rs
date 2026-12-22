@@ -8,6 +8,10 @@ pub const BUILTIN: &[&str] = &[
     "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "args", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
 ];
 
+fn last_part(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
 #[derive(Default)]
 pub struct Names {
     pub declared: HashSet<String>,
@@ -81,8 +85,10 @@ impl Names {
     }
 
     fn want(&mut self, name: &str, pos: Pos) {
-        if !self.declared.contains(name) && !BUILTIN.contains(&name) && self.seen.insert(name.to_string()) {
-            self.wanted.push((name.to_string(), pos));
+        // `file::name`: in the file that is to be written, with a name of its own (see names.rs)
+        let bare = last_part(name);
+        if !self.declared.contains(name) && !BUILTIN.contains(&name) && self.seen.insert(bare.to_string()) {
+            self.wanted.push((bare.to_string(), pos));
         }
     }
 
@@ -162,7 +168,7 @@ impl Names {
         match p {
             Pattern::Any | Pattern::Else => {}
             // a constant of a header, or a new name: told apart by how they are written
-            Pattern::Name(n, false) if !n.contains(|c: char| c.is_ascii_lowercase()) => {
+            Pattern::Name(n, false) if n.contains("::") || !n.contains(|c: char| c.is_ascii_lowercase()) => {
                 self.maybe.insert(n.clone());
                 self.vars.push((n.clone(), pos));
             }
