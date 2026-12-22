@@ -3107,3 +3107,88 @@ fn main() {
     let e = compile_error(&d, "fn f() -> [i32] { return [1, 2][..]; }\nfn main() { f(); }");
     assert!(e.contains(temporary), "{e}");
 }
+
+// `text: Format`: a function that takes a format string and its values
+#[test]
+fn functions_that_take_a_format() {
+    let d = dir("functions_that_take_a_format");
+    std::fs::copy(example("arena.k"), d.join("arena.k")).unwrap();
+    let src = source(&d, "uses.k", r#"
+use "arena.k" as arena;
+extern fn exit(code: i32) -> !;
+struct Log { out: Vec<u8>, n: i64 }
+fn note(l: *Log, text: Format) { l.n += 1; l.out.format("{}: {}\n", l.n, text); }
+fn plain(text: Format) { print(text); }
+fn wrap(depth: i32, text: Format) { if depth == 0 { print("({})", text); } else { wrap(depth - 1, "<{} {}>", depth, text); } }
+fn two(a: i32, text: Format) { print("{} {} {}", text, a, text); }
+inline fn quick(k: i32, text: Format) { if k > 0 { print("quick {}: {}", k, text); } }
+inline fn early(k: i32, text: Format) -> i32 { if k > 0 { plain(text); return k; } plain("none of {}", text); 0 }
+fn pass(text: Format) { quick(1, text); plain(text); note_all(text); }
+fn note_all(text: Format) { print("[{}]", text); }
+fn say<T>(x: T, text: Format) -> T { print("{} = {}", text, x); x }
+inline fn sayi<T>(x: T, text: Format) -> T { print("{} = {}", text, x); x }
+fn made(a: *arena::Arena, text: Format) -> [u8] { format(arena::room, a, text) }
+fn into(b: [u8], text: Format) -> i64 { format(b, text) + format(&b[0], b.len, "{}!", text) }
+fn unused<T>(x: T, text: Format) { print(text); }
+fn next(n: *i32) -> i32 { n[0] += 1; n[0] }
+fn count(v: *Vec<u8>, text: Format) -> i64 { let n = v.len; v.format(text); v.len - n }
+fn fail(at: i64, text: Format) -> ! { print("line {}: {}", at, text); exit(0) }
+fn need(x: Option<i32>, name: [u8]) -> i32 { let Some(n) = x else { fail(7, "{}: no such name", name) }; n }
+fn main() {
+    let name: [u8] = "name"; let p = "ptr";
+    plain("no values {{}}"); plain("{} {} {:.2} {:c} {:04x} {}", name, 5u8, 1.5, 'x', 255, p);
+    wrap(0, "a"); wrap(3, "{}", name);
+    two(4, "{}", 1); quick(2, "{}{}", name, 3); quick(0, "never");
+    print("{} {}", early(3, "early {}", 1), early(0, "early {}", 2));
+    pass("{:6}|", 1);
+    say(2.5, "{} {}", name, 1); say(name, "s"); print(sayi(3u8, "i {}", 1));
+    let mut n = 0i32; two(next(&n), "{} {}", next(&n), next(&n)); print(n);
+    let mut l = Log { .. }; defer free(l.out.ptr);
+    for i in 0..200 { note(&l, "{} of {}", i, "é"); }
+    print("{} {}", l.out.len, l.out[l.out.len - 14..]);
+    let mut a = arena::Arena { .. }; defer arena::release(&a);
+    let s = made(&a, "{}-{}", name, 12); let long = made(&a, "{}{}{}", l.out[..100], s, l.out[..100]);
+    print("{} {} {}", s, long.len, long[100..107]);
+    let mut b = [0u8; 12]; print("{} {}", into(b[..], "{}", "0123456789"), b[..]);
+    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    print(count(&v, "{}", 123)); print(count(&v, "{}{}", v[..], v[..])); print(v[..]);
+    print(need(Some(4), "x")); need(None, "y");
+}
+"#);
+    let want = "no values {}\nname 5 1.50 x 00ff ptr\n(a)\n(<1 <2 <3 name>>>)\n1 4 1\nquick 2: name3\nearly 1\nnone of early 2\n3 0\nquick 1:      1|\n     1|\n[     1|]\nname 1 = 2.5\ns = name\ni 1 = 3\n3\n2 3 1 2 3\n3\n2782 00: 199 of é\n\nname-12 207 name-12\n21 0123456789! \n3\n6\n123123123\n4\nline 7: y: no such name\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout).as_str(), text(&o.stderr).as_str()), (want, ""));
+        }
+    }
+    let only = "`text` is a `Format`: it can only stand where a format string does, for a `{}`, or as the argument for another `Format`";
+    let last = "a `Format` can only be the last parameter of an `fn` that is not `extern`";
+    // in a function that has one, in `main`, and beside them
+    for (inside, main, beside, want) in [
+        ("let t = text;", "", "", only),
+        ("let p = &text; print(text);", "", "", only),
+        ("let g = [text];", "", "", only),
+        ("for x in text { }", "", "", only),
+        ("print(\"{:20}\", text);", "", "", "cannot print `Format` in a width or in hexadecimal"),
+        ("print(text, a);", "", "", "a `Format` has its values already"),
+        ("", "f(1);", "", "`f` takes 1 argument(s) and then a format string with its values, 1 given"),
+        ("", "f(1, \"{}\");", "", "the format string has 1 `{}`, but 0 value(s) are given"),
+        ("", "f(1, \"x\", 2);", "", "the format string has 0 `{}`, but 1 value(s) are given"),
+        ("", "let s: [u8] = \"x\"; f(1, s);", "", "argument of `f`: a `Format` starts with a string literal"),
+        ("", "let x: Format = \"x\";", "", last),
+        ("", "", "fn g(t: Format, b: i32) { }", last),
+        ("", "", "fn g<T>(t: Format, b: T) { }", last),
+        ("", "", "fn g() -> Format { }", last),
+        ("", "", "struct S { t: Format }", last),
+        ("", "", "extern fn g(t: Format) { }", last),
+        ("", "", "fn g(h: fn(Format)) { }", last),
+    ] {
+        let e = compile_error(&d, &format!("fn f(a: i32, text: Format) {{ {inside} }}\nfn main() {{ {main} }}\n{beside}"));
+        assert!(e.contains(want), "{inside}{main}{beside}: {e}");
+    }
+    // a type of the program with that name
+    let src = source(&d, "own.k", "struct Format { a: i32 }\nfn f(x: Format) { print(x.a); }\nfn main() { f(Format { a: 5 }); }");
+    for o in both(&src, &d) {
+        assert_eq!(text(&o.stdout), "5\n");
+    }
+}

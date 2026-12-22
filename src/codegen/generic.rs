@@ -426,14 +426,18 @@ impl<'a> FnCx<'a, '_> {
         let types = self.types;
         let def = &self.prog.fns[f.idx];
         let name = &def.name;
-        if args.len() != def.params.len() {
-            return err(pos, format!("`{name}` takes {} argument(s), {} given", def.params.len(), args.len()));
-        }
+        let text = types.takes_format(def);
+        Self::check_count(name, def.params.len(), text, args, pos)?;
         let mut known = self.types_of_call(def, type_args, args, exp, pos)?;
         self.learn_literals(def.params.iter().map(|p| &p.ty).zip(args), &mut known);
         let what = format!("argument of `{name}`");
         let mut values = Vec::new();
-        for (p, a) in def.params.iter().zip(args) {
+        for (k, (p, a)) in def.params.iter().zip(args).enumerate() {
+            if text && k + 1 == def.params.len() {
+                let Some(v) = self.format_arg(name, &args[k..], pos)? else { return Ok(None) };
+                values.push(Arg { v, func: None });
+                break;
+            }
             let want = types.resolve_in(&p.ty, &known).ok();
             let arg = match self.function_arg(a, Some(&p.ty), &known, want.as_ref())? {
                 Some(g) => g,
@@ -562,7 +566,7 @@ impl<'a> FnCx<'a, '_> {
         info.name = self.name_of_made(&info, def, &list);
         let at = used_at(&info, self.prog, pos);
         let known = |t: &TypeAst| types.resolve_in(t, &info.type_args).map_err(|e| CompileError { msg: e.msg + &at, ..e });
-        let params = def.params.iter().map(|p| known(&p.ty)).collect::<R<_>>()?;
+        let params = types.params(def, &info.type_args).map_err(|e| CompileError { msg: e.msg + &at, ..e })?;
         let ret = def.ret.as_ref().map_or(Ok(Ty::Unit), known)?;
         (info.params, info.ret) = (params, ret);
         if (0..info.given.len()).any(|k| info.given(k).is_some_and(FnInfo::is_unknown)) {

@@ -79,6 +79,9 @@ pub enum Ty {
     Slice(Box<Ty>),
     // Vec<T>: three leaves, `.ptr`, `.len` and `.cap` (see list.rs)
     List(Box<Ty>),
+    // Format: a format string and its values, only as the last parameter of a function. Two
+    // leaves, the addresses that the runtime takes (see `formatted`).
+    Format,
     // an enum (see matching.rs); one without values in any variant is a single integer of
     // this machine type
     Enum(usize, Option<ir::Type>),
@@ -704,6 +707,23 @@ impl Types {
         }
     }
 
+    // is it the `Format` that every program has?
+    fn is_format(&self, t: &TypeAst) -> bool {
+        let taken = |n: &str| self.by_name.contains_key(n) || self.enum_names.contains_key(n) || self.generic_names.contains_key(n) || self.aliases.contains_key(n);
+        matches!(t, TypeAst::Named(n, _) if n == "Format" && !taken(n))
+    }
+
+    // the last parameter of a function can also be a `Format`
+    fn takes_format(&self, f: &FnDef) -> bool {
+        !f.c_abi && f.params.last().is_some_and(|p| self.is_format(&p.ty)) && !f.types.iter().any(|t| t == "Format")
+    }
+
+    fn params(&self, f: &FnDef, args: &generic::Args) -> R<Vec<Ty>> {
+        let others = f.params.len() - self.takes_format(f) as usize;
+        let list = f.params[..others].iter().map(|p| self.resolve_in(&p.ty, args));
+        list.chain((others < f.params.len()).then_some(Ok(Ty::Format))).collect()
+    }
+
     // a type that a pointer can point to
     fn resolve_any(&self, t: &TypeAst, args: &generic::Args) -> R<Ty> {
         Ok(match t {
@@ -760,6 +780,7 @@ impl Types {
                 _ => match (self.by_name.get(n), self.aliases.get(n)) {
                     (Some(&i), _) => Ty::Struct(i),
                     (None, Some(t)) => return self.resolve_any(t, &[]),
+                    _ if n == "Format" => return err(*pos, "a `Format` can only be the last parameter of an `fn` that is not `extern`: it is there until that returns"),
                     _ => return err(*pos, format!("unknown type `{n}`")),
                 },
             },
@@ -773,7 +794,7 @@ impl Types {
             Ty::I16 | Ty::U16 => (2, 2),
             Ty::I32 | Ty::U32 | Ty::F32 => (4, 4),
             Ty::I64 | Ty::U64 | Ty::F64 | Ty::Ptr(_) | Ty::FnPtr(..) => (8, 8),
-            Ty::Slice(_) => (16, 8),
+            Ty::Slice(_) | Ty::Format => (16, 8),
             Ty::List(_) => (24, 8),
             Ty::Struct(i) => (self.struct_info(*i).size, self.struct_info(*i).align),
             Ty::Enum(i, _) => (self.info(*i).size, self.info(*i).align),
@@ -815,7 +836,7 @@ impl Types {
             for k in 0..*n {
                 self.leaves(e, base + k * es, out);
             }
-        } else if let Ty::Slice(_) = t {
+        } else if let Ty::Slice(_) | Ty::Format = t {
             out.extend([(base, types::I64), (base + 8, types::I64)]);
         } else if let Ty::List(_) = t {
             out.extend([(base, types::I64), (base + 8, types::I64), (base + 16, types::I64)]);
@@ -836,7 +857,7 @@ impl Types {
             Ty::Struct(i) => self.struct_info(*i).nleaves,
             Ty::Unit | Ty::Never | Ty::Void => 0,
             Ty::Vec(_, n) => *n as usize / 4,
-            Ty::Slice(_) => 2,
+            Ty::Slice(_) | Ty::Format => 2,
             Ty::List(_) => 3,
             Ty::Enum(i, None) => 1 + self.info(*i).slots.len(),
             Ty::Array(e, n) => self.nleaves(e) * *n as usize,
@@ -860,6 +881,7 @@ impl Types {
             Ty::I64 => "i64".into(),
             Ty::F32 => "f32".into(),
             Ty::F64 => "f64".into(),
+            Ty::Format => "Format".into(),
             Ty::Ptr(t) => format!("*{}", self.show(t)),
             Ty::Struct(i) => self.struct_tag(*i).name.clone(),
             Ty::Enum(i, _) => self.tag(*i).name.clone(),
@@ -1193,6 +1215,11 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_format_length", crate::rt::koto_format_length as *const u8);
     jb.symbol("koto_format_into", crate::rt::koto_format_into as *const u8);
     jb.symbol("koto_append_format", crate::rt::koto_append_format as *const u8);
+    jb.symbol("koto_print_nested", crate::rt::koto_print_nested as *const u8);
+    jb.symbol("koto_format_nested", crate::rt::koto_format_nested as *const u8);
+    jb.symbol("koto_format_length_nested", crate::rt::koto_format_length_nested as *const u8);
+    jb.symbol("koto_format_into_nested", crate::rt::koto_format_into_nested as *const u8);
+    jb.symbol("koto_append_format_nested", crate::rt::koto_append_format_nested as *const u8);
     jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_order", crate::rt::koto_order as *const u8);
@@ -1203,6 +1230,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
         jb.symbol("koto_debug_grow", crate::rt::koto_debug_grow as *const u8);
         jb.symbol("koto_debug_append_format", crate::rt::koto_debug_append_format as *const u8);
+        jb.symbol("koto_debug_append_format_nested", crate::rt::koto_debug_append_format_nested as *const u8);
         jb.symbol("koto_debug_join", crate::rt::koto_debug_join as *const u8);
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
@@ -1346,7 +1374,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             return err(f.pos, format!("function `{}` defined twice", f.name)); // in one file (see names.rs)
         }
         if !f.types.is_empty() {
-            for t in f.params.iter().map(|p| &p.ty).chain(&f.ret) {
+            let others = f.params.len() - types.takes_format(f) as usize;
+            for t in f.params[..others].iter().map(|p| &p.ty).chain(&f.ret) {
                 types.check_names(t, &f.types, &mut HashSet::new())?;
             }
             if f.name == "main" {
@@ -1356,7 +1385,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             sigs.push(module.make_signature());
             continue;
         }
-        let params: Vec<Ty> = f.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
+        let params = types.params(f, &[])?;
         let ret = match &f.ret {
             Some(t) => types.resolve(t)?,
             None => Ty::Unit,
@@ -1869,6 +1898,14 @@ impl Local {
     }
 }
 
+// A text that the runtime is to format: the description (see format.rs) and the address of the
+// values. `nested`: a value is a `Format`, or this is one, so that nothing is known of the values.
+struct Text {
+    desc: Value,
+    vals: Value,
+    nested: bool,
+}
+
 // An argument: a value, or a koto function (then `v` has only its type).
 struct Arg {
     v: V,
@@ -2013,7 +2050,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // the function takes its address or indexes an array in it by a variable: then it gets
     // a stack slot, decided per name before the function is compiled (see mem_uses).
     fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local {
-        let in_mem = self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
+        let in_mem = *ty != Ty::Format && self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
             let addr = self.put_in_slot(V { ty: ty.clone(), vals: vals.to_vec() });
             return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None };
@@ -2597,6 +2634,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Var(name) => match self.lookup(name) {
                 Some(l) if l.func.is_some() && l.vars.is_empty() && l.mem.is_none() => {
                     return err(e.pos, format!("`{name}` is a koto function here, not a value: it can be called, or given to an `fn` that is not `extern`"));
+                }
+                Some(Local { ty: Ty::Format, .. }) => {
+                    return err(e.pos, format!("`{name}` is a `Format`: it can only stand where a format string does, for a `{{}}`, or as the argument for another `Format`"));
                 }
                 // a local kept in memory (its address is taken somewhere)
                 Some(Local { ty, mem: Some(addr), mutable, .. }) => {
@@ -4017,11 +4057,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 return Ok(self.c_call(Callee::Direct(fr), abi, argv, &f.ret));
             }
-            if args.len() != f.params.len() {
-                return err(pos, format!("`{name}` takes {} argument(s), {} given", f.params.len(), args.len()));
-            }
+            let text = f.params.last() == Some(&Ty::Format);
+            Self::check_count(name, f.params.len(), text, args, pos)?;
             let mut argv = Vec::new();
-            for (a, pty) in args.iter().zip(&f.params) {
+            for (k, (a, pty)) in args.iter().zip(&f.params).enumerate() {
+                if *pty == Ty::Format {
+                    let Some(v) = self.format_arg(name, &args[k..], pos)? else { return Ok(V::never()) };
+                    argv.push(Arg { v, func: None });
+                    break;
+                }
                 let arg = match self.function_arg(a, None, &[], Some(pty))? {
                     Some(f) => f,
                     None => {
@@ -4097,9 +4141,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
         // print("text {} ..", values..): a literal is always a format string
         if name == "print" && type_arg.is_none() && !args.is_empty() {
-            if let ExprKind::Str(_) = args[0].kind {
-                let Some((desc, vals)) = self.formatted(args, pos)? else { return Ok(V::never()) };
-                self.call_host(self.host.print, &[desc, vals]);
+            if self.starts_format(&args[0]) {
+                let Some(t) = self.formatted(args, pos)? else { return Ok(V::never()) };
+                if t.nested {
+                    self.call_runtime("koto_print_nested", &[t.desc, t.vals], &[]);
+                } else {
+                    self.call_host(self.host.print, &[t.desc, t.vals]);
+                }
                 return Ok(V::unit());
             }
             if args.len() > 1 {
@@ -4112,15 +4160,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             // format(buf, size, "text {} ..", values..): the same into memory;
             // format(slice, "text {} ..", values..): into a `[u8]`, which has its size with it
-            if let Some(ExprKind::Str(_)) = args.get(1).map(|a| &a.kind) {
+            if args.get(1).is_some_and(|a| self.starts_format(a)) {
                 let bytes = Ty::Slice(Box::new(Ty::U8));
                 let buf = val!(self, &args[0], Some(&bytes));
                 self.expect_ty(args[0].pos, &bytes, &buf.ty, "buffer of `format`")?;
-                let Some((desc, vals)) = self.formatted(&args[1..], pos)? else { return Ok(V::never()) };
-                let n = self.call_host(self.host.format, &[buf.vals[0], buf.vals[1], desc, vals]).unwrap();
-                return Ok(V::one(Ty::I64, n));
+                let Some(t) = self.formatted(&args[1..], pos)? else { return Ok(V::never()) };
+                return Ok(self.format_to(buf.vals[0], buf.vals[1], t));
             }
-            if !matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) {
+            if !args.get(2).is_some_and(|a| self.starts_format(a)) {
                 return err(pos, "write `format(buffer, size, \"text {}\", values..)`, or `format(slice, \"text {}\", values..)`, or `format(f, x, \"text {}\", values..)` with a function that gives the memory: the text is a string literal");
             }
             let bytes = Ty::Ptr(Box::new(Ty::U8));
@@ -4131,9 +4178,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 return err(args[1].pos, format!("buffer size must be an integer, found `{}`", self.show(&size.ty)));
             }
             let size = self.widen(&size.ty, size.vals[0]);
-            let Some((desc, vals)) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
-            let n = self.call_host(self.host.format, &[buf.vals[0], size, desc, vals]).unwrap();
-            return Ok(V::one(Ty::I64, n));
+            let Some(t) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
+            return Ok(self.format_to(buf.vals[0], size, t));
         }
 
         // builtins
@@ -4255,7 +4301,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // `format(f, x, "text {} ..", values..)`?
     fn gives_room(&self, args: &[Expr]) -> bool {
-        matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) && self.koto_fn(&args[0]).is_some()
+        args.get(2).is_some_and(|a| self.starts_format(a)) && self.koto_fn(&args[0]).is_some()
     }
 
     // `format(f, x, "text {} ..", values..)`: the length is counted, `f(x, length)` gives memory
@@ -4268,10 +4314,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let f = self.function_arg(&args[0], None, &[], Some(&want))?.expect("a function");
         self.expect_ty(args[0].pos, &want, &f.v.ty, &format!("`{name}`, which gives `format` its memory"))?;
         let f = f.func.expect("a function");
-        let Some((desc, vals)) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
+        let Some(Text { desc, vals, nested }) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
+        let (count, write) = if nested { ("koto_format_length_nested", "koto_format_into_nested") } else { ("koto_format_length", "koto_format_into") };
         let first = self.slot(crate::rt::FIRST as u32, 1);
         let first = self.b.ins().stack_addr(types::I64, first, 0);
-        let n = self.call_runtime("koto_format_length", &[first, desc, vals], &[types::I64]).unwrap();
+        let n = self.call_runtime(count, &[first, desc, vals], &[types::I64]).unwrap();
         let to = if f.inline {
             self.expand_inline(f, vec![Arg { v: x, func: None }, Arg { v: V::one(Ty::I64, n), func: None }], pos)?
         } else {
@@ -4281,14 +4328,31 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if self.term {
             return Ok(V::never());
         }
-        let n = self.call_runtime("koto_format_into", &[to.vals[0], to.vals[1], first, n, desc, vals], &[types::I64]).unwrap();
+        let n = self.call_runtime(write, &[to.vals[0], to.vals[1], first, n, desc, vals], &[types::I64]).unwrap();
         Ok(V { ty: to.ty, vals: vec![to.vals[0], n] })
     }
 
-    // `args[0]` is a format string literal, the rest its values. Returns what the runtime
-    // takes: the description of the text and the address of the values (None: diverged).
-    fn formatted(&mut self, args: &[Expr], pos: Pos) -> R<Option<(Value, Value)>> {
-        let ExprKind::Str(text) = &args[0].kind else { unreachable!() };
+    // Is `e` what a text to be formatted starts with: a string literal, or a parameter that is a `Format`?
+    fn starts_format(&self, e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Str(_)) || self.format_param(e).is_some()
+    }
+
+    fn format_param(&self, e: &Expr) -> Option<[Variable; 2]> {
+        let ExprKind::Var(name) = &e.kind else { return None };
+        self.lookup(name).filter(|l| l.ty == Ty::Format).map(|l| [l.vars[0], l.vars[1]])
+    }
+
+    // `args[0]` is a format string literal, the rest its values; or it is a `Format`, which has
+    // them already. (None: diverged.)
+    fn formatted(&mut self, args: &[Expr], pos: Pos) -> R<Option<Text>> {
+        if let Some(vars) = self.format_param(&args[0]) {
+            if args.len() > 1 {
+                return err(args[1].pos, "a `Format` has its values already: write `\"{} ..\"` before it to add others");
+            }
+            let [desc, vals] = vars.map(|x| self.b.use_var(x));
+            return Ok(Some(Text { desc, vals, nested: true }));
+        }
+        let ExprKind::Str(text) = &args[0].kind else { unreachable!("see starts_format") };
         let pieces = format::parse(text, args[0].pos)?;
         let specs: Vec<&Spec> = pieces.iter().filter_map(|p| if let Piece::Value(s) = p { Some(s) } else { None }).collect();
         if specs.len() != args.len() - 1 {
@@ -4296,7 +4360,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
         let (mut kinds, mut vals) = (Vec::new(), Vec::new());
         for (a, s) in args[1..].iter().zip(specs) {
-            let v = self.expr(a, None)?;
+            let v = match self.format_param(a) {
+                Some(vars) => V { ty: Ty::Format, vals: vars.map(|x| self.b.use_var(x)).to_vec() },
+                None => self.expr(a, None)?,
+            };
             if self.term {
                 return Ok(None);
             }
@@ -4304,7 +4371,35 @@ impl<'a, 'f> FnCx<'a, 'f> {
             kinds.push(k);
             vals.push(x);
         }
-        Ok(Some(self.format_call(&pieces, &kinds, &vals)))
+        let (desc, vals) = self.format_call(&pieces, &kinds, &vals);
+        Ok(Some(Text { desc, vals, nested: kinds.contains(&b'd') }))
+    }
+
+    // `format(buf, size, ..)`
+    fn format_to(&mut self, buf: Value, size: Value, t: Text) -> V {
+        let args = [buf, size, t.desc, t.vals];
+        let n = if t.nested { self.call_runtime("koto_format_nested", &args, &[types::I64]) } else { self.call_host(self.host.format, &args) };
+        V::one(Ty::I64, n.unwrap())
+    }
+
+    // The arguments for a parameter that is a `Format`: all that are left. The values are in the
+    // frame of this function, which is there until the called one returns.
+    fn format_arg(&mut self, name: &str, args: &[Expr], pos: Pos) -> R<Option<V>> {
+        if !self.starts_format(&args[0]) {
+            return err(args[0].pos, format!("argument of `{name}`: a `Format` starts with a string literal: write `{name}(.. \"{{}}\", ..)`"));
+        }
+        Ok(self.formatted(args, pos)?.map(|t| V { ty: Ty::Format, vals: vec![t.desc, t.vals] }))
+    }
+
+    // `text`: the last of the `n` parameters is a `Format`
+    fn check_count(name: &str, n: usize, text: bool, args: &[Expr], pos: Pos) -> R<()> {
+        if text && args.len() < n {
+            return err(pos, format!("`{name}` takes {} argument(s) and then a format string with its values, {} given", n - 1, args.len()));
+        }
+        if !text && args.len() != n {
+            return err(pos, format!("`{name}` takes {n} argument(s), {} given", args.len()));
+        }
+        Ok(())
     }
 
     fn format_call(&mut self, pieces: &[Piece], kinds: &[u8], vals: &[Value]) -> (Value, Value) {
@@ -4337,6 +4432,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 (true, x) if matches!(t, Ty::I64 | Ty::U64) => (b'x', x),
                 (true, x) => (b'x', self.b.ins().uextend(types::I64, x)),
             },
+            Ty::Format if spec.width > 0 || spec.zero || spec.hex => return bad("in a width or in hexadecimal"),
+            Ty::Format => {
+                let ss = self.spill(v);
+                (b'd', self.b.ins().stack_addr(types::I64, ss, 0))
+            }
             Ty::Slice(e) if **e == Ty::U8 && !spec.hex => {
                 let ss = self.spill(v);
                 (b't', self.b.ins().stack_addr(types::I64, ss, 0))

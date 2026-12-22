@@ -5,7 +5,7 @@
 //  * built by build.rs into a `no_std` static library that is linked into every .exe
 // It uses only `core` and Win32 (kernel32): no Rust std, no C runtime calls.
 // What happens when a program crashes is in crash.rs, the checks of --debug in bounds.rs,
-// the arguments of the program in args.rs.
+// the arguments of the program in args.rs, and texts inside texts in nested.rs.
 
 use core::fmt::Write;
 use core::ptr::null_mut;
@@ -533,3 +533,5 @@ pub extern "C" fn koto_clock() -> f64 {
     };
     (now - start) as f64 / freq as f64
 }
+
+include!("nested.rs");

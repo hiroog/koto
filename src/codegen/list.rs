@@ -203,11 +203,16 @@ impl FnCx<'_, '_> {
         if elem != Ty::U8 {
             return err(pos, format!("`format` writes text into a `Vec<u8>`, found `{}`", self.show(list.ty())));
         }
-        if !matches!(args.first(), Some(Expr { kind: ExprKind::Str(_), .. })) {
+        if !args.first().is_some_and(|a| self.starts_format(a)) {
             return err(pos, "write `v.format(\"..\", values..)`: the text is a string literal (`v.append(s)` adds a `[u8]`)");
         }
-        let Some((desc, vals)) = self.formatted(args, pos)? else { return Ok(V::never()) };
-        let name = if self.host.checks.is_some() { "koto_debug_append_format" } else { "koto_append_format" };
+        let Some(Text { desc, vals, nested }) = self.formatted(args, pos)? else { return Ok(V::never()) };
+        let name = match (self.host.checks.is_some(), nested) {
+            (false, false) => "koto_append_format",
+            (false, true) => "koto_append_format_nested",
+            (true, false) => "koto_debug_append_format",
+            (true, true) => "koto_debug_append_format_nested",
+        };
         if let Place::Mem { addr, off, .. } = list {
             let at = self.b.ins().iadd_imm_s(addr, off as i64);
             self.call_runtime(name, &[at, desc, vals], &[]);
