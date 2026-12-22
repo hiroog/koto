@@ -54,10 +54,13 @@ impl FnCx<'_, '_> {
 
     // `v.push(x)`, `v.pop()`, for a `Vec` or a pointer to one
     pub(super) fn list_method(&mut self, base: &Expr, name: &str, args: &[Expr], pos: Pos) -> R<V> {
+        if name == "format" {
+            return self.format_to_list(base, args, pos);
+        }
         let want = match name {
             "push" | "append" => 1,
             "pop" => 0,
-            _ => return err(pos, format!("a `Vec` has `.push(x)`, `.append(s)` and `.pop()`, no `.{name}()`")),
+            _ => return err(pos, format!("a `Vec` has `.push(x)`, `.append(s)`, `.format(\"..\", ..)` and `.pop()`, no `.{name}()`")),
         };
         if args.len() != want {
             return err(pos, format!("`{name}` takes {want} argument(s), {} given", args.len()));
@@ -188,6 +191,32 @@ impl FnCx<'_, '_> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
         self.write(&len, &V::one(Ty::I64, all));
+        Ok(V::unit())
+    }
+
+    // `v.format("{}: {}", a, b)`: text at the end of a `Vec<u8>`, by one call of the runtime
+    fn format_to_list(&mut self, base: &Expr, args: &[Expr], pos: Pos) -> R<V> {
+        let Some((list, elem)) = self.list_place(base, "format", pos)? else { return Ok(V::never()) };
+        if elem != Ty::U8 {
+            return err(pos, format!("`format` writes text into a `Vec<u8>`, found `{}`", self.show(list.ty())));
+        }
+        if !matches!(args.first(), Some(Expr { kind: ExprKind::Str(_), .. })) {
+            return err(pos, "write `v.format(\"..\", values..)`: the text is a string literal (`v.append(s)` adds a `[u8]`)");
+        }
+        let Some((desc, vals)) = self.formatted(args, pos)? else { return Ok(V::never()) };
+        let name = if self.host.checks.is_some() { "koto_debug_append_format" } else { "koto_append_format" };
+        if let Place::Mem { addr, off, .. } = list {
+            let at = self.b.ins().iadd_imm_s(addr, off as i64);
+            self.call_runtime(name, &[at, desc, vals], &[]);
+        } else {
+            // it lives in registers: in memory only for the call
+            let v = self.read(&list);
+            let ss = self.spill(&v);
+            let at = self.b.ins().stack_addr(types::I64, ss, 0);
+            self.call_runtime(name, &[at, desc, vals], &[]);
+            let v = self.unspill(&v.ty, ss);
+            self.write(&list, &v);
+        }
         Ok(V::unit())
     }
 

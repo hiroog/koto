@@ -54,6 +54,7 @@ enum To {
     Output,
     Error,
     Memory { at: *mut u8, room: usize }, // `format`: the caller's buffer
+    End { at: *mut u8, room: usize }, // of a `Vec`: too much text is counted, but not stored
 }
 
 // Collects text and passes it on in pieces of up to BUF bytes (so a line up to that long
@@ -62,7 +63,7 @@ struct Out {
     buf: [u8; BUF],
     len: usize,
     to: To,
-    total: usize, // bytes stored by To::Memory
+    total: usize, // bytes stored by To::Memory, or that To::End would need
 }
 
 impl Write for Out {
@@ -103,6 +104,12 @@ impl Out {
                 }
                 *room = if fit == n { *room - fit } else { 0 };
                 self.total += fit;
+            }
+            To::End { at, room } => {
+                self.total += n;
+                if self.total <= *room {
+                    unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), at.add(self.total - n), n) };
+                }
             }
             to => {
                 let sent = send(if *to == To::Output { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE }, text);
@@ -274,6 +281,13 @@ unsafe fn write_desc(o: &mut Out, mut desc: *const u8, mut args: *const u64) {
                         (b'f', true) if p == 255 => write!(o, "{:0w$}", f64::from_bits(v)),
                         (b'f', false) => write!(o, "{:w$.p$}", f64::from_bits(v)),
                         (b'f', true) => write!(o, "{:0w$.p$}", f64::from_bits(v)),
+                        (b'c', _) => {
+                            o.bytes(&[v as u8]);
+                            for _ in 1..w {
+                                o.bytes(b" ");
+                            }
+                            Ok(())
+                        }
                         (b't', _) => {
                             // a `[u8]`: the address of its address and length
                             let s = v as *const usize;
@@ -327,6 +341,36 @@ pub unsafe extern "C" fn koto_format(buf: *mut u8, size: i64, desc: *const u8, a
         *buf.add(o.total) = 0;
     }
     o.total as i64
+}
+
+// At the end of a `Vec<u8>` (address, length, capacity). Text that does not fit is written
+// again into more memory, twice as much or as much as it takes; only then is the old one given
+// back, since a value may be text in it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_append_format(list: *mut [usize; 3], desc: *const u8, args: *const u64) {
+    unsafe { append_format(list, desc, args, |n| koto_alloc_as(n, 0), koto_free) };
+}
+
+unsafe fn append_format(list: *mut [usize; 3], desc: *const u8, args: *const u64, alloc: impl Fn(i64) -> *mut u8, free: extern "C" fn(*mut u8)) {
+    unsafe {
+        let [p, len, cap] = *list;
+        let write = |p: *mut u8, cap: usize| {
+            let mut o = Out::new(To::End { at: p.wrapping_add(len), room: cap.saturating_sub(len) });
+            write_desc(&mut o, desc, args);
+            o.flush(true);
+            len + o.total
+        };
+        let mut end = write(p as *mut u8, cap);
+        if end > cap {
+            let cap = end.max(cap * 2).max(64);
+            let new = alloc(cap as i64);
+            end = write(new, cap);
+            moved(p as *mut u8, len as i64, new, free);
+            *list = [new as usize, end, cap];
+        } else {
+            (*list)[1] = end;
+        }
+    }
 }
 
 // zeroed, 64-byte aligned; the pointer HeapAlloc returned is kept just below the block

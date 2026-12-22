@@ -146,6 +146,11 @@ pub unsafe extern "C" fn koto_debug_join(p: *mut u8, used: i64, bytes: i64, s: *
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_debug_append_format(list: *mut [usize; 3], desc: *const u8, args: *const u64) {
+    unsafe { append_format(list, desc, args, |n| koto_debug_alloc(n), koto_debug_free) };
+}
+
 // the first of `n` granules in a row, from `from` on, that no block is using
 fn free_granules(from: usize, n: usize) -> Option<usize> {
     let mut run = 0;

@@ -1174,6 +1174,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
     jb.symbol("koto_grow", crate::rt::koto_grow as *const u8);
     jb.symbol("koto_join", crate::rt::koto_join as *const u8);
+    jb.symbol("koto_append_format", crate::rt::koto_append_format as *const u8);
     jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
@@ -1182,6 +1183,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
         jb.symbol("koto_debug_grow", crate::rt::koto_debug_grow as *const u8);
+        jb.symbol("koto_debug_append_format", crate::rt::koto_debug_append_format as *const u8);
         jb.symbol("koto_debug_join", crate::rt::koto_debug_join as *const u8);
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
@@ -4062,6 +4064,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return bad("with a number of decimals (`.N`)");
         }
         Ok(match &v.ty {
+            Ty::U8 if spec.char => (b'c', self.b.ins().uextend(types::I64, x.unwrap())),
+            _ if spec.char => return bad("as a character (`{:c}` takes a `u8`)"),
             t if t.is_int() || *t == Ty::Bool => match (spec.hex, x.unwrap()) {
                 (false, x) if *t == Ty::Bool => (b'i', self.b.ins().uextend(types::I64, x)),
                 (false, x) => (if t.is_unsigned() { b'u' } else { b'i' }, self.widen(t, x)),

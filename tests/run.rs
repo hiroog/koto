@@ -974,7 +974,7 @@ fn vec_and_text_errors() {
     for (line, message) in [
         ("v.push(1);", "cannot assign to `v`: declare it with `let mut`"),
         ("w[0].push(1.5);", "argument of `push`: expected `i32`, found `f64`"),
-        ("w.insert(1);", "a `Vec` has `.push(x)`, `.append(s)` and `.pop()`, no `.insert()`"),
+        ("w.insert(1);", "a `Vec` has `.push(x)`, `.append(s)`, `.format(\"..\", ..)` and `.pop()`, no `.insert()`"),
         ("let x = Vec::new();", "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"),
         ("w.cap = 3;", "cannot assign to a temporary value"),
         ("let a = v.size;", "a `Vec` has `.ptr`, `.len` and `.cap`, no `size`"),
@@ -1827,6 +1827,67 @@ fn append() {
     for o in both_with(&src, &d, &["--debug"]) {
         let e = text(&o.stderr);
         assert!(e.contains("of memory that was freed") && e.contains("freed.k:4"), "{e}");
+    }
+}
+
+// `format` of a `Vec<u8>`: values of its own text, more than the runtime collects, exactly full
+const APPEND_FORMAT: &str = r#"
+struct H { n: i64, out: Vec<u8> }
+static mut log: Vec<u8>;
+fn line(v: *Vec<u8>, name: [u8], n: i64) { v.format("{:4}|{}\n", name, n); }
+fn main() {
+    let mut v: Vec<u8> = Vec::new();
+    v.format(""); print("{} {}", v.len, v.cap);
+    v.format("{} {:.2} {:04x} {{}} {}", -5, 1.5, 255, "text"); print("{} {} {}", v[..], v.len, v.cap);
+    v.format("<{}>", v[..]); print("{} {} {}", v[..], v.len, v.cap);
+    v.format("<{}>", v[..]); print("{} {} {}", v[..], v.len, v.cap);
+    let c = '('; let d: u8 = 'z'; v.len = 0; v.format("`{:c}` {:3c}|{}", "a(b"[1], d, d); print(v[..]);
+    print("{:c}{:c}", d, 65u8);
+    v.len = 0; line(&v, "ab", 7); line(&v, "abcde", -7); print(v[..v.len - 1]);
+    // more than the 512 bytes that the runtime collects, and exactly full
+    v.len = 0; for i in 0..100 { v.format("{:06},", i); } print("{} {}", v.len, v[690..]);
+    let mut w: Vec<u8> = Vec::with_capacity(4); w.format("{}", 1234); print("{} {} {}", w[..], w.len, w.cap);
+    w.format("{}{}", v[..], w[..]); print("{} {} {}", w.len, w.cap, w[w.len - 8..]);
+    let mut u: Vec<u8> = Vec::new(); for i in 0..300 { u.format("日本"); } print("{} {}", u.len, u[1794..]);
+    let mut h = H { .. }; h.out.format("{}", h.n); h.out.push('!'); print(h.out[..]);
+    log.format("{}{}", 1, 2); print(log[..]);
+    free(v.ptr); free(w.ptr); free(u.ptr); free(h.out.ptr); free(log.ptr);
+}
+"#;
+
+#[test]
+fn append_format() {
+    let d = dir("append_format");
+    let src = source(&d, "format.k", APPEND_FORMAT);
+    let want = "0 0\n\
+        -5 1.50 00ff {} text 20 64\n\
+        -5 1.50 00ff {} text<-5 1.50 00ff {} text> 42 64\n\
+        -5 1.50 00ff {} text<-5 1.50 00ff {} text><-5 1.50 00ff {} text<-5 1.50 00ff {} text>> 86 128\n\
+        `(` z  |122\n\
+        zA\n\
+        ab  |7\n\
+        abcde|-7\n\
+        700 98,000099,\n\
+        1234 4 4\n\
+        708 708 099,1234\n\
+        1800 日本\n\
+        0!\n\
+        12\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+        }
+    }
+    for (code, want) in [
+        ("v.format(5);", "the text is a string literal"),
+        ("v.format();", "the text is a string literal"),
+        ("v.format(\"{}\");", "has 1 `{}`, but 0 value(s)"),
+        ("v.format(\"{:c}\", 65);", "cannot print `i64` as a character (`{:c}` takes a `u8`)"),
+        ("let mut w: Vec<i32> = Vec::new(); w.format(\"a\");", "`format` writes text into a `Vec<u8>`, found `Vec<i32>`"),
+        ("let w = v; w.format(\"a\");", "`w`"),
+    ] {
+        let e = compile_error(&d, &format!("fn main() {{ let mut v: Vec<u8> = Vec::new(); {code} }}\n"));
+        assert!(e.contains(want), "{code}: {e}");
     }
 }
 

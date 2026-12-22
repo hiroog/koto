@@ -3,6 +3,7 @@
 //   {}      the value          {:8}    at least 8 characters wide (numbers to the right,
 //   {:.3}   3 decimals                 strings to the left)
 //   {:x}    hexadecimal        {:08x}  filled up with zeros
+//   {:c}    a `u8` as a character
 //   {{ }}   a brace
 use crate::lexer::{err, CompileError, Pos};
 
@@ -11,6 +12,7 @@ pub struct Spec {
     pub width: u8,
     pub decimals: Option<u8>,
     pub hex: bool,
+    pub char: bool,
 }
 
 pub enum Piece {
@@ -18,7 +20,7 @@ pub enum Piece {
     Value(Spec),
 }
 
-pub const PLAIN: Spec = Spec { zero: false, width: 0, decimals: None, hex: false };
+pub const PLAIN: Spec = Spec { zero: false, width: 0, decimals: None, hex: false, char: false };
 
 pub fn parse(s: &[u8], pos: Pos) -> Result<Vec<Piece>, CompileError> {
     let mut out = Vec::new();
@@ -51,11 +53,11 @@ pub fn parse(s: &[u8], pos: Pos) -> Result<Vec<Piece>, CompileError> {
     Ok(out)
 }
 
-// what is between the braces: nothing or `:[0][width][.decimals][x]`
+// what is between the braces: nothing or `:[0][width][.decimals][x or c]`
 fn spec(s: &[u8], pos: Pos) -> Result<Spec, CompileError> {
     let bad = || {
         let what = String::from_utf8_lossy(s);
-        err(pos, format!("cannot read `{{{what}}}` in the format string (known: `{{}}`, `{{:8}}`, `{{:.3}}`, `{{:8.3}}`, `{{:08}}`, `{{:x}}`; `{{{{` is a brace)"))
+        err(pos, format!("cannot read `{{{what}}}` in the format string (known: `{{}}`, `{{:8}}`, `{{:.3}}`, `{{:8.3}}`, `{{:08}}`, `{{:x}}`, `{{:c}}`; `{{{{` is a brace)"))
     };
     let mut out = PLAIN;
     if s.is_empty() {
@@ -85,6 +87,9 @@ fn spec(s: &[u8], pos: Pos) -> Result<Spec, CompileError> {
     }
     if let Some(rest) = s.strip_prefix(b"x") {
         out.hex = true;
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix(b"c") {
+        out.char = true;
         s = rest;
     }
     if s.is_empty() { Ok(out) } else { bad() }
