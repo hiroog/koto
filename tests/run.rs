@@ -1922,6 +1922,44 @@ fn extern_declared_twice() {
     }
 }
 
+// file.k: names that are not ASCII, empty and larger files, any bytes, and the reasons why not
+#[test]
+fn files() {
+    expected_output("files.k", &[]);
+    expected_output("files.k", &["--debug", "--verify"]);
+    let d = dir("files");
+    std::fs::copy(example("file.k"), d.join("file.k")).unwrap();
+    let src = source(&d, "uses.k", r#"
+use "file.k";
+extern fn fclose(file: *void) -> i32;       // declared by file.k, too
+fn tell(what: [u8], r: Result<(), *u8>) { match r { Ok(()) => print("{}: ok", what), Err(why) => print("{}: {}", what, why) } }
+fn main() {
+    let dir = args()[0];
+    let mut name: Vec<u8> = Vec::new();
+    name.format("{}/日本語 é.bin", dir);
+    let mut all: Vec<u8> = Vec::new();
+    for i in 0..300000 { all.push((i * 7 % 256) as u8); }
+    tell("large", write_file(name[..], all[..]));
+    if let Ok(s) = read_file(name[..]) { print("{} {} {}", s.len, s == all[..], s.ptr[s.len]); free(s.ptr); }
+    tell("empty", write_file(name[..], ""));
+    if let Ok(s) = read_file(name[..]) { print("{} {}", s.len, s.ptr[0]); free(s.ptr); }
+    tell("a directory", write_file(dir, "a"));
+    tell("no name", write_file("", "a"));
+    tell("not UTF-8", write_file("\xff\xfe", "a"));
+    let list: [[u8]; 4] = [dir, "", "\xff", "nothing here"];
+    for p in list { match read_file(p) { Ok(s) => print("read {}", s.len), Err(why) => print(why) } }
+}
+"#);
+    let want = "large: ok\n300000 1 0\nempty: ok\n0 0\na directory: Permission denied\nno name: Invalid argument\nnot UTF-8: Invalid argument\n\
+        Permission denied\nInvalid argument\nInvalid argument\nNo such file or directory\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        let exe = build(&src, &d, flags);
+        for o in [output(command(Path::new(KOTO)).arg(&src).args(flags).arg("--").arg(&d)), output(command(&exe).arg(&d))] {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+        }
+    }
+}
+
 // arena.k and sort.k
 #[test]
 fn arena_and_sort() {
