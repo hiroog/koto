@@ -1407,6 +1407,71 @@ fn machine_code(dir: &Path, name: &str, code: &str) -> Vec<String> {
     all.split("; ---- ").skip(1).map(|f| f.split_once("(machine code").unwrap().1.to_string()).collect()
 }
 
+// What `main` does not reach is checked, but has no code; nor have its strings and its name a place in the exe.
+const UNUSED: &str = r#"
+extern fn qsort(p: *void, n: u64, size: u64, cmp: fn(*void, *void) -> i32);
+static table: [fn(i32) -> i32; 2] = [from_static, null];
+extern fn from_static(x: i32) -> i32 { helper(x) + 1 }                  // C could call it
+fn helper(x: i32) -> i32 { x * 2 }
+extern fn cmp(a: *void, b: *void) -> i32 { (a as *i32)[0] - (b as *i32)[0] }
+extern fn dead_c(x: i32) -> i32 { x }
+fn dead_a(n: i64) -> i64 { print("dead text {}", n); if n == 0 { 0 } else { dead_b(n - 1) } }
+fn dead_b(n: i64) -> i64 { dead_inline(n) + dead_a(n) + twice(n, dead_inc) }    // each other
+inline fn dead_inline(n: i64) -> i64 { print("dead text"); dead_in_inline(n) }
+fn dead_in_inline(n: i64) -> i64 { let v = args(); let mut t: Vec<u8> = Vec::new(); t.format("dead {}", n); n + v.len + t.len }
+fn dead_inc(x: i64) -> i64 { x + 1 }
+inline fn live_inline(n: i64) -> i64 { in_inline(n) + 1 }
+fn in_inline(n: i64) -> i64 { n * 3 }
+fn inc(x: i32) -> i32 { x + 1 }
+fn twice<T>(x: T, f: fn(T) -> T) -> T { f(f(x)) }
+fn apply(x: i32, f: fn(i32) -> i32) -> i32 { f(x) }                     // only `apply<inc>` is called
+fn in_false() -> i64 { 5 }
+fn main() {
+    let f = table[0]; print(f(20));
+    let mut a = [3i32, 1, 2]; qsort(&a as *void, 3, 4, cmp); print("{} {} {}", a[0], a[1], a[2]);
+    print(live_inline(4)); print(twice(5i32, inc)); print(apply(7, inc));
+    if false { print(in_false()); }
+}
+"#;
+
+#[test]
+fn unused_functions() {
+    let d = dir("unused");
+    let src = source(&d, "unused.k", UNUSED);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("41\n1 2 3\n13\n7\n8\n".into(), String::new()));
+        }
+        let exe = std::fs::read(d.join("unused.exe")).unwrap();
+        let has = |s: &str| exe.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(!has("dead") && has("live_inline") && has("apply<inc>"));
+        let o = output(command(Path::new(KOTO)).arg("build").arg(&src).arg("-o").arg(d.join("asm.exe")).arg("--asm").args(flags));
+        let all = text(&o.stdout);
+        let names: Vec<&str> = all.lines().filter_map(|l| l.strip_prefix("; ---- ")?.split_once(" (machine code")).map(|x| x.0).collect();
+        assert_eq!(names, ["from_static", "helper", "cmp", "in_inline", "inc", "in_false", "main", "twice<i32, inc>", "apply<inc>"]);
+    }
+    // a file that is used adds nothing for what is not used of it
+    let main = "fn one() -> i64 { 1 }\nfn main() { print(one()); }";
+    source(&d, "lib.k", &UNUSED.split_once("fn main()").unwrap().0.replace("static table", "// static table"));
+    assert_eq!(machine_code(&d, "with.k", &format!("use \"lib.k\";\n{main}")), machine_code(&d, "without.k", main));
+    // errors in them are found, those on the way to the unused ones too
+    for (code, want) in [
+        ("fn f() -> i32 { 1.5 }", "error.k:1:17: error: function `f` must return `i32`, but its body ends with `f64`"),
+        ("fn f() { g(1); }\nfn g(x: i64) { h(x); }\nfn h(x: i32) {}", "error.k:2:18: error: argument of `h`: expected `i32`, found `i64`"),
+        ("fn f() { g(true); }\nfn g<T>(x: T) -> T { x + x }", "in `g<bool>`, used at "),
+        ("fn f() { nothing(); }", "unknown function `nothing`"),
+    ] {
+        let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+    // the report of a crash names the lines after unused functions, and in an `inline fn`
+    let src = source(&d, "crash.k", "fn u1() {}\ninline fn read(p: *i32) -> i32 {\n    p[0]\n}\ninline fn u2() {}\nfn get(p: *i32) -> i32 {\n    read(p)\n}\nfn u3() { u1(); }\nfn main() {\n    print(get(null));\n}");
+    for o in both(&src, &d) {
+        let e = text(&o.stderr);
+        assert!(e.contains("at read (") && e.contains("crash.k:3, inline in get)") && e.contains("crash.k:11)"), "{e}");
+    }
+}
+
 // structs with types as parameters: from the context, from the values, inside each other, in
 // enums, statics, constants and C calls
 #[test]
@@ -1695,8 +1760,8 @@ fn functions_given_to_functions_without_types() {
             assert_eq!((text(&o.stdout), text(&o.stderr)), ("5 -4 104\n-5\n121 1012 1111\n107 207\n5 6 -1\n101\n".into(), String::new()));
         }
     }
-    // the same machine code as with the function written there, also when it calls itself; it
-    // comes after the one for the address of a C function
+    // the same machine code as with the function written there, also when it calls itself; the
+    // one for the address of a C function is not made, as nothing calls it
     let code = |f: &str, given: &str, call: &str| {
         format!("inline fn less(a: i32, b: i32) -> bool {{ a < b }}
             fn main() {{ let a = [3i32, 9, 4]; print(best(a[..], 0{given})); }}
@@ -1704,8 +1769,8 @@ fn functions_given_to_functions_without_types() {
     };
     let given = machine_code(&d, "a.k", &code(", less: fn(i32, i32) -> bool", ", less", "less(r, v[n])"));
     let there = machine_code(&d, "b.k", &code("", "", "less(r, v[n])"));
-    assert_eq!((given.len(), there.len()), (3, 2)); // main, best, best<less>
-    assert_eq!(given[2].replace("best<less>", "best"), there[1]);
+    assert_eq!((given.len(), there.len()), (2, 2)); // main, best<less>
+    assert_eq!(given[1].replace("best<less>", "best"), there[1]);
     // both are in a crash report
     let src = source(&d, "crash.k", "fn at(p: *i32) -> i32 { p[0] }\nextern fn c_at(p: *i32) -> i32 { let mut x = 1i32; down(at, 1) + x }\nfn down(f: fn(*i32) -> i32, n: i32) -> i32 { if n == 0 { f(null) } else { down(f, n - 1) + 1 } }\nfn main() { print(down(c_at, 1)); }");
     for o in both_with(&src, &d, &[]) {

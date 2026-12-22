@@ -1220,6 +1220,16 @@ pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
     let builder = ObjectBuilder::new(make_isa(opts), "koto", default_libcall_names()).unwrap();
     let mut module = ObjectModule::new(builder);
     let out = lower_program(&mut module, prog, opts, true)?;
+    // A symbol that is declared has to be defined, or the program does not link: these have no
+    // bytes, and are not in the exe.
+    for &id in &out.unused.fns {
+        module.define_function_bytes(id, 1, &[], &[]).unwrap();
+    }
+    for &id in &out.unused.texts {
+        let mut desc = DataDescription::new();
+        desc.define(Box::new([]));
+        module.define_data(id, &desc).unwrap();
+    }
     let mut product = module.finish();
     debug::unwind_sections(&mut product, &out.codes);
     let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("cannot write object file: {e}") })?;
@@ -1232,6 +1242,14 @@ struct Lowered {
     stats: Stats,
     codes: Vec<Code>,
     debug: DataId,
+    unused: Unused,
+}
+
+// declared, but nothing in the program refers to them, so they are not defined
+#[derive(Default)]
+struct Unused {
+    fns: Vec<FuncId>,
+    texts: Vec<DataId>,
 }
 
 // a function that was checked, and is to become machine code
@@ -1239,6 +1257,25 @@ struct LoweredFn {
     func: ir::Function,
     info: &'static FnInfo,
     pos: Pos,
+    expanded: HashSet<usize>, // index in prog.fns of each `inline fn` that is expanded in it
+    texts: Vec<(DataId, Vec<u8>)>, // its string literals, not yet defined
+}
+
+// Which functions are used: `roots`, and what the used ones call or take the address of.
+fn used_fns(lowered: &[LoweredFn], roots: &[FuncId]) -> Vec<bool> {
+    let index: HashMap<u32, usize> = lowered.iter().enumerate().map(|(k, l)| (l.info.id.as_u32(), k)).collect();
+    let mut used = vec![false; lowered.len()];
+    let mut todo: Vec<u32> = roots.iter().map(|id| id.as_u32()).collect();
+    while let Some(id) = todo.pop() {
+        // (a function of C or of the runtime is not in `index`)
+        if let Some(&k) = index.get(&id) {
+            if !std::mem::replace(&mut used[k], true) {
+                // namespace 0: functions, 1: data (cranelift-module)
+                todo.extend(lowered[k].func.params.user_named_funcs().values().filter(|n| n.namespace == 0).map(|n| n.index));
+            }
+        }
+    }
+    used
 }
 
 // Symbol names are prefixed so they never clash with C/OS symbols (e.g. the C `main`).
@@ -1377,7 +1414,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     if let Some(c) = prog.consts.iter().find(|c| fns.contains_key(&c.name)) {
         return err(c.pos, format!("`{}` defined twice", c.name));
     }
-    let statics = define_statics(module, prog, &types, fns)?;
+    // the functions that are used whatever the code does: `main`, and those that a `static` has
+    let mut roots: Vec<FuncId> = Vec::new();
+    let statics = define_statics(module, prog, &types, fns, &mut roots)?;
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
         _ => return err(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"),
@@ -1387,10 +1426,13 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     }
     let main_returns_i64 = main.ret == Ty::I64;
     let main_id = main.id;
+    roots.push(main_id);
 
-    // Every function is checked and lowered to CLIF first, then they become machine code.
+    // Every function is checked and lowered to CLIF first. Then those that are used become
+    // machine code, in the same order.
     let mut fbc = FunctionBuilderContext::new();
     let mut lowered: Vec<LoweredFn> = Vec::new();
+    let mut unused = Unused::default();
     let mut expanded: HashSet<usize> = HashSet::new();
     let made: RefCell<Vec<&'static FnInfo>> = RefCell::default();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
@@ -1438,6 +1480,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             continue;
         }
         let mut func = ir::Function::with_name_signature(UserFuncName::user(0, info.id.as_u32()), sig);
+        let (mut inside, mut texts) = (HashSet::new(), Vec::new());
         {
             let b = FunctionBuilder::new(&mut func, &mut fbc);
             let mut cx = FnCx {
@@ -1448,7 +1491,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 used: &info.used,
                 statics: &statics,
                 prog,
-                expanded: &mut expanded,
+                expanded: &mut inside,
+                texts: &mut texts,
                 inline_stack: Vec::new(),
                 inline_ret: None,
                 host: &host,
@@ -1470,8 +1514,11 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let cfg = cx.module.target_config();
             cx.b.finalize(cfg);
         }
-        if !check_only {
-            lowered.push(LoweredFn { func, info, pos: f.pos });
+        expanded.extend(&inside);
+        if check_only {
+            unused.texts.extend(texts.iter().map(|t| t.0));
+        } else {
+            lowered.push(LoweredFn { func, info, pos: f.pos, expanded: inside, texts });
         }
     }
 
@@ -1492,7 +1539,21 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     // each that was made of it, for types or for functions given to it.
     let mut has_code: HashMap<usize, usize> = HashMap::new();
     let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
-    for LoweredFn { func, info, pos } in lowered {
+    let mut inlined: HashSet<usize> = HashSet::new(); // in one that is used
+    let used = used_fns(&lowered, &roots);
+    for (LoweredFn { func, info, pos, expanded, texts }, used) in lowered.into_iter().zip(used) {
+        if !used {
+            if opts.verify {
+                cranelift_codegen::verify_function(&func, module.isa()).map_err(|e| CompileError { pos, msg: format!("backend error in `{}`: {e}", info.name) })?;
+            }
+            unused.fns.push(info.id);
+            unused.texts.extend(texts.iter().map(|t| t.0));
+            continue;
+        }
+        inlined.extend(expanded);
+        for (id, bytes) in &texts {
+            define_string(module, *id, bytes);
+        }
         ctx.func = func;
         if opts.print_clif {
             println!("; ---- {} (CLIF)\n{}", info.name, ctx.func.display());
@@ -1520,11 +1581,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         module.clear_context(&mut ctx);
     }
 
+    // for the report of a crash: those that have code, and each `inline fn` that is in one
     let mut table = Vec::new();
     for (k, f) in prog.fns.iter().enumerate() {
         let line = prog.line(f.pos);
         let (own, made) = (has_code.get(&k), made_code.get(&k));
-        if own.is_some() || made.is_none() {
+        if own.is_some() || inlined.contains(&k) {
             table.push((f.name.as_str(), line, own.map(|&c| &codes[c])));
         }
         table.extend(made.into_iter().flatten().map(|&(name, c)| (name, line, Some(&codes[c]))));
@@ -1571,7 +1633,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         codes.push(Code::of(id, cc, module.isa()));
         module.clear_context(&mut ctx);
     }
-    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug })
+    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug, unused })
 }
 
 // ---------------------------------------------------------------- statics (global variables)
@@ -1584,8 +1646,8 @@ struct StaticInfo {
 
 // Each static is one object with C layout: `static mut` in writable data, `static` in
 // read-only data, all zeros in .bss. The initial bytes are computed here, at compile time;
-// no code runs before `main`.
-fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &HashMap<String, FnInfo>) -> R<HashMap<String, StaticInfo>> {
+// no code runs before `main`. `used`: gets the functions whose addresses are in them.
+fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &HashMap<String, FnInfo>, used: &mut Vec<FuncId>) -> R<HashMap<String, StaticInfo>> {
     let mut out = HashMap::new();
     for s in &prog.statics {
         if out.contains_key(&s.name) || types.consts.contains_key(&s.name) || fns.contains_key(&s.name) {
@@ -1599,7 +1661,7 @@ fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &
         let id = module.declare_data(&format!("koto_static_{}", s.name), Linkage::Local, s.mutable, false).unwrap();
         let mut desc = DataDescription::new();
         desc.set_align(align.max(8) as u64);
-        let mut image = StaticImage { module: &mut *module, types, fns, desc: &mut desc, bytes: Vec::new(), relocs: false };
+        let mut image = StaticImage { module: &mut *module, types, fns, desc: &mut desc, bytes: Vec::new(), relocs: false, used: &mut *used };
         if let Some(e) = &s.init {
             image.bytes = vec![0; size as usize];
             image.value(e, &ty, 0)?;
@@ -1619,12 +1681,16 @@ fn define_statics(module: &mut dyn Module, prog: &Program, types: &Types, fns: &
 // a string literal: NUL-terminated bytes in read-only data
 fn string_data(module: &mut dyn Module, bytes: &[u8]) -> DataId {
     let id = module.declare_anonymous_data(false, false).unwrap();
+    define_string(module, id, bytes);
+    id
+}
+
+fn define_string(module: &mut dyn Module, id: DataId, bytes: &[u8]) {
     let mut desc = DataDescription::new();
     let mut data = bytes.to_vec();
     data.push(0);
     desc.define(data.into_boxed_slice());
     module.define_data(id, &desc).unwrap();
-    id
 }
 
 // The initial contents of one static, filled in from its constant initializer.
@@ -1635,6 +1701,7 @@ struct StaticImage<'a> {
     desc: &'a mut DataDescription, // receives the addresses (relocations)
     bytes: Vec<u8>,
     relocs: bool,
+    used: &'a mut Vec<FuncId>, // the functions among those
 }
 
 impl StaticImage<'_> {
@@ -1657,6 +1724,7 @@ impl StaticImage<'_> {
                 }
                 let fr = self.module.declare_func_in_data(f.id, self.desc);
                 self.desc.write_function_addr(off, fr);
+                self.used.push(f.id);
                 self.relocs = true;
                 Ok(())
             }
@@ -1834,7 +1902,8 @@ struct FnCx<'a, 'f> {
     made: &'a RefCell<Vec<&'static FnInfo>>, // of those with types as parameters; kept until the compiler ends
     statics: &'a HashMap<String, StaticInfo>,
     prog: &'a Program,
-    expanded: &'a mut HashSet<usize>, // inline fns expanded somewhere
+    expanded: &'a mut HashSet<usize>, // inline fns expanded in this function
+    texts: &'a mut Vec<(DataId, Vec<u8>)>, // its string literals
     inline_stack: Vec<(&'a FnInfo, Pos)>, // inline fns being expanded right now, and where they are used
     used: &'a str,                    // `FnInfo::used` of the function
     inline_ret: Option<ir::Block>,    // `return` inside an expanded inline fn jumps here
@@ -1879,6 +1948,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             };
             err(pos, format!("{what}: expected `{}`, found `{}`{hint}", self.show(want), self.show(got)))
         }
+    }
+
+    // a string literal of this function: it is in the program only if the function is
+    fn text_data(&mut self, bytes: &[u8]) -> ir::GlobalValue {
+        let id = self.module.declare_anonymous_data(false, false).unwrap();
+        self.texts.push((id, bytes.to_vec()));
+        self.module.declare_data_in_func(id, self.b.func)
     }
 
     fn func_ref(&mut self, id: FuncId) -> ir::FuncRef {
@@ -2976,8 +3052,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             ExprKind::Str(bytes) => {
                 // its value is the address, a *u8
-                let id = string_data(self.module, bytes);
-                let gv = self.module.declare_data_in_func(id, self.b.func);
+                let gv = self.text_data(bytes);
                 let p = self.b.ins().symbol_value(types::I64, gv);
                 // where a `[u8]` is wanted: that address and the length
                 if let Some(t @ Ty::Slice(e)) = exp {
@@ -4103,8 +4178,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn format_call(&mut self, pieces: &[Piece], kinds: &[u8], vals: &[Value]) -> (Value, Value) {
-        let id = string_data(self.module, &format::encode(pieces, kinds));
-        let gv = self.module.declare_data_in_func(id, self.b.func);
+        let gv = self.text_data(&format::encode(pieces, kinds));
         let desc = self.b.ins().symbol_value(types::I64, gv);
         if vals.is_empty() {
             return (desc, self.b.ins().iconst(types::I64, 0));

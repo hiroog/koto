@@ -393,8 +393,7 @@ impl FnCx<'_, '_> {
     // Are the bytes at `p` those of `text`? Up to 32 bytes: compared without a call.
     fn has_bytes(&mut self, p: Value, text: &[u8]) -> Value {
         if text.len() > INLINE_TEXT {
-            let id = string_data(self.module, text);
-            let gv = self.module.declare_data_in_func(id, self.b.func);
+            let gv = self.text_data(text);
             let q = self.b.ins().symbol_value(types::I64, gv);
             let n = self.b.ins().iconst(types::I64, text.len() as i64);
             return self.call_host(self.host.same, &[p, q, n]).unwrap();
