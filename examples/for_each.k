@@ -98,5 +98,14 @@ fn main() -> i64 {
     print("{} {}", total.x, total.w);               //= 1.25 4.25
     let f = [1.0f32, 2.0, 3.0];
     print(dot(f[..], f[1..].ptr[-1..2]));           //= 14
+
+    // an array that is written right here: it is made once, before the loop
+    for name in ["one", "three"], n in [1, 3] { print("{} {} {}", name, name.len, n); }
+    //= one 3 1
+    //= three 5 3
+    let mut low = 5;
+    let mut high = 7;
+    for p in [&low, &high] { p[0] *= 10; }          // (`for mut x in [low, high]` is an error: it would not change them)
+    print("{} {}", low, high);                      //= 50 70
     0
 }

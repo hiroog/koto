@@ -114,8 +114,7 @@ fn main() {
 
     // `else` may also leave the loop, or go on with the next round
     let mut sum = 0;
-    let texts: [[u8]; 3] = ["12", "-", "30"];
-    for s in texts {
+    for s in ["12", "-", "30"] {
         let Some(mut n) = number(s) else { continue; };             // `mut`: a new variable, as in `let mut n`
         n *= 10;
         sum += n;

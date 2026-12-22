@@ -336,8 +336,7 @@ fn create_cube() {
             v.pos[b] = if k == 0 || k == 3 { -s } else { s };
             v.pos[c] = if k < 2 { -1.0 } else { 1.0 };
         }
-        let quad = [0, 1, 2, 0, 2, 3];
-        for k in 0.., q in quad { indices[f * 6 + k] = (f * 4 + q) as u16; }
+        for k in 0.., q in [0, 1, 2, 0, 2, 3] { indices[f * 6 + k] = (f * 4 + q) as u16; }
     }
     create_buffer(size_of::<[Vertex; VERTICES]>(), D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_IMMUTABLE, &vertices[0], &cube_vertices, 40);
     create_buffer(size_of::<[u16; INDICES]>(), D3D11_BIND_INDEX_BUFFER, D3D11_USAGE_IMMUTABLE, &indices[0], &cube_indices, 41);
@@ -639,9 +638,8 @@ fn main() -> i64 {
     }
 
     // in reverse order of creation; the device goes last
-    let objects: [*void; 15] = [additive, depth_read_only, particle_buffer, object_buffer, frame_buffer, cube_indices, cube_vertices,
-                                particle_ps, particle_vs, particle_layout, mesh_ps, mesh_vs, mesh_layout, depth, target];
-    for o in objects { release(o); }
+    for o in [additive as *void, depth_read_only, particle_buffer, object_buffer, frame_buffer, cube_indices, cube_vertices,
+              particle_ps, particle_vs, particle_layout, mesh_ps, mesh_vs, mesh_layout, depth, target] { release(o); }
     release(swap);
     release(context);
     release(device);
