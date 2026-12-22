@@ -7,36 +7,36 @@ use "sort.k";
 
 enum Type {
     Name([u8]),
-    Pointer(*Type),
-    Slice(*Type),
-    Array(*Type, i64),
-    With([u8], [*Type]),        // `Map<i64>`
+    Pointer(*Entry),
+    Slice(*Entry),
+    Array(*Entry, i64),
+    With([u8], [*Entry]),       // `Map<i64>`
 }
 
-fn show(out: *Vec<u8>, t: *Type) {
-    match t {
-        Type::Name(s) => out.append(s),
-        Type::Pointer(e) => { out.push('*'); show(out, e); }
-        Type::Slice(e) => { out.push('['); show(out, e); out.push(']'); }
-        Type::Array(e, n) => { out.push('['); show(out, e); out.format("; {}]", n); }
+struct Entry { name: [u8], is: Type }
+struct Types { memory: arena::Arena, all: Vec<Entry>, text: Vec<u8> }
+
+// the text for a type is made of the names of those in it, which are there already
+fn show(t: *Types, x: Type) -> [u8] {
+    let a = &t.memory;
+    match x {
+        Type::Name(s) => arena::keep(a, s),
+        Type::Pointer(e) => format(arena::room, a, "*{}", e.name),
+        Type::Slice(e) => format(arena::room, a, "[{}]", e.name),
+        Type::Array(e, n) => format(arena::room, a, "[{}; {}]", e.name, n),
         Type::With(s, types) => {
-            out.append(s);
-            for e in types, i in 0.. { out.append(if i == 0 { "<" } else { ", " }); show(out, e); }
-            out.push('>');
+            // of a length that is not known before: made in `text`, which is used again, and then copied
+            t.text.len = 0;
+            for e in types, i in 0.. { t.text.format("{}{}", if i == 0 { "<" } else { ", " }, e.name); }
+            format(arena::room, a, "{}{}>", s, t.text[..])
         }
     }
 }
 
-struct Entry { name: [u8], is: *Type }
-struct Types { memory: arena::Arena, all: Vec<Entry>, text: Vec<u8> }
-
-// `text` is used again for each name; the copy of the name stays where it is
-fn add(t: *Types, x: Type) -> *Type {
-    let is = arena::keep_one(&t.memory, x);
-    t.text.len = 0;
-    show(&t.text, is);
-    t.all.push(Entry { name: arena::keep(&t.memory, t.text[..]), is: is });
-    is
+fn add(t: *Types, x: Type) -> *Entry {
+    let e = Entry { name: show(t, x), is: x };
+    t.all.push(e);
+    arena::keep_one(&t.memory, e)
 }
 
 fn release(t: *Types) {

@@ -2,6 +2,7 @@
 //   let mut a = Arena { .. };
 //   defer release(&a);
 //   let s = keep(&a, text);        // a copy: good until `release`
+//   let t = format(room, &a, "{}: {}", s, 5);      // made there
 
 extern fn memcpy(to: *void, from: *void, n: i64) -> *void;
 
