@@ -348,6 +348,32 @@ pub unsafe extern "C" fn koto_format(buf: *mut u8, size: i64, desc: *const u8, a
     o.total as i64
 }
 
+// `format(f, x, ..)`, before `f` gives the memory: how long the text is. The text is also
+// written to `first`, which has FIRST bytes, if it is not longer than that.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_format_length(first: *mut u8, desc: *const u8, args: *const u64) -> i64 {
+    let mut o = Out::new(To::End { at: first, room: FIRST });
+    unsafe { write_desc(&mut o, desc, args) };
+    o.total as i64
+}
+
+pub const FIRST: usize = 128;
+
+// After that: the text of `len` bytes, without a NUL, into the `room` bytes that `f` gave. If
+// that is less, as much as fits, without a part of a character. Returns the length stored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_format_into(at: *mut u8, room: i64, first: *const u8, len: i64, desc: *const u8, args: *const u64) -> i64 {
+    let (room, n) = (room.max(0) as usize, len as usize);
+    if n <= room.min(FIRST) {
+        unsafe { core::ptr::copy_nonoverlapping(first, at, n) };
+        return len;
+    }
+    let mut o = Out::new(if n <= room { To::End { at, room } } else { To::Memory { at, room } });
+    unsafe { write_desc(&mut o, desc, args) };
+    o.flush(true);
+    o.total as i64
+}
+
 // At the end of a `Vec<u8>` (address, length, capacity). Text that does not fit is written
 // again into more memory, twice as much or as much as it takes; only then is the old one given
 // back, since a value may be text in it.

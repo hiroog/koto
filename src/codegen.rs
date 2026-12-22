@@ -1190,6 +1190,8 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
     jb.symbol("koto_grow", crate::rt::koto_grow as *const u8);
     jb.symbol("koto_join", crate::rt::koto_join as *const u8);
+    jb.symbol("koto_format_length", crate::rt::koto_format_length as *const u8);
+    jb.symbol("koto_format_into", crate::rt::koto_format_into as *const u8);
     jb.symbol("koto_append_format", crate::rt::koto_append_format as *const u8);
     jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
@@ -3553,7 +3555,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "splat" => named,
                     "clock" => Some(Ty::F64),
                     "args" => Some(Self::args_type()),
-                    "format" => Some(Ty::I64),
+                    "format" => Some(if self.gives_room(args) { Ty::Slice(Box::new(Ty::U8)) } else { Ty::I64 }),
                     "any" | "all" => Some(Ty::Bool),
                     "hsum" => arg(0)?.lane_ty(),
                     "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
@@ -4078,6 +4080,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
         }
         if name == "format" && type_arg.is_none() {
+            if self.gives_room(args) {
+                return self.format_where(args, pos);
+            }
             // format(buf, size, "text {} ..", values..): the same into memory;
             // format(slice, "text {} ..", values..): into a `[u8]`, which has its size with it
             if let Some(ExprKind::Str(_)) = args.get(1).map(|a| &a.kind) {
@@ -4089,7 +4094,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 return Ok(V::one(Ty::I64, n));
             }
             if !matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) {
-                return err(pos, "write `format(buffer, size, \"text {}\", values..)`, or `format(slice, \"text {}\", values..)`: the text is a string literal");
+                return err(pos, "write `format(buffer, size, \"text {}\", values..)`, or `format(slice, \"text {}\", values..)`, or `format(f, x, \"text {}\", values..)` with a function that gives the memory: the text is a string literal");
             }
             let bytes = Ty::Ptr(Box::new(Ty::U8));
             let buf = val!(self, &args[0], Some(&bytes));
@@ -4220,6 +4225,38 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // ------------------------------------------------------------ print, format
+
+    // `format(f, x, "text {} ..", values..)`?
+    fn gives_room(&self, args: &[Expr]) -> bool {
+        matches!(args.get(2).map(|a| &a.kind), Some(ExprKind::Str(_))) && self.koto_fn(&args[0]).is_some()
+    }
+
+    // `format(f, x, "text {} ..", values..)`: the length is counted, `f(x, length)` gives memory
+    // for it, and the text is written there. The value is that `[u8]`.
+    fn format_where(&mut self, args: &[Expr], pos: Pos) -> R<V> {
+        let (name, f) = self.koto_fn(&args[0]).expect("see gives_room");
+        let x = val!(self, &args[1], f.params.first());
+        let bytes = Ty::Slice(Box::new(Ty::U8));
+        let want = Ty::FnPtr(vec![x.ty.clone(), Ty::I64], Box::new(bytes));
+        let f = self.function_arg(&args[0], None, &[], Some(&want))?.expect("a function");
+        self.expect_ty(args[0].pos, &want, &f.v.ty, &format!("`{name}`, which gives `format` its memory"))?;
+        let f = f.func.expect("a function");
+        let Some((desc, vals)) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
+        let first = self.slot(crate::rt::FIRST as u32, 1);
+        let first = self.b.ins().stack_addr(types::I64, first, 0);
+        let n = self.call_runtime("koto_format_length", &[first, desc, vals], &[types::I64]).unwrap();
+        let to = if f.inline {
+            self.expand_inline(f, vec![Arg { v: x, func: None }, Arg { v: V::one(Ty::I64, n), func: None }], pos)?
+        } else {
+            let flat: Vec<Value> = x.vals.into_iter().chain([n]).collect();
+            self.koto_call(f, &flat)
+        };
+        if self.term {
+            return Ok(V::never());
+        }
+        let n = self.call_runtime("koto_format_into", &[to.vals[0], to.vals[1], first, n, desc, vals], &[types::I64]).unwrap();
+        Ok(V { ty: to.ty, vals: vec![to.vals[0], n] })
+    }
 
     // `args[0]` is a format string literal, the rest its values. Returns what the runtime
     // takes: the description of the text and the address of the values (None: diverged).

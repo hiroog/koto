@@ -491,18 +491,23 @@ impl<'a> FnCx<'a, '_> {
         err(args[k].pos, format!("argument of `{}`: no `extern fn` can be a `{}`, so there is no pointer to one: give the name of a function", self.prog.fns[f.idx].name, self.show(&f.params[k])))
     }
 
-    // An argument that is the name of a koto function: which one it is. `t` is the type of the
-    // parameter as it is written, and `want` what that is; one of them is known.
-    pub(super) fn function_arg(&mut self, a: &Expr, t: Option<&TypeAst>, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
-        let ExprKind::Var(name) = &a.kind else { return Ok(None) };
-        if !matches!((t, want), (Some(TypeAst::Fn(..)), _) | (_, Some(Ty::FnPtr(..)))) {
-            return Ok(None);
-        }
+    // `e` is the name of a koto function: that, and which one it is
+    pub(super) fn koto_fn<'e>(&self, e: &'e Expr) -> Option<(&'e str, &'static FnInfo)> {
+        let ExprKind::Var(name) = &e.kind else { return None };
         let func = match self.lookup(name) {
             Some(l) => l.func,
             None => self.fns.get(name).filter(|f| f.cabi.is_none()),
         };
-        let Some(mut func) = func else { return Ok(None) };
+        Some((name, func?))
+    }
+
+    // An argument that is the name of a koto function: which one it is. `t` is the type of the
+    // parameter as it is written, and `want` what that is; one of them is known.
+    pub(super) fn function_arg(&mut self, a: &Expr, t: Option<&TypeAst>, known: &Args, want: Option<&Ty>) -> R<Option<Arg>> {
+        if !matches!((t, want), (Some(TypeAst::Fn(..)), _) | (_, Some(Ty::FnPtr(..)))) {
+            return Ok(None);
+        }
+        let Some((name, mut func)) = self.koto_fn(a) else { return Ok(None) };
         if func.open {
             // `less<T>`: the types come from what it has to take and to give
             let (types, def) = (self.types, &self.prog.fns[func.idx]);

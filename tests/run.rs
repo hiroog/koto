@@ -2962,3 +2962,88 @@ fn main() {
         assert!(e.contains(want), "{line}: {e}");
     }
 }
+
+// `format(f, x, "..", ..)`: `f(x, length)` gives the memory
+#[test]
+fn format_where_a_function_says() {
+    let d = dir("format_where_a_function_says");
+    std::fs::copy(example("arena.k"), d.join("arena.k")).unwrap();
+    let src = source(&d, "uses.k", r#"
+use "arena.k" as arena;
+struct Fixed { at: *u8, used: i64, size: i64, calls: i64 }
+fn from(f: *Fixed, n: i64) -> [u8] {
+    f.calls += 1;
+    let start = f.used;
+    f.used = min(start + n, f.size);
+    f.at[start..f.used]
+}
+fn long(p: *u8, n: i64) -> [u8] { p[0..n + 5] }
+inline fn at_end(v: *Vec<u8>, n: i64) -> [u8] {
+    let from = v.len;
+    for i in 0..n { v.push(0); }
+    return v[0][from..];
+}
+fn line<A>(room: fn(A, i64) -> [u8], to: A, n: i64) -> [u8] { format(room, to, "line {}", n) }
+inline fn show<A>(room: fn(A, i64) -> [u8], to: A, n: i64) -> [u8] { format(room, to, "show {}", n) }
+fn next(n: *i64) -> i64 { n[0] += 1; n[0] }
+fn find(a: *arena::Arena, n: i64) -> Option<[u8]> {
+    if n == 0 { return None; }
+    Some(format(arena::room, a, "found {}", n))
+}
+fn main() {
+    more();
+    let mut a = arena::Arena { .. }; defer arena::release(&a);
+    let s = format(arena::room, &a, "{}<{}>", "Map", 5u8);
+    let t = format(arena::room, &a, "{:.2} {:c} {:08x} {}", 1.5, 'x', 255, s);
+    print("{}|{}|{}", s, t, t.ptr as i64 - s.ptr as i64 - s.len);
+    print("[{}] [{}]", format(arena::room, &a, ""), format(arena::room, &a, "plain {{}}"));
+    let mut all: Vec<[u8]> = Vec::new(); defer free(all.ptr);
+    for i in 0..3000 { all.push(format(arena::room, &a, "name {}", i)); }
+    let mut bad = 0;
+    for x in all, i in 0.. { let mut b = [0u8; 32]; let n = format(b[..], "name {}", i); if x != b[..n] { bad += 1; } }
+    print("{} bad, {}", bad, all[2999]);
+    let mut b = [7u8; 10];
+    let mut f = Fixed { at: &b[0], size: 9, .. };
+    print("{}|{}|{}|{}", format(from, &f, "ab{}", "cd"), format(from, &f, "1234あ{}", "い"), format(from, &f, "{}", 5), f.calls);
+    print("{} {}", f.used, b[9]);
+    let mut c = [0u8; 20];
+    print("{}", format(long, &c[0], "{}!", "long"));
+    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    v.append("first ");
+    print("{}|{}", format(at_end, &v, "{}.", 1), v[..]);
+    print("{} {}", line(arena::room, &a, 3), show(arena::room, &a, 4)); let mut n = 0;
+    print("{} {}", format(arena::room, &a, "{} {} {}", next(&n), next(&n), n), n);
+    if let Some(x) = find(&a, 7) { print(x); }
+}
+fn more() {
+    let mut a = arena::Arena { .. }; defer arena::release(&a);
+    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut bad = 0;
+    for i in 0..300 {
+        let t = format(arena::room, &a, "{}é", v[..]);
+        if t[..i] != v[..] || t.len != i + 2 || t[i] != 0xC3 || t[i + 1] != 0xA9 { bad += 1; }
+        let mut b = [0u8; 200];
+        let mut f = Fixed { at: &b[0], size: 150, .. };
+        let u = format(from, &f, "{}é", v[..]);
+        if u.len != (if i <= 148 { i + 2 } else if i <= 150 { i } else { 150 }) || b[150] != 0 { bad += 1; }
+        v.push('a');
+    }
+    print("{} bad", bad);
+}
+"#);
+    let want = "0 bad\nMap<5>|1.50 x 000000ff Map<5>|0\n[] [plain {}]\n0 bad, name 2999\nabcd|1234||3\n9 7\nlong!\n1.|first 1.\nline 3 show 4\n1 2 2 2\nfound 7\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout).as_str(), text(&o.stderr).as_str()), (want, ""));
+        }
+    }
+    for (line, want) in [
+        ("format(bad, &a, \"x\");", "`bad`, which gives `format` its memory: expected `fn(*Arena, i64) -> [u8]`, found `fn(*Arena, i32) -> [u8]`"),
+        ("format(room, &a.used, \"x\");", "expected `fn(*i64, i64) -> [u8]`, found `fn(*Arena, i64) -> [u8]`"),
+        ("format(room, &a, \"{}\");", "the format string has 1 `{}`, but 0 value(s) are given"),
+        ("format(room, &a, a.block);", "write `format(buffer, size,"),
+    ] {
+        let e = compile_error(&d, &format!("use \"arena.k\";\nfn bad(a: *Arena, n: i32) -> [u8] {{ room(a, 3) }}\nfn main() {{ let mut a = Arena {{ .. }}; {line} }}"));
+        assert!(e.contains(want), "{line}: {e}");
+    }
+}
