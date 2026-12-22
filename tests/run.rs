@@ -1897,6 +1897,31 @@ fn append_format() {
     }
 }
 
+// Several files can declare the same C function, if they agree about its types.
+#[test]
+fn extern_declared_twice() {
+    let d = dir("extern_twice");
+    source(&d, "a.k", "extern fn strlen(s: *u8) -> i64;\nextern fn GetTickCount() -> u32;\nfn length(s: *u8) -> i64 { strlen(s) }");
+    source(&d, "with_body.k", "extern fn strlen(s: *u8) -> i64 { 7 }");
+    let code = "use \"a.k\";\ntype Text = *u8;\nextern fn strlen(text: Text) -> i64;\nextern \"kernel32\" fn GetTickCount() -> u32;\n\
+        extern \"KERNEL32\" fn GetTickCount() -> u32;\nextern fn GetTickCount() -> u32;\nfn main() { print(strlen(\"abc\") + length(\"de\")); if GetTickCount() == 0 { print(0); } }";
+    for o in both_with(&source(&d, "t.k", code), &d, &["--verify"]) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), ("5\n".into(), String::new()));
+    }
+    for (code, want) in [
+        ("use \"a.k\";\nextern fn strlen(s: *u8) -> u64;", "error.k:2:1: error: `strlen` is declared here as `fn(*u8) -> u64`, but as `fn(*u8) -> i64` in "),
+        ("use \"a.k\";\nextern fn strlen(s: *u8);", "is declared here as `fn(*u8)`, but as `fn(*u8) -> i64` in "),
+        ("extern fn abs2(a: i32) -> i32;\nextern fn abs2(a: i32, b: i32) -> i32;", "`abs2` is declared here as `fn(i32, i32) -> i32`, but as `fn(i32) -> i32` on line 1"),
+        ("extern \"user32\" fn f();\nextern fn f();\nextern \"gdi32\" fn f();", "error.k:3:1: error: `f` is declared here in \"gdi32\", but in \"user32\" on line 1"),
+        ("extern fn f();\nextern fn f(a: Nothing);", "Nothing"),
+        ("use \"with_body.k\";\nextern fn strlen(s: *u8) -> i64;", "function `strlen` defined twice"),
+        ("extern fn f();\nfn f() {}", "function `f` defined twice"),
+    ] {
+        let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
+        assert!(e.contains(want), "{code}\n{e}");
+    }
+}
+
 // arena.k and sort.k
 #[test]
 fn arena_and_sort() {

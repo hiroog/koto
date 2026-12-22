@@ -1332,8 +1332,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         sigs.push(sig);
     }
     // C functions: `extern ["lib"] fn name(...) -> T;` (numbers, pointers, structs by value)
-    for e in &prog.externs {
-        if fns.contains_key(&e.name) {
+    for (k, e) in prog.externs.iter().enumerate() {
+        if prog.fns.iter().any(|f| f.name == e.name) {
             return err(e.pos, format!("function `{}` defined twice", e.name));
         }
         let params: Vec<Ty> = e.params.iter().map(|p| types.resolve(&p.ty)).collect::<R<_>>()?;
@@ -1341,6 +1341,26 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             Some(t) => types.resolve(t)?,
             None => Ty::Unit,
         };
+        // the same function declared again, by another file: it has to be the same declaration
+        if let Some(f) = fns.get(&e.name) {
+            let earlier = || prog.externs[..k].iter().filter(|x| x.name == e.name);
+            let place = |x: &ExternDef| match x.pos.file == e.pos.file {
+                true => format!("on line {}", x.pos.line),
+                false => format!("in {}:{}", prog.files[x.pos.file as usize].path, x.pos.line),
+            };
+            if f.params != params || f.ret != ret {
+                let show = |ps: &[Ty], r: &Ty| types.show(&Ty::FnPtr(ps.to_vec(), Box::new(r.clone())));
+                let first = place(earlier().next().unwrap());
+                return err(e.pos, format!("`{}` is declared here as `{}`, but as `{}` {first}", e.name, show(&params, &ret), show(&f.params, &f.ret)));
+            }
+            if let (Some(l), Some(x)) = (&e.lib, earlier().find(|x| x.lib.is_some())) {
+                let other = x.lib.as_ref().unwrap();
+                if !l.eq_ignore_ascii_case(other) {
+                    return err(e.pos, format!("`{}` is declared here in \"{l}\", but in \"{other}\" {}", e.name, place(x)));
+                }
+            }
+            continue;
+        }
         let (sig, abi) = types.c_sig(&*module, &params, &ret, true, e.pos, &format!("extern fn `{}`", e.name))?;
         let id = module.declare_function(&e.name, Linkage::Import, &sig).unwrap();
         fns.insert(e.name.clone(), FnInfo { name: e.name.clone(), idx: usize::MAX, open: false, type_args: Vec::new(), given: Vec::new(), by_name: false, used: String::new(), inline: false, has_return: false, id, params, ret, cabi: Some(abi) });
