@@ -1830,6 +1830,12 @@ fn append() {
     }
 }
 
+#[test]
+fn building_text() {
+    expected_output("text.k", &[]);
+    expected_output("text.k", &["--debug", "--verify"]);
+}
+
 // `format` of a `Vec<u8>`: values of its own text, more than the runtime collects, exactly full
 const APPEND_FORMAT: &str = r#"
 struct H { n: i64, out: Vec<u8> }

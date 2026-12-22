@@ -42,12 +42,15 @@ fn count(n: *Counts, source: [u8]) {
 // the names that occur most often; among equals, the one seen first
 fn show(n: *Counts, lines: i64) {
     let all = n.names.all;
+    let mut out: Vec<u8> = Vec::new();
+    defer free(out.ptr);
     for line in 0..min(lines, all.len) {
         let mut best = &all[0];
         for e in all { if e.value > best.value { best = &e; } }
-        print("{:5} {}", best.value, best.key);
+        out.format("{:5} {}\n", best.value, best.key);
         best.value = 0;
     }
+    if out.len > 0 { print(out[..out.len - 1]); }
 }
 
 fn main() -> i64 {
@@ -66,8 +69,8 @@ fn main() -> i64 {
         texts.push(s);
         count(&n, s);
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1341 tokens, 75 different names
-    if let Some(c) = get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 10 times
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1400 tokens, 78 different names
+    if let Some(c) = get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 9 times
     show(&n, 5);
     //=    33 Token
     //=    30 at

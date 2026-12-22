@@ -89,7 +89,7 @@ fn parse(text: *u8) -> Result<*Expr, Fault> {
 
 fn simplified(text: *u8) {
     match parse(text) {
-        Ok(e) => show(simplify(e), 0),
+        Ok(e) => print_tree(simplify(e)),
         Err(Fault::NoValue(at)) => print("{}: a value is missing at {}", text, at),
         Err(Fault::NoBracket(at)) => print("{}: a `)` is missing at {}", text, at),
         Err(Fault::Rest(at)) => print("{}: more text at {}", text, at),
@@ -136,23 +136,32 @@ fn simplify(e: *Expr) -> *Expr {
     }
 }
 
-fn show(e: *Expr, depth: i64) {
-    let indent = "            "[12 - depth * 2..12].ptr;
+// one line for each node, with a line break before it
+fn show(out: *Vec<u8>, e: *Expr, depth: i64) {
+    out.push('\n');
+    for _ in 0..depth { out.append("  "); }
     match e {
-        Expr::Num(n) => print("{}{}", indent, n),
-        Expr::X => print("{}x", indent),
-        Expr::Neg(a) => { print("{}neg", indent); show(a, depth + 1); }
+        Expr::Num(n) => out.format("{}", n),
+        Expr::X => out.append("x"),
+        Expr::Neg(a) => { out.append("neg"); show(out, a, depth + 1); }
         Expr::Binary(op, a, b) => {
-            print("{}{}", indent, match op { Op::Add => "add", Op::Sub => "sub", Op::Mul => "mul", Op::Div => "div" });
-            show(a, depth + 1);
-            show(b, depth + 1);
+            out.append(match op { Op::Add => "add", Op::Sub => "sub", Op::Mul => "mul", Op::Div => "div" });
+            show(out, a, depth + 1);
+            show(out, b, depth + 1);
         }
     }
 }
 
+fn print_tree(e: *Expr) {
+    let mut out: Vec<u8> = Vec::new();
+    defer free(out.ptr);
+    show(&out, e, 0);
+    print(out[1..]);
+}
+
 fn main() {
     let Ok(e) = parse("2 * (3 + x) - -4 / 8") else { return; };
-    show(e, 0);
+    print_tree(e);
     //= sub
     //=   mul
     //=     2

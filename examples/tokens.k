@@ -100,17 +100,20 @@ fn count(tokens: [Token]) -> Count {
     n
 }
 
-// A name before a `(` is a call, or a definition if there is a `fn` before the name.
-// This looks at the tokens around one, so it needs all of them.
+// A name before a `(` is a call, or a definition if there is a `fn` before the name: a line for each
+// function, with those that it calls. This looks at the tokens around one, so it needs all of them.
 fn functions(tokens: [Token]) {
+    let mut out: Vec<u8> = Vec::new();
+    defer free(out.ptr);
     for i in 1..tokens.len - 1 {
         let Token::Name(name) = tokens[i] else { continue; };
         let Token::Sign('(') = tokens[i + 1] else { continue; };
         match tokens[i - 1] {
-            Token::Key(Word::Fn) => print("fn {}", name),
-            _ => print("  calls {}", name),
+            Token::Key(Word::Fn) => { if out.len > 0 { out.push('\n'); } out.format("fn {}:", name); }
+            _ => { out.push(' '); out.append(name); }
         }
     }
+    print(out[..]);
 }
 
 // Does every bracket have its partner? Those that are open wait on a stack; `pop` takes the last one.
@@ -167,11 +170,8 @@ fn main() {
     print("{} numbers, their sum is {}", n.numbers, n.total);                       //= 3 numbers, their sum is 84
     print("{} characters of text, {} signs, {} arrow", n.text, n.signs, n.arrows);  //= 3 characters of text, 30 signs, 1 arrow
     functions(tokens[..]);
-    //= fn gcd
-    //=   calls gcd
-    //= fn main
-    //=   calls gcd
-    //=   calls print
+    //= fn gcd: gcd
+    //= fn main: gcd print
 
     check(program);                         //= the brackets match
     check("f(a[1], { b)");                  //= token 7 is closed by token 9, another bracket
