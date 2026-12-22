@@ -1897,6 +1897,69 @@ fn append_format() {
     }
 }
 
+// arena.k and sort.k
+#[test]
+fn arena_and_sort() {
+    expected_output("type_names.k", &[]);
+    expected_output("type_names.k", &["--debug", "--verify"]);
+    let d = dir("arena_and_sort");
+    for lib in ["arena.k", "sort.k"] {
+        std::fs::copy(example(lib), d.join(lib)).unwrap();
+    }
+    // every type is aligned, nothing overlaps, large things do not end a block, and a short sort is stable, too
+    let src = source(&d, "uses.k", r#"
+use "arena.k";
+use "sort.k";
+struct P { a: u8, b: f64, c: i32 }
+struct N { key: i64, at: i64 }
+inline fn by_key(a: N, b: N) -> bool { a.key < b.key }
+fn main() {
+    let mut a = Arena { .. };
+    let mut bad = 0;
+    let mut bytes: Vec<[u8]> = Vec::new();
+    for i in 0..5000 {
+        let p = keep_one(&a, P { a: 1, b: i as f64, c: 7 });
+        let s = keep::<u8>(&a, "abc");
+        let v = keep_one(&a, f32x8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, i as f32));
+        let w = room::<i16>(&a, 3);
+        if p as i64 % 8 != 0 || v as i64 % 16 != 0 || w.ptr as i64 % 2 != 0 || w[0] != 0 || w[2] != 0 { bad += 1; }
+        w[1] = -1;
+        bytes.push(s);
+        if s != "abc" || p.b != i as f64 || v[0][7] != i as f32 || p.c != 7 { bad += 1; }
+    }
+    for s in bytes { if s != "abc" { bad += 1; } }
+    let before = a.block.ptr;
+    let big = room::<i64>(&a, 1000000);
+    big[999999] = 1;
+    if a.block.ptr != before { bad += 1; }
+    print("{} bad, {} empty", bad, room::<i64>(&a, 0).len);
+    free_all(&a);
+    print("{} blocks", a.all.len);
+    print(keep::<u8>(&a, "again"));
+    free_all(&a);
+    let mut r = 1u32;
+    for n in 0..200 {
+        let v = alloc::<N>(n)[0..n];
+        for mut x in v, i in 0.. { r = r * 1664525 + 1013904223; x = N { key: (r >> 8) as i64 % 10, at: i }; }
+        sort(v, by_key);
+        for i in 1..n { if v[i].key < v[i - 1].key || v[i].key == v[i - 1].key && v[i].at < v[i - 1].at { bad += 1; } }
+        free(v.ptr);
+    }
+    print("{} bad", bad);
+}
+"#);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("0 bad, 0 empty\n0 blocks\nagain\n0 bad\n".into(), String::new()));
+        }
+    }
+    let src = source(&d, "freed.k", "use \"arena.k\";\nfn main() {\n let mut a = Arena { .. }; let p = keep_one(&a, 5); free_all(&a);\n print(p[0]); }");
+    for o in both_with(&src, &d, &["--debug"]) {
+        let e = text(&o.stderr);
+        assert!(e.contains("of memory that was freed") && e.contains("freed.k:4"), "{e}");
+    }
+}
+
 // `<`, `<=`, `>`, `>=` of `[u8]`: by the bytes, and a text before those that start with it
 const TEXT_ORDER: &str = r#"
 struct W { t: [u8], n: i64 }
