@@ -1881,6 +1881,7 @@ struct Elements {
     n: Option<i64>,
     len: Option<Value>,
     ro: Option<String>, // names an immutable array
+    unnamed: bool,      // an array that only this `for` has
 }
 
 #[derive(Clone, PartialEq)]
@@ -2010,11 +2011,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn bind(&mut self, name: &str, ty: &Ty, vals: &[Value], mutable: bool) -> Local {
         let in_mem = self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
-            let (size, align) = self.types.size_align(ty);
-            let ss = self.slot(size, align);
-            let addr = self.b.ins().stack_addr(types::I64, ss, 0);
-            let place = Place::Mem { ty: ty.clone(), addr, off: 0, ro: None };
-            self.write(&place, &V { ty: ty.clone(), vals: vals.to_vec() });
+            let addr = self.put_in_slot(V { ty: ty.clone(), vals: vals.to_vec() });
             return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None };
         }
         let vars = self.new_vars(ty);
@@ -2022,6 +2019,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
             self.b.def_var(*var, *val);
         }
         Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None }
+    }
+
+    // put `v` in a stack slot of its own, and give the address
+    fn put_in_slot(&mut self, v: V) -> Value {
+        let (size, align) = self.types.size_align(&v.ty);
+        let ss = self.slot(size, align);
+        let addr = self.b.ins().stack_addr(types::I64, ss, 0);
+        self.write(&Place::Mem { ty: v.ty.clone(), addr, off: 0, ro: None }, &v);
+        addr
     }
 
     fn lookup(&self, name: &str) -> Option<&Local> {
@@ -2456,6 +2462,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `for k in 0..xs.len { body }` where x means xs[k], y means ys[k] and i means 0 + k.
     // The slices are evaluated once, in written order. The first one says how many times;
     // with --debug the others must have the same length. The elements need no check then.
+    // An array without a name, like `[a, b]`, is kept in memory as a local one would be.
     fn for_each(&mut self, items: &[ForItem], body: &Block) -> R<()> {
         let mut over = Vec::new(); // in the order of the items; numbers: type, variable, does it start at 0
         let mut count: Option<(Option<i64>, Value)> = None;
@@ -2480,10 +2487,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 continue;
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
-            let Some(e) = self.elements(base, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
+            let Some(e) = self.elements(base, true, "a `for` goes over arrays, slices and ranges (`a..b`)")? else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
             if let (true, Some(name)) = (it.mutable, &e.ro) {
                 return err(it.pos, format!("`{}` cannot be `mut`: declare `{name}` with `{}`", it.name, self.how_mutable(name)));
+            }
+            if it.mutable && e.unnamed {
+                return err(it.pos, format!("`{}` cannot be `mut`: the array has no name, so nothing could read what is stored in it", it.name));
             }
             let len = match (e.len, e.n) {
                 (Some(len), _) => len,
@@ -2701,15 +2711,25 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // The elements that `base` has or points to; None if the code there does not go on.
-    // `other` is the error for a value without elements.
-    fn elements(&mut self, base: &Expr, other: &str) -> R<Option<Elements>> {
+    // `other` is the error for a value without elements. `in_for`: an array that is a value is put
+    // into memory, and string literals in it are `[u8]` if nothing else in it is a `*u8`.
+    fn elements(&mut self, base: &Expr, in_for: bool, other: &str) -> R<Option<Elements>> {
         let bp = if Self::is_place(base) {
             match self.base_place(base)? {
                 Some(p) => p,
                 None => return Ok(None),
             }
         } else {
-            let v = self.expr(base, None)?;
+            let texts = match &base.kind {
+                ExprKind::ArrayLit(xs) if in_for => {
+                    let text = Ty::Slice(Box::new(Ty::U8));
+                    let is_literal = |x: &&Expr| matches!(x.kind, ExprKind::Str(_));
+                    let fits = xs.iter().any(|x| is_literal(&x)) && xs.iter().find(|x| !is_literal(x)).is_none_or(|x| self.type_of(x).as_ref() == Some(&text));
+                    fits.then(|| Ty::Array(Box::new(text), xs.len() as u32))
+                }
+                _ => None,
+            };
+            let v = self.expr(base, texts.as_ref())?;
             if self.term {
                 return Ok(None);
             }
@@ -2717,18 +2737,22 @@ impl<'a, 'f> FnCx<'a, 'f> {
         };
         Ok(Some(match bp.ty().clone() {
             Ty::Array(elem, n) => {
+                if let (true, Place::Val(v)) = (in_for, &bp) {
+                    let addr = self.put_in_slot(v.clone());
+                    return Ok(Some(Elements { elem: *elem, addr, off: 0, n: Some(n as i64), len: None, ro: None, unnamed: true }));
+                }
                 let Place::Mem { addr, off, ro, .. } = bp else {
                     return err(base.pos, "cannot take a slice of a temporary array (store it in a variable first)");
                 };
-                Elements { elem: *elem, addr, off, n: Some(n as i64), len: None, ro }
+                Elements { elem: *elem, addr, off, n: Some(n as i64), len: None, ro, unnamed: false }
             }
             Ty::Slice(elem) | Ty::List(elem) => {
                 let s = self.read(&bp);
-                Elements { elem: *elem, addr: s.vals[0], off: 0, n: None, len: Some(s.vals[1]), ro: None }
+                Elements { elem: *elem, addr: s.vals[0], off: 0, n: None, len: Some(s.vals[1]), ro: None, unnamed: false }
             }
             Ty::Ptr(elem) => {
                 self.sized(&elem, base.pos)?;
-                Elements { elem: *elem, addr: self.read(&bp).vals[0], off: 0, n: None, len: None, ro: None }
+                Elements { elem: *elem, addr: self.read(&bp).vals[0], off: 0, n: None, len: None, ro: None, unnamed: false }
             }
             t => return err(base.pos, format!("{other}, found `{}`", self.show(&t))),
         }))
@@ -2737,7 +2761,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // `x[from..to]`: a slice of an array in memory, of another slice, or of what a pointer
     // points to (which has no end of its own, so `to` must be given).
     fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, pos: Pos) -> R<V> {
-        let Some(e) = self.elements(base, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
+        let Some(e) = self.elements(base, false, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
         let Elements { elem, addr, off, n, len, .. } = e;
         if n.is_none() && len.is_none() && to.is_none() {
             return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");

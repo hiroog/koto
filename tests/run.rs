@@ -374,10 +374,61 @@ fn for_each_errors() {
         ("for x in a, i in 0.. { i = 2; }", "cannot assign to `i`: declare it with `let mut`"),
         ("for x in a, i in 0.5.. { }", "for-range must be over integers, found `f64`"),
         ("for x in a, x in s { }", "`x` is there twice in this `for`"),
+        ("for mut x in [s[0], 2] { }", "`x` cannot be `mut`: the array has no name, so nothing could read what is stored in it"),
+        ("for x in [1, 2], y in [1, 2, 3] { }", "this `for` goes over 2 elements, but here the length is 3"),
+        ("for x in [1, 2][..] { }", "cannot take a slice of a temporary array (store it in a variable first)"),
     ] {
         let e = compile_error(&d, &format!("static table: [i32; 3] = [1, 2, 3];\nstatic mut grid: [[i32; 2]; 2];\nfn main() {{ let a = [1i32, 2, 3, 4]; let s = a[..]; {line} }}"));
         assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
     }
+}
+
+// `for x in [a, b]`: an array without a name
+#[test]
+fn for_each_of_unnamed() {
+    let d = dir("for_each_of_unnamed");
+    let src = source(&d, "t.k", r#"
+struct P { x: i32, y: f64 }
+struct Q { at: [P; 2], n: i64 }
+static mut calls: i64 = 0;
+fn note(x: i64) -> i64 { calls = calls * 10 + x; x }
+fn three() -> [i64; 3] { calls += 1; [7, 8, 9] }
+fn make() -> Q { Q { at: [P { x: 1, y: 0.5 }, P { x: 2, y: 1.5 }], n: 3 } }
+inline fn sum(a: i64, b: i64) -> i64 { let mut t = 0; for x in [a, b] { if x == 100 { return -1; } t += x; } t }
+fn first(k: i64) -> Option<i64> { for x in [half(k)?, 5] { return Some(x); } None }
+fn half(k: i64) -> Option<i64> { if k % 2 == 0 { Some(k / 2) } else { None } }
+fn never() -> i64 { for x in [1, { return 5; }] { print(x); } 0 }
+fn main() {
+    for x in [note(1), note(2), note(3)], i in 0.. { print("{} {} {}", i, x, calls); }
+    for s in ["ab", "", "cde"] { print("{} {}", s, s.len); }
+    let t: [u8] = "text"; for s in ["x", t] { print("{}", s.len); }
+    for x in three() { print(x); } print(calls);
+    for p in make().at { print("{} {}", p.x, p.y); }
+    for p in [P { x: 5, y: 2.5 }, P { x: 6, y: 3.5 }], z in [0; 2] { print("{} {}", p.x, p.y + z as f64); }
+    let mut a = 1; let mut b = 2; for p in [&a, &b] { p[0] += 10; } print(a + b);
+    for i in 0..3 { for x in [i, i * i] { if x == 4 { break; } if x == 1 { continue; } print(x); } }
+    for row in [[1, 2], [3, 4]] { for x in row { print(x); } }
+    for x in [[1, 2], [3, 4]][1] { print(x); }
+    print(sum(3, 4)); print(sum(100, 1)); print(sum(sum(1, 2), sum(3, 4)));
+    print(match first(8) { Some(x) => x, None => -1 }); print(match first(7) { Some(x) => x, None => -1 }); print(never());
+    for x in if a > 0 { [1.5, 2.5] } else { [0.0, 0.0] } { print(x); }
+    let mut keep: *i32 = null; for x in [4i32, 5, 6] { if x == 5 { keep = &x; } } print(keep[0]);
+}
+"#);
+    let want = "0 1 123|1 2 123|2 3 123|ab 2| 0|cde 3|1|4|7|8|9|124|1 0.5|2 1.5|5 2.5|6 3.5|23|0|0|2|1|2|3|4|3|4|7|-1|10|4|-1|5|1.5|2.5|5|";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout).replace('\n', "|"), text(&o.stderr)), (want.into(), String::new()));
+        }
+    }
+    // string literals are `[u8]`, but next to a `*u8` they are that
+    numbers("unnamed_texts", "fn main() { let p: *u8 = \"abc\"; for x in [\"b\", p] { print(x[0]); } let t: [u8] = \"ab\"; for x in [t, \"a\"] { print(x.len); } }", "98 97 2 1");
+    // the same machine code as with a name
+    let asm = |name: &str, line: &str| {
+        let src = source(&d, name, &format!("fn f(a: i64, b: i64) -> i64 {{ let mut t = 0; {line} {{ t += x; }} t }}\nfn main() {{ print(f(1, 2)); }}"));
+        text(&output(command(Path::new(KOTO)).arg(&src).args(["--clif", "--asm"])).stdout)
+    };
+    assert_eq!(asm("named.k", "let s = [a, b, 3]; for x in s"), asm("unnamed.k", "for x in [a, b, 3]"));
 }
 
 #[test]
