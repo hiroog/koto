@@ -1,6 +1,10 @@
 // A syntax tree: parses a line like `2 * (3 + x)`, prints the tree, evaluates it, and simplifies it.
 // The nodes are the variants of one enum, and every function on the tree is one `match`.
+// The nodes lie in an arena (arena.k): no function has to know which ones are not needed any more, also not after
+// an error, and at the end all are given back at once.
 // What follows `//=` on a line is the expected output (tests/run.rs checks them, for the JIT and for an exe).
+use "arena.k";
+
 enum Op { Add, Sub, Mul, Div }
 
 enum Expr {
@@ -10,15 +14,9 @@ enum Expr {
     Binary(Op, *Expr, *Expr),
 }
 
-fn new<T>(x: T) -> *T {
-    let p = alloc::<T>(1);
-    p[0] = x;
-    p
-}
-
 // ---- parser: one function per level. An `Err` says where the text is wrong, and `?` hands it on.
 
-struct Parser { text: *u8, at: i64 }
+struct Parser { text: *u8, at: i64, nodes: *Arena }
 
 enum Fault { NoValue(i64), NoBracket(i64), Rest(i64) }     // the place in the text
 
@@ -37,7 +35,7 @@ fn sum(p: *Parser) -> Result<*Expr, Fault> {
             _ => return Ok(left),
         };
         p.at += 1;
-        left = new(Expr::Binary(op, left, product(p)?));
+        left = keep_one(p.nodes, Expr::Binary(op, left, product(p)?));
     }
 }
 
@@ -50,15 +48,15 @@ fn product(p: *Parser) -> Result<*Expr, Fault> {
             _ => return Ok(left),
         };
         p.at += 1;
-        left = new(Expr::Binary(op, left, factor(p)?));
+        left = keep_one(p.nodes, Expr::Binary(op, left, factor(p)?));
     }
 }
 
 fn factor(p: *Parser) -> Result<*Expr, Fault> {
     match peek(p) {
         '0'..='9' => Ok(number(p)),
-        'x' => { p.at += 1; Ok(new(Expr::X)) }
-        '-' => { p.at += 1; Ok(new(Expr::Neg(factor(p)?))) }
+        'x' => { p.at += 1; Ok(keep_one(p.nodes, Expr::X)) }
+        '-' => { p.at += 1; Ok(keep_one(p.nodes, Expr::Neg(factor(p)?))) }
         '(' => {
             p.at += 1;
             let e = sum(p)?;
@@ -75,21 +73,23 @@ fn number(p: *Parser) -> *Expr {
     loop {
         match p.text[p.at] {
             '0'..='9' => n = n * 10.0 + ((p.text[p.at] - '0') as f64),
-            _ => return new(Expr::Num(n)),
+            _ => return keep_one(p.nodes, Expr::Num(n)),
         }
         p.at += 1;
     }
 }
 
-fn parse(text: *u8) -> Result<*Expr, Fault> {
-    let mut p = Parser { text: text, at: 0 };
+fn parse(nodes: *Arena, text: *u8) -> Result<*Expr, Fault> {
+    let mut p = Parser { text: text, at: 0, nodes: nodes };
     let e = sum(&p)?;
     if peek(&p) == 0 { Ok(e) } else { Err(Fault::Rest(p.at)) }
 }
 
 fn simplified(text: *u8) {
-    match parse(text) {
-        Ok(e) => print_tree(simplify(e)),
+    let mut nodes = Arena { .. };
+    defer free_all(&nodes);
+    match parse(&nodes, text) {
+        Ok(e) => print_tree(simplify(&nodes, e)),
         Err(Fault::NoValue(at)) => print("{}: a value is missing at {}", text, at),
         Err(Fault::NoBracket(at)) => print("{}: a `)` is missing at {}", text, at),
         Err(Fault::Rest(at)) => print("{}: more text at {}", text, at),
@@ -119,14 +119,14 @@ fn eval(e: *Expr, x: f64) -> f64 {
 fn is(e: *Expr, value: f64) -> bool { match e { Expr::Num(n) => n == value, _ => false } }
 
 // 1 * a = a, 0 + a = a, -(-a) = a, and what has no x in it is computed
-fn simplify(e: *Expr) -> *Expr {
+fn simplify(nodes: *Arena, e: *Expr) -> *Expr {
     let s = match e {
         Expr::Num(_) | Expr::X => return e,
-        Expr::Neg(a) => new(Expr::Neg(simplify(a))),
-        Expr::Binary(op, a, b) => new(Expr::Binary(op, simplify(a), simplify(b))),
+        Expr::Neg(a) => keep_one(nodes, Expr::Neg(simplify(nodes, a))),
+        Expr::Binary(op, a, b) => keep_one(nodes, Expr::Binary(op, simplify(nodes, a), simplify(nodes, b))),
     };
     match s {
-        Expr::Neg(Expr::Num(_)) | Expr::Binary(_, Expr::Num(_), Expr::Num(_)) => new(Expr::Num(eval(s, 0.0))),
+        Expr::Neg(Expr::Num(_)) | Expr::Binary(_, Expr::Num(_), Expr::Num(_)) => keep_one(nodes, Expr::Num(eval(s, 0.0))),
         Expr::Neg(Expr::Neg(a)) => a,
         Expr::Binary(Op::Add, a, b) => if is(a, 0.0) { b } else if is(b, 0.0) { a } else { s },
         Expr::Binary(Op::Mul, a, b) => if is(a, 1.0) { b } else if is(b, 1.0) { a } else { s },
@@ -160,7 +160,9 @@ fn print_tree(e: *Expr) {
 }
 
 fn main() {
-    let Ok(e) = parse("2 * (3 + x) - -4 / 8") else { return; };
+    let mut nodes = Arena { .. };
+    defer free_all(&nodes);
+    let Ok(e) = parse(&nodes, "2 * (3 + x) - -4 / 8") else { return; };
     print_tree(e);
     //= sub
     //=   mul

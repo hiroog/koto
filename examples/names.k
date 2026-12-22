@@ -1,4 +1,5 @@
 // A hash table from names to values of any type, for programs that say `use "names.k";` (count_names.k).
+use "arena.k";
 
 // `all` has the names in the order in which they are first seen. `slots` is searched from the
 // place that the hash gives until the name or a 0 is found; its length is a power of two.
@@ -67,7 +68,7 @@ fn get<V>(m: *Map<V>, key: [u8]) -> Option<*V> {
     if slot == 0 { None } else { Some(&m.all[slot as i64 - 1].value) }
 }
 
-// The value of a name; a new one gets `value`. The text of the name is not copied.
+// The value of a name; a new one gets `value`. The text of the name is not copied (`get_or_keep` does that).
 fn get_or_add<V>(m: *Map<V>, key: [u8], value: V) -> *V {
     // at most 3/4 full, so there is always a 0 to find
     if m.all.len * 4 >= m.slots.len * 3 { grow(m); }
@@ -79,4 +80,12 @@ fn get_or_add<V>(m: *Map<V>, key: [u8], value: V) -> *V {
     }
     let k = m.slots[at] as i64 - 1;
     &m.all[k].value
+}
+
+// The same, for a name whose text does not stay: that of a new one is copied into the arena.
+fn get_or_keep<V>(m: *Map<V>, texts: *Arena, key: [u8], value: V) -> *V {
+    let n = m.all.len;
+    let v = get_or_add(m, key, value);
+    if m.all.len > n { m.all[n].key = keep(texts, key); }
+    v
 }
