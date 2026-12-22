@@ -6,7 +6,7 @@ inline fn value(n: *Node) -> i32 { n.value }
 
 fn sum(list: *Node, count: i32) -> i32 {
     let mut n = list;
-    let mut total = 0i32;
+    let mut total = 0;
     for i in 0..count {
         total += value(n);          // line 5, inline in sum: the third node does not exist
         n = n.next;

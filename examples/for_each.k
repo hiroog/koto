@@ -10,7 +10,7 @@ static mut grid: [[i16; 4]; 3];
 static mut rows: [Row; 2];
 
 fn sum(s: [i32]) -> i32 {
-    let mut t = 0i32;
+    let mut t = 0;
     for x in s { t += x; }                          // x is another name for the element: reading it loads it
     t
 }
@@ -29,7 +29,7 @@ fn move_all(balls: [Ball], dt: f32) {
 fn add(to: [i32], a: [i32], b: [i32]) { for mut t in to, x in a, y in b { t = x + y; } }
 
 fn dot(a: [f32], b: [f32]) -> f32 {
-    let mut t = 0.0f32;
+    let mut t = 0.0;
     for x in a, y in b { t += x * y; }
     t
 }
@@ -53,14 +53,14 @@ fn main() -> i64 {
     print(largest(primes[..])[0]);                  //= 13
 
     // an array needs no `[..]`
-    let mut a = [5i32, 3, 9, 1];
+    let mut a = [5, 3, 9, 1];
     for mut x in a { x = x * 2; }
     for x in a, i in 10i32.. { print("{} {}", i, x); }
     //= 10 10
     //= 11 6
     //= 12 18
     //= 13 2
-    let mut b = [0i32; 4];
+    let mut b = [0; 4];
     fill(b[..], 100);
     add(b[..], a[..], b[..]);
     print("{} {} {} {}", b[0], b[1], b[2], b[3]);   //= 110 106 118 102
@@ -86,7 +86,7 @@ fn main() -> i64 {
     free(balls.ptr);
 
     // an element that is an array itself
-    for mut row in grid, y in 0i16.. { for mut cell in row, x in 0i16.. { cell = y * 10 + x; } }
+    for mut row in grid, y in 0.. { for mut cell in row, x in 0.. { cell = y * 10 + x; } }
     print("{} {} {}", grid[0][3], grid[1][0], grid[2][3]);          //= 3 10 23
     for mut row in rows { for mut c in row.cells, p in primes[3..] { c += p; } }
     print("{} {}", rows[0].cells[0], rows[1].cells[2]);             //= 7 13
@@ -96,7 +96,7 @@ fn main() -> i64 {
     let mut total = splat::<f32x4>(0.0);
     for q in v { total += q * splat::<f32x4>(q.x); }
     print("{} {}", total.x, total.w);               //= 1.25 4.25
-    let f = [1.0f32, 2.0, 3.0];
+    let f = [1.0, 2.0, 3.0];
     print(dot(f[..], f[1..].ptr[-1..2]));           //= 14
 
     // an array that is written right here: it is made once, before the loop

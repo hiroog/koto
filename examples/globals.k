@@ -51,7 +51,7 @@ fn main() -> i64 {
     print(big[99999]); print(big[i]);               // 200 0
     print(flags);                                   // 280
     print(wrapped);                                 // 4
-    let mut s = 0i32;
+    let mut s = 0;
     for k in 0..5 { s += primes[k]; }
     print(s);                                       // 28
     print(strlen(names[1])); print(strlen(names[i + 1]));   // 5 0

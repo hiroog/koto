@@ -323,12 +323,12 @@ fn create_buffer(size: u32, bind: u32, usage: i32, data: *void, out: **ID3D11Buf
 // 4 vertices and 2 triangles for each of the 6 faces of the cube from -1 to 1
 fn create_cube() {
     let mut vertices = [Vertex { .. }; VERTICES];
-    let mut indices = [0u16; INDICES];
+    let mut indices = [0; INDICES];
     for f in 0..6 {
         let a = f % 3;                              // the axis of the normal
         let b = (a + 1) % 3;
         let c = (a + 2) % 3;
-        let s = if f < 3 { 1.0f32 } else { -1.0 };
+        let s = if f < 3 { 1.0 } else { -1.0 };
         for k in 0..4 {                             // clockwise, seen from outside
             let v = &vertices[f * 4 + k];
             v.normal[a] = s;
@@ -416,7 +416,7 @@ fn draw_particles() {
     let b = particle_buffer;
     let bytes = PARTICLES as u32 * 4;               // of one array
     let buffers = [b, b, b, b];
-    let strides = [4u32, 4, 4, 4];
+    let strides = [4, 4, 4, 4];
     let offsets = [0, bytes, bytes * 2, bytes * 3];
     c.lpVtbl.IASetVertexBuffers(c, 0, 4, &buffers[0], &strides[0], &offsets[0]);
     c.lpVtbl.IASetInputLayout(c, particle_layout);

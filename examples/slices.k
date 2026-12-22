@@ -9,7 +9,7 @@ static mut line: [u8; 32];
 static mut selected: [i32];                         // no initializer: null, length 0
 
 fn sum(s: [i32]) -> i32 {
-    let mut t = 0i32;
+    let mut t = 0;
     for i in 0..s.len { t += s[i]; }
     t
 }
@@ -38,7 +38,7 @@ inline fn last(s: [i32]) -> i32 { s[s.len - 1] }
 fn first(s: [i32], n: i64) -> [i32] { s[..min(n, s.len)] }
 
 fn width(m: *Mesh) -> f32 {
-    let mut w = 0.0f32;
+    let mut w = 0.0;
     for i in 0..m.order.len { w = max(w, m.points[m.order[i]].x); }
     w
 }
@@ -48,7 +48,7 @@ fn main() -> i64 {
     print(sum(primes[..]));                         //= 41
     print(sum(primes[1..4]));                       //= 15
     print("{} {}", sum(primes[4..]), sum(primes[..2]));             //= 24 5
-    let mut a = [5i32, 3, 9, 1, 8, 2, 7];
+    let mut a = [5, 3, 9, 1, 8, 2, 7];
     sort(a[..]);
     print("{} {} {} {}", a[0], a[1], a[5], a[6]);   //= 1 2 8 9
     fill(a[2..5], 0);                               // the elements themselves, not a copy
@@ -73,7 +73,7 @@ fn main() -> i64 {
 
     // in structs, and with struct elements
     let points = [Vec2 { x: 1.0, y: 2.0 }, Vec2 { x: 4.5, y: 0.0 }, Vec2 { x: 9.0, y: 1.0 }];
-    let order = [1u16, 0];
+    let order = [1, 0];
     let m = Mesh { name: "two of three", points: points[..], order: order[..] };
     m.points[0].y = 6.0;
     print("{}: {} {} {}", m.name, width(&m), points[0].y, size_of::<[Vec2]>());     //= two of three: 4.5 6 16

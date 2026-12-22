@@ -42,7 +42,7 @@ fn main() -> i64 {
     print("{:x}", 0x1234 as *u8);                   //= 1234
 
     // values are computed once each, from left to right
-    let mut n = 0i32;
+    let mut n = 0;
     print("{} {} {}", next(&n), next(&n), next(&n));                //= 1 2 3
     show("v", Vec3 { x: 1.0, y: 2.0, z: 3.0 });     //= v = (1, 2.00,    3.000)
 

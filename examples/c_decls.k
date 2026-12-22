@@ -17,7 +17,7 @@ fn main() {
 
     // in arena.k: its own `memcpy`, with an `i64`
     let mut pairs = [Pair { .. }; 3];
-    for w in ["three", "one", "two"], key in [3i32, 1, 2], mut p in pairs {
+    for w in ["three", "one", "two"], key in [3, 1, 2], mut p in pairs {
         p = Pair { key: key, name: arena::keep(&a, w) };
     }
     qsort(&pairs[0], 3, size_of::<Pair>(), by_key);

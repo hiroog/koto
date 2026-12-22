@@ -72,7 +72,7 @@ fn grow<K, V>(m: *Map<K, V>) {
     let n = max(m.slots.len * 2, 8);
     free(m.slots.ptr);
     m.slots = alloc::<u32>(n)[0..n];
-    for e in m.all, number in 1u32.. {
+    for e in m.all, number in 1.. {
         let mut at = e.hash as i64 & (n - 1);
         while m.slots[at] != 0 { at = (at + 1) & (n - 1); }
         m.slots[at] = number;

@@ -51,7 +51,7 @@ fn main() -> i64 {
         bodies[i].mass = i as f32 + 1.0;
         bodies[i].pos.x = 10.0 * i as f32;
     }
-    let mut total = 0.0f32;
+    let mut total = 0.0;
     for i in 0..4 { total += bodies[i].mass * bodies[i].pos.x; }
     print(total);                         // 200
     free(bodies);

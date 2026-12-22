@@ -50,7 +50,7 @@ fn render() {
         let row = (app.pixels + y * w)[0..w];
         let sy = s[(y * 3 + t * 2) & 1023] + s[(y * 2 - t * 3) & 1023];
         let dy = y - cy;
-        for mut pixel in row, x in 0i32.. {
+        for mut pixel in row, x in 0.. {
             let dx = x - cx;
             let d = (sqrt((dx * dx + dy * dy) as f32) * 12.0) as i32;   // distance, in table steps (12 per pixel)
             let ripple = (s[(d - age * 24) & 1023] - 128) * amp / 256 * 2;

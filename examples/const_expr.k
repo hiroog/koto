@@ -33,7 +33,7 @@ fn main() -> i64 {
     print(MASK); print(TOP); print(SMALL);          // 65280 2147483647 4
     print(NEGATIVE); print(SHIFTED); print(ROUNDED);    // -6 -16 2
     print(HALF); print(WIDE);                       // 0.5 1
-    let dt = 1.0f32 / 60.0;                         // the same arithmetic at run time
+    let dt = 1.0 / 60.0;                            // the same arithmetic at run time
     print(DT == dt); print(GRAVITY == -9.8 * dt);   // 1 1
     print(scale == GRAVITY / 2.0);                  // 1
     print(VERTEX_BYTES); print(BUFFER_BYTES);       // 20 640
@@ -47,7 +47,7 @@ fn main() -> i64 {
     words[BUFFER_BYTES / 2 - 1] = 9;
     print(words[319]);                              // 9
 
-    let mut a = [0i32; COUNT];                      // in an expression, too
+    let mut a = [0; COUNT];                         // in an expression, too
     for i in 0..COUNT { a[i] = i; }
     print(a[LAST]);                                 // 31
     let b: [i32; COUNT / 8] = [2; 4];

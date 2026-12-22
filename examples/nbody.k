@@ -5,9 +5,9 @@ struct Body { pos: Vec3, vel: Vec3, mass: f32 }
 fn step(bs: [Body], dt: f32) {
     for mut a in bs {
         let pi = a.pos;
-        let mut ax = 0.0f32;
-        let mut ay = 0.0f32;
-        let mut az = 0.0f32;
+        let mut ax = 0.0;
+        let mut ay = 0.0;
+        let mut az = 0.0;
         for b in bs {
             let pj = b.pos;
             let dx = pj.x - pi.x;

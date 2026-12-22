@@ -10,8 +10,8 @@ fn main() -> i64 {
         p.y = (i % 777) as f32 * 0.1 + 1.0;
         p.vx = ((i % 13) as f32 - 6.0) * 0.1;
     }
-    let dt = 0.016f32;
-    let g = -9.8f32;
+    let dt = 0.016;
+    let g = -9.8;
     let t0 = clock();
     for s in 0..steps {
         for mut slot in ps {
