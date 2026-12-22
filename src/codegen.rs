@@ -43,6 +43,7 @@ macro_rules! val {
 }
 
 mod generic;
+mod later;
 mod list;
 mod matching;
 use generic::Generic;
@@ -1498,6 +1499,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut fbc = FunctionBuilderContext::new();
     let mut lowered: Vec<LoweredFn> = Vec::new();
     let mut unused = Unused::default();
+    let mut dropped: HashSet<FuncId> = HashSet::new(); // functions that were made for a type which a number does not have
     let mut expanded: HashSet<usize> = HashSet::new();
     let made: RefCell<Vec<&'static FnInfo>> = RefCell::default();
     let mut order: Vec<(&FnDef, ir::Signature)> = prog.fns.iter().zip(sigs).collect();
@@ -1544,9 +1546,13 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         if f.inline && expanded.contains(&info.idx) {
             continue;
         }
-        let mut func = ir::Function::with_name_signature(UserFuncName::user(0, info.id.as_u32()), sig);
-        let (mut inside, mut texts) = (HashSet::new(), Vec::new());
-        {
+        // once, or again with the types that were found for its numbers (see later.rs)
+        let mut later = later::Later::default();
+        let made_before = made.borrow().len();
+        let mut spare = VecDeque::new();
+        let (func, inside, texts) = loop {
+            let mut func = ir::Function::with_name_signature(UserFuncName::user(0, info.id.as_u32()), sig.clone());
+            let (mut inside, mut texts) = (HashSet::new(), Vec::new());
             let b = FunctionBuilder::new(&mut func, &mut fbc);
             let mut cx = FnCx {
                 b,
@@ -1558,6 +1564,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 prog,
                 expanded: &mut inside,
                 texts: &mut texts,
+                spare: &mut spare,
+                later: &mut later,
                 inline_stack: Vec::new(),
                 inline_ret: None,
                 host: &host,
@@ -1573,13 +1581,27 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 type_args: &info.type_args,
                 term: false,
             };
-            cx.function(f, info).map_err(|mut e| {
-                e.msg += &info.used;
-                e
-            })?;
-            let cfg = cx.module.target_config();
-            cx.b.finalize(cfg);
-        }
+            let result = cx.function(f, info);
+            if result.is_ok() && cx.later.is_done() {
+                let cfg = cx.module.target_config();
+                cx.b.finalize(cfg);
+                break (func, inside, texts);
+            }
+            drop(cx);
+            if let Err(mut e) = result {
+                if later.is_done() {
+                    later.explain(&mut e, &types, prog);
+                    e.msg += &info.used;
+                    return Err(e);
+                }
+            }
+            later.again();
+            fbc = FunctionBuilderContext::new();
+            // what was only made for this round
+            dropped.extend(made.borrow_mut().drain(made_before..).filter(|m| !m.inline && !m.by_name).map(|m| m.id));
+            spare = texts.into_iter().map(|t| t.0).chain(spare).collect();
+        };
+        unused.texts.extend(spare);
         expanded.extend(&inside);
         if check_only {
             unused.texts.extend(texts.iter().map(|t| t.0));
@@ -1587,6 +1609,11 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             lowered.push(LoweredFn { func, info, pos: f.pos, expanded: inside, texts });
         }
     }
+
+    for m in made.borrow().iter() {
+        dropped.remove(&m.id);
+    }
+    unused.fns.extend(dropped);
 
     // Of a function with types as parameters that nothing uses, only the names are checked.
     for (f, k) in prog.fns.iter().zip(0..).filter(|(f, _)| !f.types.is_empty()) {
@@ -1890,11 +1917,12 @@ struct Local {
     // A koto function that was given to this function, or to the `inline fn` that is being expanded. It is known here,
     // so there is no value for it: a call is a call of that function.
     func: Option<&'static FnInfo>,
+    number: Option<u32>, // its type is that of a number which is written without one (see later.rs)
 }
 
 impl Local {
     fn function(ty: Ty, func: &'static FnInfo) -> Local {
-        Local { ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: Some(func) }
+        Local { ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: Some(func), number: None }
     }
 }
 
@@ -1979,6 +2007,8 @@ struct FnCx<'a, 'f> {
     prog: &'a Program,
     expanded: &'a mut HashSet<usize>, // inline fns expanded in this function
     texts: &'a mut Vec<(DataId, Vec<u8>)>, // its string literals
+    spare: &'a mut VecDeque<DataId>, // for string literals: declared when the function was lowered before
+    later: &'a mut later::Later,
     inline_stack: Vec<(&'a FnInfo, Pos)>, // inline fns being expanded right now, and where they are used
     used: &'a str,                    // `FnInfo::used` of the function
     inline_ret: Option<ir::Block>,    // `return` inside an expanded inline fn jumps here
@@ -2029,7 +2059,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // a string literal of this function: it is in the program only if the function is
     fn text_data(&mut self, bytes: &[u8]) -> ir::GlobalValue {
-        let id = self.module.declare_anonymous_data(false, false).unwrap();
+        let id = self.spare.pop_front().unwrap_or_else(|| self.module.declare_anonymous_data(false, false).unwrap());
         self.texts.push((id, bytes.to_vec()));
         self.module.declare_data_in_func(id, self.b.func)
     }
@@ -2054,13 +2084,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let in_mem = *ty != Ty::Format && self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
             let addr = self.put_in_slot(V { ty: ty.clone(), vals: vals.to_vec() });
-            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None };
+            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None, number: None };
         }
         let vars = self.new_vars(ty);
         for (var, val) in vars.iter().zip(vals) {
             self.b.def_var(*var, *val);
         }
-        Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None }
+        Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None, number: None }
     }
 
     // put `v` in a stack slot of its own, and give the address
@@ -2313,7 +2343,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     Some(t) => Some(self.resolve(t)?),
                     None => None,
                 };
-                let v = self.expr(init, declared.as_ref())?;
+                let (number, known) = if ty.is_none() { self.open_number(init) } else { (None, None) };
+                let v = self.expr(init, declared.as_ref().or(known.as_ref())).map_err(|e| self.first_value_error(e, number, &known))?;
                 if self.term {
                     return Ok(());
                 }
@@ -2323,7 +2354,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 if v.ty == Ty::Unit && self.type_args.is_empty() { // (a `T` may be `()`)
                     return err(*pos, format!("`{name}` would have type `()`"));
                 }
-                let local = self.bind(name, &v.ty, &v.vals, *mutable);
+                let mut local = self.bind(name, &v.ty, &v.vals, *mutable);
+                local.number = self.opened(number, &v.ty);
                 self.scopes.last_mut().unwrap().insert(name.clone(), local);
             }
             Stmt::LetElse(l) => {
@@ -2340,7 +2372,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 self.assignable(&place, target.pos, *pos)?;
                 let pty = place.ty().clone();
-                let rhs = self.expr(value, Some(&pty))?;
+                let rhs = self.expr_like(value, &pty, target)?;
                 if self.term {
                     return Ok(());
                 }
@@ -2431,7 +2463,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.def_var(iv, s.vals[0]);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
                 self.count(&[iv], cc, e.vals[0], body, |_| {
-                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None })])
+                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, number: None })])
                 })?;
             }
             Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
@@ -2566,7 +2598,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                             let i = if t == types::I64 { k } else { s.b.ins().ireduce(t, k) };
                             s.b.def_var(var, i);
                         }
-                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None }
+                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None, number: None }
                     }
                     Ok(e) => {
                         let (size, _) = s.types.size_align(&e.elem);
@@ -2575,7 +2607,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         if e.off != 0 {
                             addr = s.b.ins().iadd_imm_s(addr, e.off as i64);
                         }
-                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None }
+                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None, number: None }
                     }
                 };
                 names.insert(it.name.clone(), local);
@@ -3119,6 +3151,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 v.ty = want.clone();
             }
         }
+        if let Some(want) = exp.filter(|t| **t != v.ty) {
+            v = self.needed(e, v, want);
+        }
         Ok(v)
     }
 
@@ -3450,6 +3485,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Some(e) => self.expr(e, result.as_ref().or(exp))?,
             None => V::unit(),
         };
+        let ev = match (&result, &then.tail) {
+            (Some(t), Some(first)) if *t != ev.ty => self.like(first, t, ev, pos),
+            _ => ev,
+        };
         let else_term = self.term;
         if !else_term {
             match &result {
@@ -3718,7 +3757,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
         } else {
             let lt = self.type_from(l, r);
             let lv = val!(self, l, lt.as_ref().or(if arith { exp } else { None }));
-            let rv = val!(self, r, Some(&lv.ty));
+            let rv = self.expr_like(r, &lv.ty, l)?;
+            if self.term {
+                return Ok(V::never());
+            }
             (lv, rv)
         };
         // comparing any pointer with a `*void` compares the addresses
@@ -4290,7 +4332,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             _ => {
                 // min / max
-                let bv = val!(self, &args[1], Some(&ty));
+                let bv = self.expr_like(&args[1], &ty, &args[0])?;
+                if self.term {
+                    return Ok(V::never());
+                }
                 self.expect_ty(args[1].pos, &ty, &bv.ty, &format!("second argument of `{name}`"))?;
                 let (x, y) = match (x, bv.vals.first()) {
                     (Some(x), Some(&y)) => (x, y),

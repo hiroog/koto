@@ -3241,3 +3241,27 @@ fn main() {
         assert!(e.contains("range 9..1 is out of bounds") && e.contains("range.k:2"), "{e}");
     }
 }
+
+// numbers without a type (see src/codegen/later.rs)
+#[test]
+fn number_types() {
+    expected_output("number_types.k", &[]);
+    expected_output("number_types.k", &["--debug", "--verify"]);
+}
+
+#[test]
+fn number_type_errors() {
+    let d = dir("number_type_errors");
+    for (code, line, want) in [
+        ("let n = 0;\na(n);\nb(n);", 6, "expected `i64`, found `i32` (the number has the type `i32` because of its use on line 5)"),
+        ("let n = 0;\nb(n);\na(n);", 5, "expected `i64`, found `i32` (the number has the type `i32` because of its use on line 6)"),
+        ("let n = 300;\nc(n);", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
+        ("let mut n = 0; let x = 1i32; let y = 2i64;\nn += x;\nn += y;", 6, "operands of Add differ: `i32` vs `i64` (use `as` to convert) (the number has the type `i32` because of its use on line 5)"),
+        ("let n = 0;\nf(n);", 5, "expected `f32`, found `i64`"),
+        ("let n = 0i64;\na(n);", 5, "expected `i32`, found `i64`"),
+        ("let n = 'a';\na(n);", 5, "expected `i32`, found `u8`"),
+    ] {
+        let e = compile_error(&d, &format!("fn a(x: i32) {{}} fn b(x: i64) {{}}\nfn c(x: u8) {{}} fn f(x: f32) {{}}\nfn main() {{\n{code}\n}}\n"));
+        assert!(e.contains(&format!("error.k:{line}:")) && e.contains(want), "{code}: {e}");
+    }
+}
