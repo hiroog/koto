@@ -7,6 +7,7 @@ use crate::ast::*;
 use crate::bind_names::BUILTIN;
 use crate::lexer::{err, CompileError, Pos};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 type R<T> = Result<T, CompileError>;
@@ -21,14 +22,40 @@ pub struct Link {
 // the file that `koto bind` is about to write
 pub const NOT_READ: u32 = u32::MAX;
 
-// a definition: its file, and its name in the whole program
 struct Def {
     file: u32,
-    name: String,
+    renamed: Option<String>, // its name in the whole program, if it is not the one that is written
     constant: bool,
 }
 
-type Table = HashMap<String, Vec<Def>>;
+impl Def {
+    fn name<'n>(&'n self, written: &'n str) -> &'n str {
+        self.renamed.as_deref().unwrap_or(written)
+    }
+}
+
+// FNV-1a: names are short, and nobody chooses them to collide
+struct Hash(u64);
+
+impl Default for Hash {
+    fn default() -> Hash {
+        Hash(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for Hash {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Table = HashMap<String, Vec<Def>, BuildHasherDefault<Hash>>;
 
 // The two names in `ExprKind::Call`, if they differ: that of a local variable, which is called
 // if it is a function pointer, and that of the function that is called if it is not.
@@ -51,7 +78,6 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
     values.extend(p.consts.iter().map(|d| (d.name.as_str(), d.pos, true)));
     values.extend(p.statics.iter().map(|d| (d.name.as_str(), d.pos, false)));
     values.extend(p.externs.iter().map(|d| (d.name.as_str(), d.pos, false)));
-    let first_fn = values.len();
     values.extend(p.fns.iter().map(|d| (d.name.as_str(), d.pos, false)));
     let mut types: Vec<(&str, Pos, bool)> = Vec::new();
     types.extend(p.types.iter().map(|d| (d.name.as_str(), d.pos, false)));
@@ -73,25 +99,26 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
             labels[k] = files[k].path.trim_end_matches(".k").to_string();
         }
     }
-    let mut c_names: Vec<&str> = values[p.consts.len() + p.statics.len()..first_fn].iter().map(|d| d.0).collect();
-    c_names.sort();
     let table = |defs: &[(&str, Pos, bool)], externs: &[ExternDef]| {
-        let mut t = Table::with_capacity(defs.len());
+        let mut t = Table::with_capacity_and_hasher(defs.len(), Default::default());
         for &(name, pos, constant) in defs {
-            let list = t.entry(name.to_string()).or_default();
+            let list: &mut Vec<Def> = t.entry(name.to_string()).or_default();
             if !list.iter().any(|d| d.file == pos.file) {
-                list.push(Def { file: pos.file, name: name.to_string(), constant });
+                list.push(Def { file: pos.file, renamed: None, constant });
             }
         }
         for (name, list) in &mut t {
-            let c = !externs.is_empty() && c_names.binary_search(&name.as_str()).is_ok();
             // The name of a C function is what it is. In a file that does not see it, a name
             // like `min` is the function that every program has.
-            let (several, builtin) = (list.len() > 1, BUILTIN.contains(&name.as_str()));
-            for d in list.iter_mut().filter(|_| (several || builtin) && name != "main") {
+            let builtin = BUILTIN.contains(&name.as_str());
+            if list.len() == 1 && !builtin || name == "main" {
+                continue;
+            }
+            let c = externs.iter().any(|e| e.name == *name);
+            for d in list {
                 let keeps = if c { externs.iter().any(|e| e.name == *name && e.pos.file == d.file) } else { d.file == 0 && !builtin };
                 if !keeps {
-                    d.name = format!("{}::{name}", labels[d.file as usize]);
+                    d.renamed = Some(format!("{}::{name}", labels[d.file as usize]));
                 }
             }
         }
@@ -149,8 +176,8 @@ fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
 }
 
 fn define(t: &Table, name: &mut String, pos: Pos) {
-    if let Some(d) = t.get(name.as_str()).and_then(|l| l.iter().find(|d| d.file == pos.file)) {
-        name.clone_from(&d.name);
+    if let Some(to) = t.get(name.as_str()).and_then(|l| l.iter().find(|d| d.file == pos.file)?.renamed.as_ref()) {
+        name.clone_from(to);
     }
 }
 
@@ -174,7 +201,7 @@ impl Walk<'_> {
                 return Ok(Some((name, true))); // as it is (see `Names::want`); it may be a constant
             }
             return match table.get(n).and_then(|list| list.iter().find(|d| d.file == l.file)) {
-                Some(d) => Ok(Some((&d.name, d.constant))),
+                Some(d) => Ok(Some((d.name(n), d.constant))),
                 None => {
                     let what = if std::ptr::eq(table, self.types) { "type" } else { "function, constant or static" };
                     err(pos, format!("there is no {what} `{n}` in {}", self.files[l.file as usize].path))
@@ -183,16 +210,16 @@ impl Walk<'_> {
         }
         let Some(list) = table.get(name) else { return Ok(None) };
         if let Some(d) = list.iter().find(|d| d.file == pos.file) {
-            return Ok(Some((&d.name, d.constant)));
+            return Ok(Some((d.name(name), d.constant)));
         }
         let mut seen = list.iter().filter(|d| links.iter().any(|l| l.file == d.file && l.alias.is_none()));
         if let Some(d) = seen.next() {
             // (a C function that several files declare is one function)
-            if let Some(other) = seen.find(|o| o.name != d.name) {
+            if let Some(other) = seen.find(|o| o.renamed != d.renamed) {
                 let path = |d: &Def| &self.files[d.file as usize].path;
                 return err(pos, format!("`{name}` is in {} and in {}: write `use \"..\" as file;` for one of them, and `file::{name}`", path(d), path(other)));
             }
-            return Ok(Some((&d.name, d.constant)));
+            return Ok(Some((d.name(name), d.constant)));
         }
         Ok(None)
     }
@@ -226,7 +253,7 @@ impl Walk<'_> {
     // A new local variable. Code generation would take it for a constant of the same name in a
     // file that is not used here: then the variable gets another name.
     fn local(&mut self, name: &mut String, pos: Pos) -> R<()> {
-        let hidden = self.values.get(name.as_str()).is_some_and(|l| l.iter().any(|d| d.constant && d.name == *name));
+        let hidden = self.values.get(name.as_str()).is_some_and(|l| l.iter().any(|d| d.constant && d.renamed.is_none()));
         let mut to = None;
         if hidden && !matches!(self.find(self.values, name, pos), Ok(Some((n, _))) if n == name) {
             to = Some(format!("{name}'"));
