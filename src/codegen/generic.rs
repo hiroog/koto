@@ -45,7 +45,7 @@ impl Generic {
         }
     }
 
-    fn params(&self) -> &[String] {
+    pub(super) fn params(&self) -> &[String] {
         match &self.def {
             Def::Enum(d, _) => &d.params,
             Def::Struct(d) => &d.params,
@@ -62,7 +62,7 @@ impl Generic {
     }
 
     // the fields of variant k, or of the struct
-    fn fields_of(&self, k: usize) -> &[(String, TypeAst)] {
+    pub(super) fn fields_of(&self, k: usize) -> &[(String, TypeAst)] {
         match &self.def {
             Def::Enum(d, _) => &d.variants[k].fields,
             Def::Struct(d) => &d.fields,
@@ -402,7 +402,7 @@ impl<'a> FnCx<'a, '_> {
             self.types.learn_from(&p.ty, a, |e| self.type_of(e), &mut known);
         }
         for (k, r) in known.iter_mut().zip(by_result) {
-            if let (Some(want), true) = (&r.1, k.1.as_ref().zip(r.1.as_ref()).is_none_or(|(have, want)| other_number(have, want).is_some())) {
+            if let (Some(want), true) = (&r.1, k.1.as_ref().zip(r.1.as_ref()).is_none_or(|(have, want)| self.types.numbers_differ(have, want))) {
                 k.1 = Some(want.clone());
             }
         }

@@ -3260,11 +3260,17 @@ fn number_type_errors() {
         ("let v = [0; 2];\nlet p = &v[0]; let q: *i32 = p;\nlet r: *i64 = p;", 6, "expected `*i64`, found `*i32` (the number has the type `i32` because of its use on line 5)"),
         ("for i in 0..300 {\nc(i); }", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
         ("let v = [0, 1];\nlet n = v[..].len; a(n);", 5, "expected `i32`, found `i64`"),
+        ("let v = Some(0);\noa(v);\nob(v);", 6, "expected `Option<i64>`, found `Option<i32>` (the number has the type `i32` because of its use on line 5)"),
+        ("let v = P { a: 1, b: 300 };\npc(v);", 4, "300 does not fit in u8 (the number has the type `u8` because of its use on line 5)"),
+        ("let v = Some(0i64);\noa(v);", 5, "expected `Option<i32>`, found `Option<i64>`"),
+        ("let v = Some(0.5);\noa(v);", 5, "expected `Option<i32>`, found `Option<f64>`"),
+        ("let v = P { a: 1, b: 2i64 };\npc(v);", 5, "expected `P<i32, u8>`, found `P<i64, i64>`"),
+        ("let v = None;", 4, "the type `T` in `Option<T>` is not known here"),
         ("let n = 0;\nf(n);", 5, "expected `f32`, found `i64`"),
         ("let n = 0i64;\na(n);", 5, "expected `i32`, found `i64`"),
         ("let n = 'a';\na(n);", 5, "expected `i32`, found `u8`"),
     ] {
-        let e = compile_error(&d, &format!("fn a(x: i32) {{}} fn b(x: i64) {{}}\nfn c(x: u8) {{}} fn f(x: f32) {{}}\nfn main() {{\n{code}\n}}\n"));
+        let e = compile_error(&d, &format!("fn a(x: i32) {{}} fn b(x: i64) {{}}\nfn c(x: u8) {{}} fn f(x: f32) {{}} fn oa(x: Option<i32>) {{}} fn ob(x: Option<i64>) {{}} struct P<A, B> {{ a: A, b: B }} fn pc(x: P<i32, u8>) {{}}\nfn main() {{\n{code}\n}}\n"));
         assert!(e.contains(&format!("error.k:{line}:")) && e.contains(want), "{code}: {e}");
     }
 }

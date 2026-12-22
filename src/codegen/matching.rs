@@ -1099,7 +1099,7 @@ impl<'a> FnCx<'a, '_> {
                 }
                 Place::Mem { addr, off, .. } if n.mutable => {
                     let addr = self.b.ins().iadd_imm_s(addr, off as i64);
-                    Local { ty: n.ty.clone(), vars: Vec::new(), mutable: true, mem: Some(addr), element: true, func: None, number: None }
+                    Local { ty: n.ty.clone(), vars: Vec::new(), mutable: true, mem: Some(addr), element: true, func: None, open: Open::Firm }
                 }
                 // (`mut` in a value that is in no variable: a variable of its own as well)
                 p => {
@@ -1118,7 +1118,7 @@ impl<'a> FnCx<'a, '_> {
             return None; // the first arm gives it
         }
         for (arm, names) in arms.iter().zip(names).filter(|(a, _)| !matches!(&a.body.kind, ExprKind::Block(b) if !b.stmts.is_empty())) {
-            let local = |n: &Named| (n.name.clone(), Local { ty: n.ty.clone(), vars: Vec::new(), mutable: false, mem: None, element: false, func: None, number: None });
+            let local = |n: &Named| (n.name.clone(), Local { ty: n.ty.clone(), vars: Vec::new(), mutable: false, mem: None, element: false, func: None, open: Open::Firm });
             self.scopes.push(names.iter().map(local).collect());
             let t = if self.flexible(&arm.body) { None } else { self.type_of(&arm.body) };
             self.scopes.pop();

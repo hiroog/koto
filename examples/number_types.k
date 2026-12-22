@@ -106,8 +106,45 @@ fn with_types() {
     print("{}", q.a * q.b);                     //= 24
 }
 
+struct Two<A, B> { a: A, b: B }
+fn show(x: Option<i32>) { if let Some(n) = x { print("{}", n); } else { print("none"); } }
+fn both(t: Two<u8, f32>) { print("{} {}", t.a, t.b); }
+fn nested(x: Option<Two<i16, Option<i32>>>) { if let Some(t) = x { print("{}", t.a); show(t.b); } }
+fn or<T>(x: Option<T>, other: T) -> T { if let Some(n) = x { n } else { other } }
+
+fn last(s: [i32]) -> Option<i32> {
+    let mut found = Some(-1);                   // `Option<i32>`, from `Some(x)` and from the result
+    for x in s { found = Some(x); }
+    found
+}
+
+// The numbers in the types of a value, each with a type of its own.
+fn inside() {
+    let x = 3i32;
+    show(last([4i32, 5][..]));                  //= 5
+    let one = Some(1);
+    show(one);                                  //= 1
+    let two = Two { a: 200, b: 1.5 };
+    both(two);                                  //= 200 1.5
+    let n = 8;
+    let some = Some(n);                         // `n` is an `i32`, too
+    show(some);                                 //= 8
+    let deep = Some(Two { a: 300, b: Some(7) });
+    nested(deep);                               //= 300
+                                                //= 7
+    let list = [Some(6), None];
+    for e in list { show(e); }                  //= 6
+                                                //= none
+    let maybe = if n > 9 { Some(0) } else { None };
+    print("{}", or(maybe, x));                  //= 3
+    let mut swap = Some(2);
+    swap = if n > 7 { Some(x) } else { swap };
+    show(swap);                                 //= 3
+}
+
 fn main() {
     numbers();
     arrays();
     with_types();
+    inside();
 }

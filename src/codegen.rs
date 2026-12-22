@@ -47,7 +47,7 @@ mod later;
 mod list;
 mod matching;
 use generic::Generic;
-use later::other_number;
+use later::Open;
 use matching::{EnumInfo, EnumTag, Which};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -1918,12 +1918,12 @@ struct Local {
     // A koto function that was given to this function, or to the `inline fn` that is being expanded. It is known here,
     // so there is no value for it: a call is a call of that function.
     func: Option<&'static FnInfo>,
-    number: Option<u32>, // its type is that of a number which is written without one (see later.rs)
+    open: Open, // the numbers in its type that are written without one (see later.rs)
 }
 
 impl Local {
     fn function(ty: Ty, func: &'static FnInfo) -> Local {
-        Local { ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: Some(func), number: None }
+        Local { ty, vars: Vec::new(), mutable: false, mem: None, element: false, func: Some(func), open: Open::Firm }
     }
 }
 
@@ -2085,13 +2085,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let in_mem = *ty != Ty::Format && self.mem_uses.get(name).is_some_and(|paths| paths.iter().any(|p| self.types.path_in_value(ty, p)));
         if in_mem {
             let addr = self.put_in_slot(V { ty: ty.clone(), vals: vals.to_vec() });
-            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None, number: None };
+            return Local { ty: ty.clone(), vars: Vec::new(), mutable, mem: Some(addr), element: false, func: None, open: Open::Firm };
         }
         let vars = self.new_vars(ty);
         for (var, val) in vars.iter().zip(vals) {
             self.b.def_var(*var, *val);
         }
-        Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None, number: None }
+        Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None, open: Open::Firm }
     }
 
     // put `v` in a stack slot of its own, and give the address
@@ -2344,7 +2344,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     Some(t) => Some(self.resolve(t)?),
                     None => None,
                 };
-                let (number, known) = if ty.is_none() { self.open_number(init) } else { (None, None) };
+                let (number, known) = if ty.is_none() { self.open_number() } else { (0, None) };
                 let v = self.expr(init, declared.as_ref().or(known.as_ref())).map_err(|e| self.first_value_error(e, number, &known))?;
                 if self.term {
                     return Ok(());
@@ -2356,7 +2356,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     return err(*pos, format!("`{name}` would have type `()`"));
                 }
                 let mut local = self.bind(name, &v.ty, &v.vals, *mutable);
-                local.number = self.opened(number, &v.ty);
+                if ty.is_none() {
+                    local.open = self.opened(number, &[init], &v.ty);
+                }
                 self.scopes.last_mut().unwrap().insert(name.clone(), local);
             }
             Stmt::LetElse(l) => {
@@ -2436,7 +2438,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 // for i in a..b  ==  let i = a; let end = b; while i < end { body; i += 1 }
                 // `0..n`: an untyped literal start takes the type of the end (a literal has
                 // no side effects, so evaluating the end first changes nothing)
-                let (number, known) = if self.flexible(end) { self.open_number(start) } else { (self.number_of_all(&[start, end]), None) };
+                let (number, known) = self.open_number();
                 let (s, e) = if let Some(t) = &known {
                     let s = self.expr(start, Some(t)).map_err(|e| self.first_value_error(e, number, &known))?;
                     (s, self.expr(end, Some(t)).map_err(|e| self.first_value_error(e, number, &known))?)
@@ -2464,12 +2466,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 self.expect_ty(end.pos, &s.ty, &e.ty, "range end")?;
                 let ity = s.ty.clone();
-                let number = self.opened(number, &ity);
+                let open = self.opened(number, &[start, end], &ity);
                 let iv = self.b.declare_var(Types::scalar_ir(&ity).unwrap());
                 self.b.def_var(iv, s.vals[0]);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
                 self.count(&[iv], cc, e.vals[0], body, |_| {
-                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, number })])
+                    HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, open })])
                 })?;
             }
             Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
@@ -2550,7 +2552,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let mut counters = vec![k];
         for it in items {
             if it.number {
-                let (number, known) = self.open_number(&it.over);
+                let (number, known) = self.open_number();
                 let v = self.expr(&it.over, known.as_ref()).map_err(|e| self.first_value_error(e, number, &known))?;
                 if self.term {
                     return Ok(());
@@ -2564,12 +2566,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     self.b.def_var(var, v.vals[0]);
                     counters.push(var);
                 }
-                let number = self.opened(number, &v.ty);
-                over.push((Err((v.ty, var, from_zero)), number));
+                let open = self.opened(number, &[&it.over], &v.ty);
+                over.push((Err((v.ty, var, from_zero)), open));
                 continue;
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
-            let (number, known) = self.open_number(base);
+            let (number, known) = self.open_number();
             let e = self.elements(base, true, true, known.as_ref(), "a `for` goes over arrays, slices and ranges (`a..b`)").map_err(|e| self.first_value_error(e, number, &known))?;
             let Some(e) = e else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
@@ -2592,15 +2594,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Some((first, _)) if first.is_some() && e.n.is_some() => {}
                 Some((_, first)) => self.check_lengths(first, len, base.pos),
             }
-            let number = self.opened(number, &e.elem);
-            over.push((Ok(e), number));
+            let open = self.opened(number, &[base], &e.elem);
+            over.push((Ok(e), open));
         }
         let zero = self.b.ins().iconst(types::I64, 0);
         self.b.def_var(k, zero);
         self.count(&counters, IntCC::SignedLessThan, count.unwrap().1, body, |s| {
             let k = s.b.use_var(k);
             let mut names = HashMap::new();
-            for (it, (e, number)) in items.iter().zip(over) {
+            for (it, (e, open)) in items.iter().zip(over) {
                 let local = match e {
                     Err((ty, var, from_zero)) => {
                         // `0..` is the loop's own counter, or its low bits: no second one to keep
@@ -2609,7 +2611,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                             let i = if t == types::I64 { k } else { s.b.ins().ireduce(t, k) };
                             s.b.def_var(var, i);
                         }
-                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None, number }
+                        Local { ty, vars: vec![var], mutable: false, mem: None, element: false, func: None, open }
                     }
                     Ok(e) => {
                         let (size, _) = s.types.size_align(&e.elem);
@@ -2618,7 +2620,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                         if e.off != 0 {
                             addr = s.b.ins().iadd_imm_s(addr, e.off as i64);
                         }
-                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None, number }
+                        Local { ty: e.elem, vars: Vec::new(), mutable: it.mutable, mem: Some(addr), element: true, func: None, open }
                     }
                 };
                 names.insert(it.name.clone(), local);
