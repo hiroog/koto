@@ -104,7 +104,8 @@ fn main() {
     let mut best = Some(2.5);
     best = None;
     print(match best { Some(x) => x, None => -1.0 });               //= -1
-    let set = Settings { width: Some(80), .. };     // the other fields are zero: None
+    let usual = Some(80);                           // an `Option<i32>`: that is what a `Settings` needs
+    let set = Settings { width: usual, .. };        // the other fields are zero: None
     print("{} {}", or(set.width, 0), or(set.height, 25));           //= 80 25
     let p = Pair { a: or(None, 0.5), b: or(position("koto", 't'), -1) };        // a Pair<f64, i64>
     print("{} {}", p.a, p.b);                       //= 0.5 2
