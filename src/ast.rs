@@ -1,5 +1,6 @@
 // Syntax tree. Kept deliberately small: every node maps to an obvious piece of machine code.
 use crate::lexer::{Digits, Pos};
+use crate::names::Link;
 use std::rc::Rc;
 
 #[derive(Debug, Clone)]
@@ -126,10 +127,11 @@ pub struct SourceFile {
 }
 
 // `use "file.k";`: what is in a file next to this one. `from "a.h", ..`: `koto bind`
-// writes that file, from these C headers.
+// writes that file, from these C headers. `as name`: what is in it is called `name::..`.
 #[derive(Debug)]
 pub struct UseDef {
     pub path: String,
+    pub alias: Option<String>,
     pub headers: Vec<String>,
     pub pos: Pos,
 }
@@ -189,6 +191,7 @@ pub struct StaticDef {
 pub struct Program {
     pub uses: Vec<UseDef>,
     pub files: Vec<SourceFile>, // by Pos::file: the program, then the files that are used
+    pub links: Vec<Vec<Link>>,  // for each file: those that it uses
     pub types: Vec<TypeDef>,
     pub consts: Vec<ConstDef>,
     pub statics: Vec<StaticDef>,

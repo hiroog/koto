@@ -3,7 +3,7 @@ use crate::ast::*;
 use crate::lexer::Pos;
 use std::collections::HashSet;
 
-const BUILTIN: &[&str] = &[
+pub const BUILTIN: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "void", "Option", "Result", "f32x4", "f32x8", "i32x4", "i32x8", "m32x4", "m32x8",
     "print", "format", "sqrt", "abs", "floor", "min", "max", "clock", "args", "alloc", "free", "size_of", "splat", "select", "any", "all", "hsum", "shuffle",
 ];
@@ -189,7 +189,7 @@ impl Names {
             }
             ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::AddrOf(x) => self.expr(x),
             ExprKind::Call { name, type_args, args } => {
-                self.vars.push((name.clone(), e.pos)); // or a local function pointer
+                self.vars.push((crate::names::local_and_global(name).1.to_string(), e.pos)); // or a local function pointer
                 type_args.iter().for_each(|t| self.ty(t));
                 args.iter().for_each(|x| self.expr(x));
             }

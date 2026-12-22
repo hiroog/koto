@@ -214,7 +214,7 @@ impl Parser {
             }
         }
         self.expect(Tok::Semi)?;
-        Ok(UseDef { path, headers, pos })
+        Ok(UseDef { path, alias: None, headers, pos })
     }
 
     fn file_name(&mut self) -> R<String> {

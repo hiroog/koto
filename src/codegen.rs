@@ -27,6 +27,7 @@ use crate::bind_names::Names;
 use crate::debug::{self, Code};
 use crate::format::{self, Piece, Spec};
 use crate::lexer::{err, CompileError, Digits, Pos};
+use crate::names::local_and_global;
 
 type R<T> = Result<T, CompileError>;
 
@@ -1325,9 +1326,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut sigs = Vec::new();
     for f in &prog.fns {
         if fns.contains_key(&f.name) {
-            let first = prog.fns.iter().find(|g| g.name == f.name).unwrap().pos;
-            let first = if first.file == f.pos.file { String::new() } else { format!(" (first in {}:{})", prog.files[first.file as usize].path, first.line) };
-            return err(f.pos, format!("function `{}` defined twice{first}", f.name));
+            return err(f.pos, format!("function `{}` defined twice", f.name)); // in one file (see names.rs)
         }
         if !f.types.is_empty() {
             for t in f.params.iter().map(|p| &p.ty).chain(&f.ret) {
@@ -3477,8 +3476,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 _ => None,
             },
             ExprKind::Call { name, type_args, args } => {
-                if !self.is_builtin(name) {
-                    let var = self.lookup(name).map(|l| &l.ty).or_else(|| self.statics.get(name).map(|s| &s.ty));
+                let (local, name) = local_and_global(name);
+                if !self.is_builtin(name) || self.lookup(local).is_some() {
+                    let var = self.lookup(local).map(|l| &l.ty).or_else(|| self.statics.get(name).map(|s| &s.ty));
                     return match var {
                         Some(Ty::FnPtr(_, r)) => Some((**r).clone()),
                         _ => match self.fns.get(name)? {
@@ -3489,7 +3489,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 let arg = |k: usize| args.get(k).filter(|a| !self.flexible(a)).and_then(|a| self.type_of(a));
                 let named = type_args.first().and_then(|t| self.resolve(t).ok());
-                match name.as_str() {
+                match name {
                     "alloc" => named.map(|t| Ty::Ptr(Box::new(t))),
                     "splat" => named,
                     "clock" => Some(Ty::F64),
@@ -3500,7 +3500,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
                     "min" | "max" => arg(0).or_else(|| arg(1)),
                     "select" => arg(1).or_else(|| arg(2)),
-                    _ => types.resolve(&TypeAst::Named(name.clone(), e.pos)).ok().filter(|t| matches!(t, Ty::Vec(..))),
+                    _ => types.resolve(&TypeAst::Named(name.to_string(), e.pos)).ok().filter(|t| matches!(t, Ty::Vec(..))),
                 }
             }
         }
@@ -3892,8 +3892,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn call(&mut self, name: &str, type_args: &[TypeAst], args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
         // call through a function pointer held in a variable (local or static)
         let statics = self.statics;
-        let given = self.lookup(name).and_then(|l| l.func);
-        let ptr_ty = match self.lookup(name) {
+        let (local, name) = local_and_global(name);
+        let given = self.lookup(local).and_then(|l| l.func);
+        let ptr_ty = match self.lookup(local) {
             _ if given.is_some() => None,
             Some(l) => Some(&l.ty),
             None => statics.get(name).map(|s| &s.ty),
@@ -3903,10 +3904,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
             if !type_args.is_empty() {
                 return err(pos, format!("`{name}` takes no type argument"));
             }
+            let var = if self.lookup(local).is_some() { local } else { name };
             let (sig, abi) = self.types.c_sig(&*self.module, &ps, &r, true, pos, &format!("call through `{name}`"))?;
             let Some(argv) = self.args(name, &ps, args, pos)? else { return Ok(V::never()) };
             let sig = self.b.import_signature(sig);
-            let var = self.place(&Expr { kind: ExprKind::Var(name.to_string()), pos })?.unwrap();
+            let var = self.place(&Expr { kind: ExprKind::Var(var.to_string()), pos })?.unwrap();
             let addr = self.read(&var).vals[0];
             return Ok(self.c_call(Callee::Indirect(sig, addr), &abi, argv, &r));
         }

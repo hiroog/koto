@@ -1,0 +1,414 @@
+// Which definition each name means. Every file has names of its own: a name is looked up among
+// the locals, then in its own file, then in the files that this one uses; `file::name` only in
+// the file that has this name after `as`. Code generation has one table for the whole program,
+// so where several files define a name, all but one of them become `file::name` there (from the
+// name of the file), and so does what refers to them.
+use crate::ast::*;
+use crate::bind_names::BUILTIN;
+use crate::lexer::{err, CompileError, Pos};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+type R<T> = Result<T, CompileError>;
+
+// what a file has from one `use`
+#[derive(Debug)]
+pub struct Link {
+    pub file: u32, // Pos::file, or NOT_READ
+    pub alias: Option<String>,
+}
+
+// the file that `koto bind` is about to write
+pub const NOT_READ: u32 = u32::MAX;
+
+// a definition: its file, and its name in the whole program
+struct Def {
+    file: u32,
+    name: String,
+    constant: bool,
+}
+
+type Table = HashMap<String, Vec<Def>>;
+
+// The two names in `ExprKind::Call`, if they differ: that of a local variable, which is called
+// if it is a function pointer, and that of the function that is called if it is not.
+pub fn local_and_global(name: &str) -> (&str, &str) {
+    name.split_once('?').unwrap_or((name, name))
+}
+
+pub fn resolve(p: &mut Program) -> R<()> {
+    if p.files.len() == 1 && p.links.iter().flatten().next().is_none() {
+        return Ok(());
+    }
+    let files = std::mem::take(&mut p.files);
+    let done = resolve_in(p, &files);
+    p.files = files;
+    done
+}
+
+fn resolve_in(p: &mut Program, files: &[SourceFile]) -> R<()> {
+    let mut values: Vec<(&str, Pos, bool)> = Vec::new();
+    values.extend(p.consts.iter().map(|d| (d.name.as_str(), d.pos, true)));
+    values.extend(p.statics.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    values.extend(p.externs.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    let first_fn = values.len();
+    values.extend(p.fns.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    let mut types: Vec<(&str, Pos, bool)> = Vec::new();
+    types.extend(p.types.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    types.extend(p.structs.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    types.extend(p.enums.iter().map(|d| (d.name.as_str(), d.pos, false)));
+    // one's own `Option` replaces the one that every program has, in all files
+    types.retain(|t| !BUILTIN.contains(&t.0));
+    for (file, link) in p.links.iter().enumerate().flat_map(|(f, l)| l.iter().map(move |l| (f as u32, l))) {
+        if let Some(d) = values.iter().chain(&types).find(|d| d.1.file == file && link.alias.as_deref() == Some(d.0)) {
+            return err(d.1, format!("`{}` is also the name of a file here (`use .. as {}`)", d.0, d.0));
+        }
+    }
+
+    // the name of a file, as it is put before the names in it
+    let stem = |f: &SourceFile| std::path::Path::new(&f.path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut labels: Vec<String> = files.iter().map(stem).collect();
+    for k in 0..files.len() {
+        if files.iter().enumerate().any(|(j, f)| j != k && stem(f) == labels[k]) {
+            labels[k] = files[k].path.trim_end_matches(".k").to_string();
+        }
+    }
+    let mut c_names: Vec<&str> = values[p.consts.len() + p.statics.len()..first_fn].iter().map(|d| d.0).collect();
+    c_names.sort();
+    let table = |defs: &[(&str, Pos, bool)], externs: &[ExternDef]| {
+        let mut t = Table::with_capacity(defs.len());
+        for &(name, pos, constant) in defs {
+            let list = t.entry(name.to_string()).or_default();
+            if !list.iter().any(|d| d.file == pos.file) {
+                list.push(Def { file: pos.file, name: name.to_string(), constant });
+            }
+        }
+        for (name, list) in &mut t {
+            let c = !externs.is_empty() && c_names.binary_search(&name.as_str()).is_ok();
+            // The name of a C function is what it is. In a file that does not see it, a name
+            // like `min` is the function that every program has.
+            let (several, builtin) = (list.len() > 1, BUILTIN.contains(&name.as_str()));
+            for d in list.iter_mut().filter(|_| (several || builtin) && name != "main") {
+                let keeps = if c { externs.iter().any(|e| e.name == *name && e.pos.file == d.file) } else { d.file == 0 && !builtin };
+                if !keeps {
+                    d.name = format!("{}::{name}", labels[d.file as usize]);
+                }
+            }
+        }
+        t
+    };
+    let (values, types) = (table(&values, &p.externs), table(&types, &[]));
+
+    let links = std::mem::take(&mut p.links);
+    let mut w = Walk { files, links: &links, values: &values, types: &types, locals: Vec::new(), params: Vec::new() };
+    for d in &mut p.types {
+        w.ty(&mut d.ty)?;
+        define(&types, &mut d.name, d.pos);
+    }
+    for d in &mut p.structs {
+        w.params.clone_from(&d.params);
+        d.fields.iter_mut().try_for_each(|f| w.ty(&mut f.1))?;
+        define(&types, &mut d.name, d.pos);
+    }
+    for d in &mut p.enums {
+        w.params.clone_from(&d.params);
+        d.tag.iter_mut().try_for_each(|t| w.ty(t))?;
+        for v in &mut d.variants {
+            v.fields.iter_mut().try_for_each(|f| w.ty(&mut f.1))?;
+            v.value.iter_mut().try_for_each(|e| w.expr(e))?;
+        }
+        define(&types, &mut d.name, d.pos);
+    }
+    w.params.clear();
+    for d in &mut p.consts {
+        d.ty.iter_mut().try_for_each(|t| w.ty(t))?;
+        w.expr(&mut d.value)?;
+        define(&values, &mut d.name, d.pos);
+    }
+    for d in &mut p.statics {
+        w.ty(&mut d.ty)?;
+        d.init.iter_mut().try_for_each(|e| w.expr(e))?;
+        define(&values, &mut d.name, d.pos);
+    }
+    for d in &mut p.externs {
+        d.params.iter_mut().map(|p| &mut p.ty).chain(&mut d.ret).try_for_each(|t| w.ty(t))?;
+    }
+    for d in &mut p.fns {
+        w.params.clone_from(&d.types);
+        for x in &mut d.params {
+            w.ty(&mut x.ty)?;
+            w.local(&mut x.name, d.pos)?;
+        }
+        d.ret.iter_mut().try_for_each(|t| w.ty(t))?;
+        w.block(&mut d.body)?;
+        w.locals.clear();
+        define(&values, &mut d.name, d.pos);
+    }
+    p.links = links;
+    Ok(())
+}
+
+fn define(t: &Table, name: &mut String, pos: Pos) {
+    if let Some(d) = t.get(name.as_str()).and_then(|l| l.iter().find(|d| d.file == pos.file)) {
+        name.clone_from(&d.name);
+    }
+}
+
+struct Walk<'a> {
+    files: &'a [SourceFile],
+    links: &'a [Vec<Link>],
+    values: &'a Table,
+    types: &'a Table,
+    locals: Vec<(String, Option<String>)>, // and what it is called instead (see `local`)
+    params: Vec<String>, // the types that are parameters of what is being looked at
+}
+
+impl Walk<'_> {
+    // What `name` in the file of `pos` means: its name in the whole program, and whether it is a
+    // constant. None: no file defines it.
+    fn find<'n>(&'n self, table: &'n Table, name: &'n str, pos: Pos) -> R<Option<(&'n str, bool)>> {
+        let links = &self.links[pos.file as usize];
+        if let Some((file, n)) = name.split_once("::") {
+            let Some(l) = links.iter().find(|l| l.alias.as_deref() == Some(file)) else { return Ok(None) };
+            if l.file == NOT_READ {
+                return Ok(Some((n, false)));
+            }
+            return match table.get(n).and_then(|list| list.iter().find(|d| d.file == l.file)) {
+                Some(d) => Ok(Some((&d.name, d.constant))),
+                None => {
+                    let what = if std::ptr::eq(table, self.types) { "type" } else { "function, constant or static" };
+                    err(pos, format!("there is no {what} `{n}` in {}", self.files[l.file as usize].path))
+                }
+            };
+        }
+        let Some(list) = table.get(name) else { return Ok(None) };
+        if let Some(d) = list.iter().find(|d| d.file == pos.file) {
+            return Ok(Some((&d.name, d.constant)));
+        }
+        let mut seen = list.iter().filter(|d| links.iter().any(|l| l.file == d.file && l.alias.is_none()));
+        if let Some(d) = seen.next() {
+            // (a C function that several files declare is one function)
+            if let Some(other) = seen.find(|o| o.name != d.name) {
+                let path = |d: &Def| &self.files[d.file as usize].path;
+                return err(pos, format!("`{name}` is in {} and in {}: write `use \"..\" as file;` for one of them, and `file::{name}`", path(d), path(other)));
+            }
+            return Ok(Some((&d.name, d.constant)));
+        }
+        Ok(None)
+    }
+
+    // The same, where a name has to be there: one that is only in files which are not used here
+    // is an error. `koto bind` and code generation tell of a name that is nowhere.
+    fn global<'n>(&'n self, table: &'n Table, name: &'n str, pos: Pos) -> R<Option<&'n str>> {
+        if let Some((to, _)) = self.find(table, name, pos)? {
+            return Ok(Some(to));
+        }
+        match table.get(name) {
+            Some(list) if !BUILTIN.contains(&name) => {
+                let named = |d: &&Def| self.links[pos.file as usize].iter().find(|l| l.file == d.file).and_then(|l| l.alias.as_ref());
+                if let Some(alias) = list.iter().find_map(|d| named(&d)) {
+                    return err(pos, format!("unknown name `{name}`: write `{alias}::{name}`"));
+                }
+                err(pos, format!("`{name}` is in {}, which this file does not `use`", self.files[list[0].file as usize].path))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn rename(&self, table: &Table, name: &mut String, pos: Pos) -> R<()> {
+        let to = self.global(table, name, pos)?.filter(|to| to != name).map(str::to_string);
+        if let Some(to) = to {
+            *name = to;
+        }
+        Ok(())
+    }
+
+    // A new local variable. Code generation would take it for a constant of the same name in a
+    // file that is not used here: then the variable gets another name.
+    fn local(&mut self, name: &mut String, pos: Pos) -> R<()> {
+        let hidden = self.values.get(name.as_str()).is_some_and(|l| l.iter().any(|d| d.constant && d.name == *name));
+        let mut to = None;
+        if hidden && !matches!(self.find(self.values, name, pos), Ok(Some((n, _))) if n == name) {
+            to = Some(format!("{name}'"));
+        }
+        self.locals.push((name.clone(), to.clone()));
+        if let Some(to) = to {
+            *name = to;
+        }
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Option<&(String, Option<String>)> {
+        self.locals.iter().rev().find(|l| l.0 == name)
+    }
+
+    fn ty(&mut self, t: &mut TypeAst) -> R<()> {
+        match t {
+            TypeAst::Never | TypeAst::Unit => Ok(()),
+            TypeAst::Named(n, _) if self.params.contains(n) => Ok(()),
+            TypeAst::Named(n, pos) => self.rename(self.types, n, *pos),
+            TypeAst::Of(x) => {
+                let (n, args, pos) = &mut **x;
+                self.rename(self.types, n, *pos)?;
+                args.iter_mut().try_for_each(|t| self.ty(t))
+            }
+            TypeAst::Ptr(t) | TypeAst::Slice(t) | TypeAst::List(t) => self.ty(t),
+            TypeAst::Array(t, n) => {
+                self.ty(t)?;
+                self.expr(n)
+            }
+            TypeAst::Fn(ps, r) => ps.iter_mut().chain(r.as_deref_mut()).try_for_each(|t| self.ty(t)),
+        }
+    }
+
+    fn block(&mut self, b: &mut Block) -> R<()> {
+        let outer = self.locals.len();
+        b.stmts.iter_mut().try_for_each(|s| self.stmt(s))?;
+        b.tail.iter_mut().try_for_each(|e| self.expr(e))?;
+        self.locals.truncate(outer);
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &mut Stmt) -> R<()> {
+        let outer = self.locals.len();
+        match s {
+            Stmt::Let { name, ty, init, pos, .. } => {
+                ty.iter_mut().try_for_each(|t| self.ty(t))?;
+                self.expr(init)?;
+                self.local(name, *pos)
+            }
+            Stmt::LetElse(l) => {
+                l.ty.iter_mut().try_for_each(|t| self.ty(t))?;
+                self.expr(&mut l.init)?;
+                self.block(&mut l.els)?;
+                self.pattern(&mut l.pat, l.pat_pos)
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.expr(target)?;
+                self.expr(value)
+            }
+            Stmt::Expr(e) | Stmt::Ended(e) | Stmt::Return(Some(e), _) => self.expr(e),
+            Stmt::While { cond, body } => {
+                self.expr(cond)?;
+                self.block(body)
+            }
+            Stmt::Loop { body } => self.block(body),
+            Stmt::Defer(body, _) => self.block(Rc::make_mut(body)),
+            Stmt::For { var, start, end, body, pos } => {
+                self.expr(start)?;
+                self.expr(end)?;
+                self.local(var, *pos)?;
+                self.block(body)?;
+                self.locals.truncate(outer);
+                Ok(())
+            }
+            Stmt::ForEach { items, body, .. } => {
+                items.iter_mut().try_for_each(|x| self.expr(&mut x.over))?;
+                items.iter_mut().try_for_each(|x| self.local(&mut x.name, x.pos))?;
+                self.block(body)?;
+                self.locals.truncate(outer);
+                Ok(())
+            }
+            Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+        }
+    }
+
+    fn pattern(&mut self, p: &mut Pattern, pos: Pos) -> R<()> {
+        match p {
+            Pattern::Any | Pattern::Else => Ok(()),
+            Pattern::Name(n, mutable) => {
+                if n.contains("::") {
+                    return self.rename(self.values, n, pos);
+                }
+                // a constant, or a new name
+                let constant = !*mutable && self.lookup(n).is_none() && self.find(self.values, n, pos)?.is_some_and(|d| d.1);
+                if constant { self.rename(self.values, n, pos) } else { self.local(n, pos) }
+            }
+            Pattern::Value(x) => self.expr(x),
+            Pattern::Range(x, y, _) => {
+                self.expr(x)?;
+                self.expr(y)
+            }
+            Pattern::Variant(v) => {
+                self.rename(self.types, &mut v.ty, pos)?;
+                v.fields.iter_mut().try_for_each(|f| self.pattern(&mut f.1, f.2))
+            }
+            Pattern::Or(ps) => ps.iter_mut().try_for_each(|x| self.pattern(&mut x.0, x.1)),
+        }
+    }
+
+    fn call(&self, name: &mut String, pos: Pos) -> R<()> {
+        let Some((n, to)) = self.lookup(name) else { return self.rename(self.values, name, pos) };
+        let local = to.as_ref().unwrap_or(n);
+        // (`find`: if no function is seen from here, only the variable can be meant)
+        let both = match self.find(self.values, name, pos)? {
+            Some((global, _)) if global != local => format!("{local}?{global}"),
+            _ if local == name => return Ok(()),
+            _ => local.clone(),
+        };
+        *name = both;
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &mut Expr) -> R<()> {
+        let pos = e.pos;
+        match &mut e.kind {
+            ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) => Ok(()),
+            ExprKind::Var(n) => match self.lookup(n) {
+                Some((_, None)) => Ok(()),
+                Some((_, Some(to))) => {
+                    *n = to.clone();
+                    Ok(())
+                }
+                None => self.rename(self.values, n, pos),
+            },
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::ArrayRepeat(a, b) => {
+                self.expr(a)?;
+                self.expr(b)
+            }
+            ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::AddrOf(x) | ExprKind::Field(x, _) => self.expr(x),
+            ExprKind::Call { name, type_args, args } => {
+                self.call(name, pos)?;
+                type_args.iter_mut().try_for_each(|t| self.ty(t))?;
+                args.iter_mut().try_for_each(|x| self.expr(x))
+            }
+            ExprKind::CallPtr(f, args) => {
+                self.expr(f)?;
+                args.iter_mut().try_for_each(|x| self.expr(x))
+            }
+            ExprKind::SliceOf(x, a, b) => {
+                self.expr(x)?;
+                a.iter_mut().chain(b).try_for_each(|x| self.expr(x))
+            }
+            ExprKind::StructLit { name, fields, .. } => {
+                self.rename(self.types, name, pos)?;
+                fields.iter_mut().try_for_each(|f| self.expr(&mut f.1))
+            }
+            ExprKind::Variant(v) => {
+                self.rename(self.types, &mut v.ty, pos)?;
+                v.fields.iter_mut().try_for_each(|f| self.expr(&mut f.1))
+            }
+            ExprKind::Cast(x, t) => {
+                self.expr(x)?;
+                self.ty(t)
+            }
+            ExprKind::If { cond, then, els } => {
+                self.expr(cond)?;
+                self.block(then)?;
+                els.iter_mut().try_for_each(|x| self.expr(x))
+            }
+            ExprKind::Match(on, arms) => {
+                self.expr(on)?;
+                let outer = self.locals.len();
+                for a in arms {
+                    self.pattern(&mut a.pat, a.pos)?;
+                    self.expr(&mut a.body)?;
+                    self.locals.truncate(outer);
+                }
+                Ok(())
+            }
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::ArrayLit(xs) => xs.iter_mut().try_for_each(|x| self.expr(x)),
+        }
+    }
+}

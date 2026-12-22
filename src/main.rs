@@ -8,6 +8,7 @@ mod debug;
 mod format;
 mod lexer;
 mod link;
+mod names;
 mod parser;
 pub mod rt {
     // the runtime, compiled into the compiler for JIT runs (same source as koto_rt.lib)
@@ -38,40 +39,42 @@ fn beside(program: &str, file: &str) -> PathBuf {
 fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
     // a file is the same file however its path is written
     let key = |p: &Path| std::path::absolute(p).unwrap_or(p.into()).to_string_lossy().to_lowercase();
-    let mut seen = vec![key(Path::new(&prog.files[0].path))];
+    let mut seen = vec![(key(Path::new(&prog.files[0].path)), 0)];
     if binding {
-        seen.extend(prog.uses.iter().filter(|u| !u.headers.is_empty()).map(|u| key(&beside(&prog.files[0].path, &u.path))));
+        seen.extend(prog.uses.iter().filter(|u| !u.headers.is_empty()).map(|u| (key(&beside(&prog.files[0].path, &u.path)), names::NOT_READ)));
     }
 
-    fn load(uses: &[ast::UseDef], all: &mut ast::Program, seen: &mut Vec<String>, key: &dyn Fn(&Path) -> String) -> Result<(), lexer::CompileError> {
+    fn load(uses: &[ast::UseDef], user: usize, all: &mut ast::Program, seen: &mut Vec<(String, u32)>, key: &dyn Fn(&Path) -> String) -> Result<(), lexer::CompileError> {
         for u in uses {
-            let user = all.files[u.pos.file as usize].path.clone();
-            let file = beside(&user, &u.path);
-            if seen.contains(&key(&file)) {
+            let file = beside(&all.files[user].path, &u.path);
+            let known = seen.iter().find(|s| s.0 == key(&file)).map(|s| s.1);
+            all.links[user].push(names::Link { file: known.unwrap_or(all.files.len() as u32), alias: u.alias.clone() });
+            if known.is_some() {
                 continue;
             }
-            seen.push(key(&file));
+            seen.push((key(&file), all.files.len() as u32));
             let src = std::fs::read_to_string(&file).or_else(|e| {
-                let hint = if u.headers.is_empty() { String::new() } else { format!(" (`koto bind {user}` writes it)") };
+                let hint = if u.headers.is_empty() { String::new() } else { format!(" (`koto bind {}` writes it)", all.files[user].path) };
                 lexer::err(u.pos, format!("cannot read {}: {e}{hint}", file.display()))
             })?;
             let n = all.files.len() as u32;
             all.add_file(file.display().to_string(), &src);
+            all.links.push(Vec::new());
             let mut p = parser::Parser::new(lexer::lex(&src, n)?).program()?;
             if let Some(f) = p.fns.iter().find(|f| f.name == "main") {
                 return lexer::err(f.pos, "`main` belongs in the program, not in a file that it uses");
             }
-            load(&p.uses, all, seen, key)?;
+            load(&p.uses, n as usize, all, seen, key)?;
             all.append(&mut p);
         }
         Ok(())
     }
-    let mut all = ast::Program { files: std::mem::take(&mut prog.files), ..Default::default() };
-    let done = load(&prog.uses, &mut all, &mut seen, &key);
+    let mut all = ast::Program { files: std::mem::take(&mut prog.files), links: vec![Vec::new()], ..Default::default() };
+    let done = load(&prog.uses, 0, &mut all, &mut seen, &key);
     all.append(prog);
     all.uses = std::mem::take(&mut prog.uses);
     *prog = all;
-    done
+    done.and_then(|_| names::resolve(prog))
 }
 
 fn main() {

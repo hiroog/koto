@@ -638,7 +638,7 @@ fn declaration_errors() {
         ("const T = true;\nfn main() {}", "write the type: `const T: bool = ..`"),
         ("const BIG = 300;\nfn main() { let x: u8 = BIG; }", "error.k:2:"),
         ("use \"broken.k\";\nfn main() {}", "broken.k:2:"),
-        ("use \"function.k\";\nfn f() {}\nfn main() {}", "error.k:2:1: error: function `f` defined twice (first in "),
+        ("use \"function.k\";\nfn f() {}\nfn g() {}\nfn f() {}\nfn main() {}", "error.k:4:1: error: function `f` defined twice"),
         ("use \"function.k\";\nfn main() { f(1); }", "error.k:2:"),
         ("use \"wrong.k\";\nfn main() {}", "wrong.k:2:"),
         ("use \"has_main.k\";\nfn main() {}", "has_main.k:1:1: error: `main` belongs in the program"),
@@ -1251,6 +1251,77 @@ fn functions_of_used_files() {
     };
     report("print(deep(null));", &[], &["  at read (lib\\deep.k:4, inline in deep)", "  at main (t.k:5)"]);
     report("print(at(a[..], 2));", &["--debug"], &["  at at (lib\\..\\base.k:6)", "  at main (t.k:5)"]);
+}
+
+// each file has names of its own
+#[test]
+fn names_of_files() {
+    let d = dir("names_of_files");
+    source(&d, "a.k", r#"use "c.k";
+const N: i64 = 100;
+const LIMIT = 7;
+static mut count: i64 = 5;
+struct Item { a: i32 }
+enum Kind { One, Two(i64) }
+fn release(x: i64) -> i64 { helper(x) + N }
+fn helper(x: i64) -> i64 { deep(x) * 2 }
+fn min(a: i64, b: i64) -> i64 { 1000 }
+fn uses_min() -> i64 { min(1, 2) }
+fn item(x: i32) -> Item { Item { a: x } }
+fn kind(k: Kind) -> i64 { match k { Kind::One => 1, Kind::Two(n) => n } }
+fn only_a() -> i64 { count += 1; count }
+fn both() -> i64 { 1 }
+fn times(x: i64) -> i64 { x * 3 }
+"#);
+    source(&d, "b.k", r#"struct Item { b: f64 }
+fn helper(x: i64) -> i64 { x - 1 }
+fn both() -> i64 { 2 }
+fn b(x: i64) -> i64 { helper(x) + min(x, 3) + both() }
+"#);
+    source(&d, "c.k", r#"fn deep(x: i64) -> i64 { x + 1 }
+const HIDDEN: i64 = 9;
+fn both() -> i64 { 3 }
+"#);
+    let src = source(&d, "t.k", r#"use "a.k";
+use "b.k";
+enum Kind { X, Y }
+fn release(x: i64) -> i64 { x + 1 }
+fn pick(o: Option<i64>) -> i64 { match o { Some(HIDDEN) => HIDDEN, None => 0 } }
+fn at(v: [i64; 3]) -> i64 { let mut HIDDEN = 0; HIDDEN += 1; let v = v; v[HIDDEN] }
+fn times(x: i64) -> i64 { x * 5 }
+fn main() {
+    print(release(1)); print(min(1, 2)); print(uses_min()); print(b(10)); print(only_a());
+    let x = item(4); print(x.a);
+    let k = Kind::Y; print(match k { Kind::X => 1, Kind::Y => 2 });
+    print(pick(Some(42))); print(at([1, 20, 3]));
+    let times = times(2); print(times); print(times(times));
+    print(LIMIT + N);
+}
+"#);
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), ("2\n1000\n1000\n14\n6\n4\n2\n42\n20\n10\n50\n107\n".into(), String::new()));
+        }
+    }
+    // one name that several files have: that of the program stays as it is
+    let o = output(command(Path::new(KOTO)).arg("build").arg(&src).arg("-o").arg(d.join("asm.exe")).arg("--asm"));
+    let all = text(&o.stdout);
+    let names: Vec<&str> = all.lines().filter_map(|l| l.strip_prefix("; ---- ")?.split_once(" (machine code")).map(|x| x.0).collect();
+    assert_eq!(names, ["a::min", "uses_min", "item", "only_a", "b::helper", "b::both", "b", "release", "pick", "at", "times", "main"]);
+    for (code, want) in [
+        ("print(both());", "a.k and in "),
+        ("let x: Item = 0;", "`Item` is in "),
+        ("print(deep(1));", "c.k, which this file does not `use`"),
+        ("print(HIDDEN);", "c.k, which this file does not `use`"),
+        ("print(nothing());", "unknown function `nothing`"),
+    ] {
+        let e = compile_error(&d, &format!("use \"a.k\";\nuse \"b.k\";\nfn main() {{ {code} }}"));
+        assert!(e.contains(want) && e.contains("error.k:3:"), "{code}: {e}");
+    }
+    // a used file does not see the names of the program
+    source(&d, "back.k", "fn back() -> i64 { mine() }");
+    let e = compile_error(&d, "use \"back.k\";\nfn mine() -> i64 { 1 }\nfn main() { print(back()); }");
+    assert!(e.contains("back.k:1:20: error: `mine` is in ") && e.contains("which this file does not `use`"), "{e}");
 }
 
 // `koto bind` also declares what the functions of used files need
@@ -1967,11 +2038,16 @@ fn append_format() {
 fn extern_declared_twice() {
     let d = dir("extern_twice");
     source(&d, "a.k", "extern fn strlen(s: *u8) -> i64;\nextern fn GetTickCount() -> u32;\nfn length(s: *u8) -> i64 { strlen(s) }");
-    source(&d, "with_body.k", "extern fn strlen(s: *u8) -> i64 { 7 }");
+    source(&d, "with_body.k", "extern fn strlen(s: *u8) -> i64 { 7 }\nfn seven() -> i64 { strlen(null) }");
     let code = "use \"a.k\";\ntype Text = *u8;\nextern fn strlen(text: Text) -> i64;\nextern \"kernel32\" fn GetTickCount() -> u32;\n\
         extern \"KERNEL32\" fn GetTickCount() -> u32;\nextern fn GetTickCount() -> u32;\nfn main() { print(strlen(\"abc\") + length(\"de\")); if GetTickCount() == 0 { print(0); } }";
     for o in both_with(&source(&d, "t.k", code), &d, &["--verify"]) {
         assert_eq!((text(&o.stdout), text(&o.stderr)), ("5\n".into(), String::new()));
+    }
+    // a function with a body in another file is one of its own
+    let code = "use \"with_body.k\";\nextern fn strlen(s: *u8) -> i64;\nfn main() { print(strlen(\"abc\")); print(seven()); }";
+    for o in both_with(&source(&d, "body.k", code), &d, &["--verify"]) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), ("3\n7\n".into(), String::new()));
     }
     for (code, want) in [
         ("use \"a.k\";\nextern fn strlen(s: *u8) -> u64;", "error.k:2:1: error: `strlen` is declared here as `fn(*u8) -> u64`, but as `fn(*u8) -> i64` in "),
@@ -1979,7 +2055,6 @@ fn extern_declared_twice() {
         ("extern fn abs2(a: i32) -> i32;\nextern fn abs2(a: i32, b: i32) -> i32;", "`abs2` is declared here as `fn(i32, i32) -> i32`, but as `fn(i32) -> i32` on line 1"),
         ("extern \"user32\" fn f();\nextern fn f();\nextern \"gdi32\" fn f();", "error.k:3:1: error: `f` is declared here in \"gdi32\", but in \"user32\" on line 1"),
         ("extern fn f();\nextern fn f(a: Nothing);", "Nothing"),
-        ("use \"with_body.k\";\nextern fn strlen(s: *u8) -> i64;", "function `strlen` defined twice"),
         ("extern fn f();\nfn f() {}", "function `f` defined twice"),
     ] {
         let e = compile_error(&d, &format!("{code}\nfn main() {{}}"));
