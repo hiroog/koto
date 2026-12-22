@@ -1173,6 +1173,8 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_alloc", crate::rt::koto_alloc as *const u8);
     jb.symbol("koto_free", crate::rt::koto_free as *const u8);
     jb.symbol("koto_grow", crate::rt::koto_grow as *const u8);
+    jb.symbol("koto_join", crate::rt::koto_join as *const u8);
+    jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
     jb.symbol("koto_args", crate::rt::koto_args as *const u8);
@@ -1180,6 +1182,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
         jb.symbol("koto_debug_free", crate::rt::koto_debug_free as *const u8);
         jb.symbol("koto_debug_grow", crate::rt::koto_debug_grow as *const u8);
+        jb.symbol("koto_debug_join", crate::rt::koto_debug_join as *const u8);
         jb.symbol("koto_index_failed", crate::rt::koto_index_failed as *const u8);
         jb.symbol("koto_check_pointer", crate::rt::koto_check_pointer as *const u8);
         jb.symbol("koto_range_failed", crate::rt::koto_range_failed as *const u8);

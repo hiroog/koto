@@ -55,9 +55,9 @@ impl FnCx<'_, '_> {
     // `v.push(x)`, `v.pop()`, for a `Vec` or a pointer to one
     pub(super) fn list_method(&mut self, base: &Expr, name: &str, args: &[Expr], pos: Pos) -> R<V> {
         let want = match name {
-            "push" => 1,
+            "push" | "append" => 1,
             "pop" => 0,
-            _ => return err(pos, format!("a `Vec` has `.push(x)` and `.pop()`, no `.{name}()`")),
+            _ => return err(pos, format!("a `Vec` has `.push(x)`, `.append(s)` and `.pop()`, no `.{name}()`")),
         };
         if args.len() != want {
             return err(pos, format!("`{name}` takes {want} argument(s), {} given", args.len()));
@@ -69,6 +69,9 @@ impl FnCx<'_, '_> {
             });
         }
         let Some((place, elem)) = self.list_place(base, name, pos)? else { return Ok(V::never()) };
+        if name == "append" {
+            return self.append(&place, elem, &args[0], pos);
+        }
         let (size, _) = self.types.size_align(&elem);
         let [ptr, len, cap] = [0, 1, 2].map(|k| Self::list_part(&place, k));
 
@@ -105,6 +108,96 @@ impl FnCx<'_, '_> {
         let n = self.b.ins().iadd_imm_s(n, 1);
         self.write(&len, &V::one(Ty::I64, n));
         Ok(V::unit())
+    }
+
+    // `v.append(s)`: all elements of a slice. It may be one of `v` itself: where the memory is
+    // moved, the old one is given back only after they are copied.
+    fn append(&mut self, list: &Place, elem: Ty, s: &Expr, pos: Pos) -> R<V> {
+        let (size, _) = self.types.size_align(&elem);
+        let short = match &s.kind {
+            ExprKind::Str(t) if elem == Ty::U8 && t.len() <= INLINE_TEXT => Some(t),
+            _ => None,
+        };
+        let from = match short {
+            Some(_) => None,
+            None => {
+                let want = Ty::Slice(Box::new(elem));
+                let v = val!(self, s, Some(&want));
+                self.expect_ty(s.pos, &want, &v.ty, "argument of `append`")?;
+                Some((v.vals[0], v.vals[1]))
+            }
+        };
+        let more = match (from, short) {
+            (Some((_, n)), _) => n,
+            (None, t) => self.b.ins().iconst(types::I64, t.map_or(0, |t| t.len()) as i64),
+        };
+        if let (Some((p, n)), true) = (from, self.host.checks.is_some()) {
+            let zero = self.b.ins().iconst(types::I64, 0);
+            self.check_range(p, zero, Some(n), None, size, pos);
+        }
+        let [ptr, len, cap] = [0, 1, 2].map(|k| Self::list_part(list, k));
+        let n = self.read(&len).vals[0];
+        let room = self.read(&cap).vals[0];
+        let old = self.read(&ptr).vals[0];
+        let all = self.b.ins().iadd(n, more);
+        let [grow, copy, done] = [(); 3].map(|_| self.b.create_block());
+        self.b.append_block_param(copy, types::I64);
+        self.b.set_cold_block(grow);
+        let fits = self.b.ins().icmp(IntCC::SignedLessThanOrEqual, all, room);
+        self.b.ins().brif(fits, copy, &[BlockArg::Value(old)], grow, &[]);
+
+        // no room: twice as much memory as for `push`, or as much as it takes
+        self.b.switch_to_block(grow);
+        let twice = self.b.ins().iadd(room, room);
+        let least = self.b.ins().iconst(types::I64, (64 / size.max(1) as i64).max(4));
+        let room = self.b.ins().smax(twice, least);
+        let room = self.b.ins().smax(room, all);
+        let used = self.b.ins().imul_imm_s(n, size as i64);
+        let bytes = self.b.ins().imul_imm_s(room, size as i64);
+        let new = match from {
+            None => self.call_host(self.host.grow, &[old, used, bytes]).unwrap(),
+            Some((p, m)) => {
+                let m = self.b.ins().imul_imm_s(m, size as i64);
+                let name = if self.host.checks.is_some() { "koto_debug_join" } else { "koto_join" };
+                self.call_runtime(name, &[old, used, bytes, p, m], &[types::I64]).unwrap()
+            }
+        };
+        self.write(&ptr, &V::one(Ty::I64, new));
+        self.write(&cap, &V::one(Ty::I64, room));
+        match from {
+            None => self.b.ins().jump(copy, &[BlockArg::Value(new)]),
+            Some(_) => self.b.ins().jump(done, &[]),
+        };
+
+        self.b.switch_to_block(copy);
+        let p = self.b.block_params(copy)[0];
+        let byte = self.b.ins().imul_imm_s(n, size as i64);
+        let to = self.b.ins().iadd(p, byte);
+        match (from, short) {
+            (Some((p, m)), _) => {
+                let m = self.b.ins().imul_imm_s(m, size as i64);
+                self.call_runtime("koto_copy", &[to, p, m], &[]);
+            }
+            (None, t) => {
+                for (at, t, bits) in Self::pieces(t.map_or(&[], |t| &t[..])) {
+                    let x = self.b.ins().iconst(t, bits);
+                    self.b.ins().store(mem(), x, to, at);
+                }
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.write(&len, &V::one(Ty::I64, all));
+        Ok(V::unit())
+    }
+
+    // a function of the runtime that only the programs which use it refer to
+    pub(super) fn call_runtime(&mut self, name: &str, args: &[Value], ret: &[ir::Type]) -> Option<Value> {
+        let mut sig = self.module.make_signature();
+        sig.params.extend(args.iter().map(|_| AbiParam::new(types::I64)));
+        sig.returns.extend(ret.iter().map(|&t| AbiParam::new(t)));
+        let id = self.module.declare_function(name, Linkage::Import, &sig).unwrap();
+        self.call_host(id, args)
     }
 
     // the `Vec` that the method `name` changes, and the type of its elements; None if the code
@@ -244,8 +337,25 @@ impl FnCx<'_, '_> {
         self.b.block_params(done)[0]
     }
 
-    // Are the bytes at `p` those of `text`? Up to 32 bytes: compared 8, 4, 2 or 1 at a time.
-    // The last piece may overlap the one before it.
+    // A short text as numbers of 8, 4, 2 or 1 bytes: where each is, its type and its value.
+    // The last one may overlap the one before it.
+    fn pieces(text: &[u8]) -> Vec<(i32, ir::Type, i64)> {
+        let Some(size) = [8, 4, 2, 1].into_iter().find(|&s| s <= text.len()) else { return Vec::new() };
+        let mut pieces: Vec<(usize, usize)> = (0..text.len() / size).map(|k| (k * size, size)).collect();
+        match text.len() % size {
+            0 => {}
+            1 => pieces.push((text.len() - 1, 1)),
+            _ => pieces.push((text.len() - size, size)),
+        }
+        let number = |(at, size): (usize, usize)| {
+            let mut bits = [0; 8];
+            bits[..size].copy_from_slice(&text[at..at + size]);
+            (at as i32, ir::Type::int(size as u16 * 8).unwrap(), i64::from_le_bytes(bits))
+        };
+        pieces.into_iter().map(number).collect()
+    }
+
+    // Are the bytes at `p` those of `text`? Up to 32 bytes: compared without a call.
     fn has_bytes(&mut self, p: Value, text: &[u8]) -> Value {
         if text.len() > INLINE_TEXT {
             let id = string_data(self.module, text);
@@ -254,20 +364,11 @@ impl FnCx<'_, '_> {
             let n = self.b.ins().iconst(types::I64, text.len() as i64);
             return self.call_host(self.host.same, &[p, q, n]).unwrap();
         }
-        let size = [8, 4, 2, 1].into_iter().find(|&s| s <= text.len()).expect("not empty");
-        let mut pieces: Vec<(usize, usize)> = (0..text.len() / size).map(|k| (k * size, size)).collect();
-        match text.len() % size {
-            0 => {}
-            1 => pieces.push((text.len() - 1, 1)),
-            _ => pieces.push((text.len() - size, size)),
-        }
+        let pieces = Self::pieces(text);
         let mut differ: Option<Value> = None;
-        for &(at, size) in &pieces {
-            let mut bits = [0; 8];
-            bits[..size].copy_from_slice(&text[at..at + size]);
-            let t = ir::Type::int(size as u16 * 8).unwrap();
-            let x = self.b.ins().load(t, mem(), p, at as i32);
-            let want = self.b.ins().iconst(t, i64::from_le_bytes(bits));
+        for &(at, t, bits) in &pieces {
+            let x = self.b.ins().load(t, mem(), p, at);
+            let want = self.b.ins().iconst(t, bits);
             if pieces.len() == 1 {
                 return self.b.ins().icmp(IntCC::Equal, x, want);
             }

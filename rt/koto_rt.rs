@@ -375,6 +375,23 @@ unsafe fn moved(p: *mut u8, used: i64, new: *mut u8, free: extern "C" fn(*mut u8
     new
 }
 
+// The same, and the `n` bytes at `s` follow. They may be some of those at p.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_join(p: *mut u8, used: i64, bytes: i64, s: *const u8, n: i64) -> *mut u8 {
+    unsafe {
+        let new = koto_alloc_as(bytes, 0);
+        koto_copy(new.add(used as usize), s, n);
+        moved(p, used, new, koto_free)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_copy(to: *mut u8, from: *const u8, n: i64) {
+    if n > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(from, to, n as usize) };
+    }
+}
+
 // Do these bytes have the same values?
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn koto_same(a: *const u8, b: *const u8, n: i64) -> bool {

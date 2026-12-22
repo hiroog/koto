@@ -974,7 +974,7 @@ fn vec_and_text_errors() {
     for (line, message) in [
         ("v.push(1);", "cannot assign to `v`: declare it with `let mut`"),
         ("w[0].push(1.5);", "argument of `push`: expected `i32`, found `f64`"),
-        ("w.insert(1);", "a `Vec` has `.push(x)` and `.pop()`, no `.insert()`"),
+        ("w.insert(1);", "a `Vec` has `.push(x)`, `.append(s)` and `.pop()`, no `.insert()`"),
         ("let x = Vec::new();", "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"),
         ("w.cap = 3;", "cannot assign to a temporary value"),
         ("let a = v.size;", "a `Vec` has `.ptr`, `.len` and `.cap`, no `size`"),
@@ -1768,6 +1768,65 @@ fn functions_given_only_by_name() {
     ] {
         let e = compile_error(&d, &format!("fn len(s: [u8]) -> u64 {{ 1u64 }}\n{code}\n"));
         assert!(e.contains(want), "{code}: {e}");
+    }
+}
+
+// `append` of a `Vec`: literals (short, long, empty), slices of itself, any type, fields and statics
+const APPEND: &str = r#"
+struct P { a: i32, b: f64 }
+struct H { n: i64, out: Vec<u8> }
+static mut log: Vec<u8>;
+fn add(v: *Vec<u8>, s: [u8]) { v.append(s); v.append(", "); }
+fn text(n: i64) -> [u8] { if n == 0 { "" } else { "a text that is longer than thirty-two bytes, so it is copied" } }
+fn local(name: [u8]) -> i64 { let mut v: Vec<u8> = Vec::new(); v.append("fn "); v.append(name); v.append("("); let n = v.len; free(v.ptr); n }
+fn main() {
+    let mut v: Vec<u8> = Vec::new();
+    v.append(""); print("{} {}", v.len, v.cap);
+    v.append(v[..]); print("{} {}", v.len, v.cap);
+    v.append("let "); v.append("x"); v.append(" ="); v.append("abc"); v.append("0123456789abcdefg"); v.push(';');
+    print("{} {} {}", v[..], v.len, v.cap);
+    v.append("exactly thirty-two bytes long...");  print("{} {} {}", v[..], v.len, v.cap);
+    v.append(v[..]); print("{} {} {}", v[..], v.len, v.cap);
+    v.append(v[2..5]); print(v[v.len - 5..]);
+    v.len = 0; add(&v, "one"); add(&v, text(1)); add(&v, text(0)); print(v[..]);
+    let mut ps: Vec<P> = Vec::new(); let two = [P { a: 1, b: 1.5 }, P { a: 2, b: 2.5 }];
+    ps.append(two[..]); ps.append(ps[..]); ps.append(ps[1..]);
+    print("{} {} {} {}", ps.len, ps.cap, ps[6].a, ps[4].b);
+    let mut h = H { .. }; h.out.append("in a field"); h.out.append(h.out[2..]); print(h.out[..]);
+    log.append("static"); log.append(log[0..3]); print(log[..]);
+    print(local("main"));
+    let mut big: Vec<i64> = Vec::new(); big.push(1); for i in 0..12 { big.append(big[..]); } print("{} {}", big.len, big[4095]);
+    free(v.ptr); free(ps.ptr); free(h.out.ptr); free(log.ptr); free(big.ptr);
+}
+"#;
+
+#[test]
+fn append() {
+    let d = dir("append");
+    let src = source(&d, "append.k", APPEND);
+    let want = "0 0\n0 0\nlet x =abc0123456789abcdefg; 28 64\nlet x =abc0123456789abcdefg;exactly thirty-two bytes long... 60 64\n\
+        let x =abc0123456789abcdefg;exactly thirty-two bytes long...let x =abc0123456789abcdefg;exactly thirty-two bytes long... 120 128\n..t x\n\
+        one, a text that is longer than thirty-two bytes, so it is copied, , \n7 8 2 2.5\nin a field a field\nstaticsta\n8\n4096 1\n";
+    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+        }
+    }
+    for (code, want) in [
+        ("v.append(5);", "expected `[u8]`"),
+        ("let p: *u8 = \"a\"; v.append(p);", "argument of `append`: expected `[u8]`, found `*u8` (`p[0..n]` is a slice of `n` elements)"),
+        ("v.append();", "`append` takes 1 argument(s), 0 given"),
+        ("let a = [1i32]; v.append(a[..]);", "argument of `append`: expected `[u8]`, found `[i32]`"),
+        ("let w = v; w.append(\"a\");", "`w`"),
+        ("let mut w: Vec<i32> = Vec::new(); w.append(\"a\");", "argument of `append`: expected `[i32]`"),
+    ] {
+        let e = compile_error(&d, &format!("fn main() {{ let mut v: Vec<u8> = Vec::new(); {code} }}\n"));
+        assert!(e.contains(want), "{code}: {e}");
+    }
+    let src = source(&d, "freed.k", "fn main() {\n let mut v: Vec<u8> = Vec::new(); v.append(\"abc\"); let old = v[..]; free(v.ptr);\n let mut w: Vec<u8> = Vec::new();\n w.append(old); }");
+    for o in both_with(&src, &d, &["--debug"]) {
+        let e = text(&o.stderr);
+        assert!(e.contains("of memory that was freed") && e.contains("freed.k:4"), "{e}");
     }
 }
 
