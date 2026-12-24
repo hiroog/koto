@@ -49,9 +49,9 @@ fn setting(r: *Report, line: i64, text: [u8]) {
     check(n >= 1 && n <= most, r, line, "{} is {}, but it can be {} at most ({:.1} times less)", name, n, most, n as f64 / most as f64);
 }
 
-// Of a pointer to a `Vec`, `v[from..]` and `v[..]` are its elements, and `for` goes over them.
+// `all[0]` is the `Vec` that `all` points to.
 fn list(all: *Vec<[u8]>, from: i64) {
-    for t in all[from..] { print(t); }
+    for t in all[0][from..] { print(t); }
 }
 
 fn main() {

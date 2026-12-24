@@ -2572,7 +2572,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             let ExprKind::SliceOf(base, None, None) = &it.over.kind else { unreachable!("made by the parser") };
             let (number, known) = self.open_number();
-            let e = self.elements(base, true, true, known.as_ref(), "a `for` goes over arrays, slices and ranges (`a..b`)").map_err(|e| self.first_value_error(e, number, &known))?;
+            let e = self.elements(base, true, known.as_ref(), "a `for` goes over arrays, slices and ranges (`a..b`)").map_err(|e| self.first_value_error(e, number, &known))?;
             let Some(e) = e else { return Ok(()) };
             self.sized(&e.elem, base.pos)?;
             if let (true, Some(name)) = (it.mutable, &e.ro) {
@@ -2584,6 +2584,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let len = match (e.len, e.n) {
                 (Some(len), _) => len,
                 (None, Some(n)) => self.b.ins().iconst(types::I64, n),
+                (None, None) if Self::has_length(&e.elem) => return err(base.pos, format!("this is a pointer to a `{}`: go over what it points to (`p[0]`)", self.show(&e.elem))),
                 (None, None) => return err(base.pos, "a pointer does not know how many elements there are: go over a slice of it (`p[0..n]`)"),
             };
             match count {
@@ -2800,6 +2801,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.set_srcloc(outer);
     }
 
+    // (for errors: such a thing knows how many elements it has, a pointer to it does not)
     fn has_length(t: &Ty) -> bool {
         matches!(t, Ty::Array(..) | Ty::Slice(_) | Ty::List(_))
     }
@@ -2823,10 +2825,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // The elements that `base` has or points to; None if the code there does not go on.
     // `other` is the error for a value without elements. `unnamed`: an array that is a value is put
     // into memory; its elements are of the type `want`, if that is known. If not, string literals in
-    // it are `[u8]` if nothing else in it is a `*u8`. `open`: nothing says where they end, so of a
-    // pointer to something that knows its length, they are the elements of that.
-    fn elements(&mut self, base: &Expr, unnamed: bool, open: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
-        let mut bp = if Self::is_place(base) {
+    // it are `[u8]` if nothing else in it is a `*u8`.
+    fn elements(&mut self, base: &Expr, unnamed: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
+        let bp = if Self::is_place(base) {
             match self.base_place(base)? {
                 Some(p) => p,
                 None => return Ok(None),
@@ -2844,9 +2845,6 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             Place::Val(v)
         };
-        if open && matches!(bp.ty(), Ty::Ptr(t) if Self::has_length(t)) {
-            bp = self.follow(bp, base.pos);
-        }
         Ok(Some(match bp.ty().clone() {
             Ty::Array(elem, n) => {
                 if let (true, Place::Val(v)) = (unnamed, &bp) {
@@ -2875,9 +2873,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
     fn slice_of(&mut self, base: &Expr, from: Option<&Expr>, to: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
         let as_arg = std::mem::take(&mut self.as_arg);
         let want = if let Some(Ty::Slice(t)) = exp { Some(&**t) } else { None };
-        let Some(e) = self.elements(base, as_arg, to.is_none(), want, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
+        let Some(e) = self.elements(base, as_arg, want, "only arrays, slices and pointers have slices")? else { return Ok(V::never()) };
         let Elements { elem, addr, off, n, len, .. } = e;
         if n.is_none() && len.is_none() && to.is_none() {
+            if Self::has_length(&elem) {
+                return err(pos, format!("this is a pointer to a `{}`: take the slice of what it points to (`p[0][a..]`)", self.show(&elem)));
+            }
             return err(pos, "a pointer does not know how many elements there are: write where the slice ends (`p[0..n]`)");
         }
         let ptr = if off == 0 { addr } else { self.b.ins().iadd_imm_s(addr, off as i64) };
@@ -3597,11 +3598,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::SliceOf(b, ..) if matches!(&b.kind, ExprKind::ArrayLit(xs) if self.texts(xs).is_some()) => {
                 Some(Ty::Slice(Box::new(Ty::Slice(Box::new(Ty::U8)))))
             }
-            ExprKind::SliceOf(b, _, to) => match self.type_of(b)? {
-                Ty::Ptr(p) if to.is_none() && Self::has_length(&p) => match *p {
-                    Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
-                    _ => unreachable!("see has_length"),
-                },
+            ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
                 _ => None,
             },

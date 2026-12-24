@@ -3213,21 +3213,21 @@ fn elements_behind_a_pointer() {
     let d = dir("elements_behind_a_pointer");
     let src = source(&d, "uses.k", r#"
 struct B { all: *Vec<i32>, s: *[u8] }
-fn tail(v: *Vec<u8>, from: i64) -> [u8] { v[from..] }
+fn tail(v: *Vec<u8>, from: i64) -> [u8] { v[0][from..] }
 fn sum<T>(l: [T], none: T) -> T { let mut n = none; for x in l { n += x; } n }
-fn all(v: *Vec<i32>) -> i32 { let mut n = 0i32; for x in v { n += x; } for x in v[1..] { n += x * 100; } n }
-fn grow(v: *Vec<i32>) { for mut x in v { x += 1; } v.append(v[..]); }
+fn all(v: *Vec<i32>) -> i32 { let mut n = 0i32; for x in v[0] { n += x; } for x in v[0][1..] { n += x * 100; } n }
+fn grow(v: *Vec<i32>) { for mut x in v[0] { x += 1; } v.append(v[0][..]); }
 fn main() {
     let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
     v.append("some text"); let p = &v;
-    print("{}|{}|{}", tail(p, 5), p[..], p[4..].len);
+    print("{}|{}|{}", tail(p, 5), p[0][..], p[0][4..].len);
     let mut n: Vec<i32> = Vec::new(); defer free(n.ptr);
     n.append([1, 2, 3][..]); print(all(&n)); grow(&n); print("{} {}", n.len, sum(n[..], 0));
-    print(sum((&n)[3..], 0));
+    print(sum((&n)[0][3..], 0));
     let mut s = v[..4]; let b = B { all: &n, s: &s };
-    print("{} {}", b.s[1..], sum(b.all[4..], 0));
+    print("{} {}", b.s[0][1..], sum(b.all[0][4..], 0));
     let mut a = [5i32, 6, 7]; let q = &a;
-    for mut x in q, i in 0i32.. { x = x * i; } print("{} {}", sum(q[1..], 0), a[2]);
+    for mut x in q[0], i in 0i32.. { x = x * i; } print("{} {}", sum(q[0][1..], 0), a[2]);
     let many = alloc::<Vec<u8>>(3); defer free(many);
     many[1].append("one"); let m = many[1..3]; print("{} {}", m.len, m[0][..]); free(many[1].ptr);
     print(many[0..2][1].len);
@@ -3242,12 +3242,19 @@ fn main() {
     for (line, want) in [
         ("let p = &n[0]; print(p[1..].len);", "a pointer does not know how many elements there are"),
         ("let v = &n; let s: [i32] = v[0..1];", "expected `[i32]`, found `[Vec<i32>]` (of a pointer to a `Vec`, `v[0][a..b]` is a slice of the elements)"),
-        ("let v = &a; print(v[4..].len);", "range 4..3 is out of bounds for `[i64; 3]`"),
+        ("let v = &a; print(v[0][4..].len);", "range 4..3 is out of bounds for `[i64; 3]`"),
+        // a pointer does not stand for the elements of what it points to
+        ("let v = &n; print(v[1..].len);", "this is a pointer to a `Vec<i32>`: take the slice of what it points to (`p[0][a..]`)"),
+        ("let v = &n; let s: [i32] = v[..];", "this is a pointer to a `Vec<i32>`: take the slice"),
+        ("let v = &a; print(v[..].len);", "this is a pointer to a `[i64; 3]`: take the slice"),
+        ("let s = n[..]; let v = &s; print(v[1..].len);", "this is a pointer to a `[i32]`: take the slice"),
+        ("let v = &n; for x in v { }", "this is a pointer to a `Vec<i32>`: go over what it points to (`p[0]`)"),
+        ("let v = &a; for x in v { }", "this is a pointer to a `[i64; 3]`: go over"),
     ] {
         let e = compile_error(&d, &format!("fn main() {{ let mut a = [1, 2, 3]; let mut n: Vec<i32> = Vec::new(); {line} }}"));
         assert!(e.contains(want), "{line}: {e}");
     }
-    let src = source(&d, "range.k", "fn main() { let mut n: Vec<i32> = Vec::new(); n.push(1);\n let v = &n; print(v[9..].len); }");
+    let src = source(&d, "range.k", "fn main() { let mut n: Vec<i32> = Vec::new(); n.push(1);\n let v = &n; print(v[0][9..].len); }");
     for o in both_with(&src, &d, &["--debug"]) {
         let e = text(&o.stderr);
         assert!(e.contains("range 9..1 is out of bounds") && e.contains("range.k:2"), "{e}");
