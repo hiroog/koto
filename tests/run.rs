@@ -3029,6 +3029,48 @@ fn main() {
     }
 }
 
+// where `T` was found to be `*u8`, comparing two of them would compare addresses: an error
+#[test]
+fn texts_are_not_compared_by_address() {
+    let d = dir("texts_are_not_compared_by_address");
+    let fns = r#"
+fn has<T>(s: [T], x: T) -> bool { for y in s { if y == x { return true; } } false }
+fn same<T>(a: [T], b: [T]) -> bool { a == b }
+inline fn less<T>(a: T, b: T) -> bool { a < b }
+fn least<T>(s: [T], f: fn(T, T) -> bool) -> T { let mut m = s[0]; for x in s { if f(x, m) { m = x; } } m }
+fn find<K, V>(k: K, v: V, x: V) -> bool { v != x }
+fn is_null<T>(x: *T) -> bool { x == null }
+fn at<T>(x: T, p: *u8, q: *u8) -> bool { p != null && p == q as *void }
+"#;
+    for (line, op, call) in [
+        ("has([\"a\", \"b\"][..], \"b\");", "`T` is `*u8`", "has::<[u8]>(..)"),
+        ("let l = [\"a\", \"b\"]; has(l[..], \"b\");", "`T` is `*u8`", "has::<[u8]>(..)"),
+        ("same([\"a\"][..], [\"a\"][..]);", "`T` is `*u8`", "same::<[u8]>(..)"),
+        ("let l = [\"a\"]; has([l[..]][..], l[..]);", "`T` is `[*u8]`", "has::<[[u8]]>(..)"),
+        ("less(\"a\", \"b\");", "`T` is `*u8`", "less::<[u8]>(..)"),
+        ("least([\"b\", \"a\"][..], less);", "`T` is `*u8`", "less::<[u8]>(..)"),
+        ("find(1, \"a\", \"b\");", "`V` is `*u8`", "find::<.., [u8]>(..)"),
+    ] {
+        let e = compile_error(&d, &format!("{fns}fn main() {{ {line} }}"));
+        let want = format!("this would compare addresses, not text: {op} here. Write the type in the call that decides it: `{call}`");
+        assert!(e.contains(&want), "{line}: {e}");
+    }
+    let src = source(&d, "uses.k", &format!(r#"{fns}
+fn main() {{
+    let p = "x"; let q = p;
+    print("{{}} {{}}", has::<[u8]>(["a", "b"][..], "b"), has::<[u8]>(["a", "b"][..], "c"));
+    print("{{}} {{}}", less::<[u8]>("a", "b"), least::<[u8]>(["b", "a"][..], less));
+    print("{{}} {{}} {{}}", is_null(&p), at("a", p, q), p == q);
+}}
+"#));
+    for o in both_with(&src, &d, &["--debug", "--verify"]) {
+        assert_eq!((text(&o.stdout).as_str(), text(&o.stderr).as_str()), ("1 0
+1 a
+0 1 1
+", ""));
+    }
+}
+
 // `format(f, x, "..", ..)`: `f(x, length)` gives the memory
 #[test]
 fn format_where_a_function_says() {

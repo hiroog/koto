@@ -1579,6 +1579,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 address_only: false,
                 as_arg: false,
                 ret: info.ret.clone(),
+                def: f,
                 type_args: &info.type_args,
                 term: false,
             };
@@ -2021,6 +2022,7 @@ struct FnCx<'a, 'f> {
     loops: Vec<LoopCx>,
     defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
     ret: Ty,
+    def: &'a FnDef,               // the function, or the inline fn being expanded
     type_args: &'a generic::Args, // what the types that are parameters of the function stand for
     as_arg: bool, // the expression that comes now is an argument, a slice of an array that has no name
     address_only: bool, // the place being evaluated is the operand of `&`: no access, only its address
@@ -3764,6 +3766,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
             (lv, rv)
         };
+        if !arith && lv.ty == rv.ty && !matches!((&l.kind, &r.kind), (ExprKind::Null, _) | (_, ExprKind::Null)) {
+            self.not_by_address(&lv.ty, pos)?;
+        }
         // comparing any pointer with a `*void` compares the addresses
         if let (false, Ty::Ptr(_), Ty::Ptr(t)) = (arith, &lv.ty, &rv.ty) {
             if **t == Ty::Void {
@@ -3771,6 +3776,22 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
         }
         self.binop_values(op, lv, rv, pos)
+    }
+
+    // `y == x` where `T` is `*u8`, as in `has(["a", "b"][..], "b")`: whoever calls that means the
+    // text. The same for `a == b` of two `[T]`.
+    fn not_by_address(&self, compared: &Ty, pos: Pos) -> R<()> {
+        fn text(t: &Ty) -> Option<&'static str> {
+            match t {
+                Ty::Ptr(e) if **e == Ty::U8 => Some("[u8]"),
+                Ty::Slice(e) if text(e) == Some("[u8]") => Some("[[u8]]"),
+                _ => None,
+            }
+        }
+        let decided = self.type_args.iter().find_map(|(p, t)| Some((p, t.as_ref()?, text(t.as_ref()?)?)));
+        let (Some(_), Some((p, t, _))) = (text(compared), decided) else { return Ok(()) };
+        let types: Vec<&str> = self.type_args.iter().map(|a| a.1.as_ref().and_then(text).unwrap_or("..")).collect();
+        err(pos, format!("this would compare addresses, not text: `{p}` is `{}` here. Write the type in the call that decides it: `{}::<{}>(..)`", self.show(t), self.def.name, types.join(", ")))
     }
 
     fn binop_values(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
@@ -4756,6 +4777,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let saved_defers = std::mem::take(&mut self.defers);
         let saved_ret = std::mem::replace(&mut self.ret, f.ret.clone());
         let saved_types = std::mem::replace(&mut self.type_args, &f.type_args);
+        let saved_def = std::mem::replace(&mut self.def, def);
 
         let saved_mem = std::mem::replace(&mut self.mem_uses, mem_uses(&def.body, &self.types.consts));
         let mut scope = HashMap::new();
@@ -4806,6 +4828,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.mem_uses = saved_mem;
         self.ret = saved_ret;
         self.type_args = saved_types;
+        self.def = saved_def;
         self.loops = saved_loops;
         self.defers = saved_defers;
         self.scopes = saved_scopes;
