@@ -1324,6 +1324,54 @@ fn main() {
 ", &["--debug"], 3, "koto: this `match` got an enum that is no variant: its number is 0\n  at f (t.k:3)\n  at main (t.k:6)\n");
 }
 
+// names in patterns joined by `|`
+#[test]
+fn names_in_joined_patterns() {
+    numbers("names_in_joined_patterns", r##"
+enum T { Ptr(*T), Slice(*T), Arr(*T, i64), Leaf(i64) }
+enum E { A(i32), B(f32, i32), C { y: i64, x: i32 }, D(i32, f32), N(*E), Z }
+enum W { P(E, i64), Q(i64, E), R([u8]), S { n: i64, t: [u8] } }
+fn depth(t: *T) -> i64 { match t { T::Ptr(x) | T::Slice(x) | T::Arr(x, _) => 1 + depth(x), T::Leaf(n) => n } }
+fn x(e: E) -> i32 { match e { E::A(x) | E::B(_, x) | E::C { x, .. } | E::D(x, _) => x, E::N(E::A(x) | E::B(_, x)) => x * 100, _ => -1 } }
+fn xp(e: *E) -> i32 { match e { E::A(x) | E::B(_, x) | E::C { x, .. } | E::D(x, _) => x, E::N(E::A(x) | E::B(_, x)) => x * 100, _ => -1 } }
+fn bump(e: *E) { match e { E::A(mut x) | E::B(_, mut x) | E::C { mut x, .. } | E::N(E::A(mut x) | E::B(_, mut x)) => x += 1, _ => {} } }
+fn w(v: W) -> i64 { match v { W::P(E::A(a) | E::B(_, a), n) | W::Q(n, E::A(a) | E::B(_, a)) => (a as i64) * 1000 + n, W::R(s) | W::S { t: s, .. } => s.len, _ => 0 } }
+fn le(e: E) -> i32 { let E::A(x) | E::B(_, x) = e else { return -7; }; x + 1 }
+fn il(e: E) -> i32 { if let E::B(_, x) | E::A(x) = e { x } else { 0 } }
+fn tmp(e: E) -> E { e }
+fn own(e: E) -> i32 { match tmp(e) { E::A(mut x) | E::B(_, mut x) => { x += 5; x } _ => 0 } }
+fn mix(e: E) -> i32 { match tmp(e) { E::A(mut x) | E::N(E::A(mut x)) => { x += 5; x } _ => 0 } }
+fn both<T>(r: Result<T, T>) -> T { match r { Ok(x) | Err(x) => x } }
+fn addr(e: E) -> i32 { match e { E::A(x) | E::B(_, x) => { let p = &x; p[0] } _ => 0 } }
+enum P { L(f32x4), M(i32, f32x4), O([i64; 3], *P), Q { at: *P, of: [i64; 3] } }
+fn lane(p: P) -> f32 { match p { P::L(v) | P::M(_, v) | P::O(_, P::L(v)) => v.z, P::O(a, _) | P::Q { of: a, .. } => a[1] as f32, _ => 0.0 } }
+fn pop(v: *Vec<E>) -> i32 { let mut t = 0; while let Some(E::A(x) | E::B(_, x)) = v.pop() { t = t * 10 + x; } t }
+fn first(k: K, m: K) -> i64 { match J::P(k, m) { J::P(a, K::X) | J::P(K::X, a) => a as i64, J::P(a, _) => 10 + (a as i64) } }
+enum K { X, Y, Z }
+enum J { P(K, K) }
+fn i(n: i32) -> i32 { n }
+fn main() {
+    let mut l = T::Leaf(5); let mut a = T::Arr(&l, 2); let mut s = T::Slice(&a); let p = T::Ptr(&s);
+    print(depth(&p));
+    let mut inner = E::B(1.0, 9);
+    let mut all = [E::A(1), E::B(0.5, 2), E::C { y: 7, x: 3 }, E::D(4, 1.0), E::N(&inner), E::Z];
+    for mut e in all { print("{} {} {} {} {} {} {}", x(e), xp(&e), le(e), il(e), own(e), mix(e), addr(e)); bump(&e); print(xp(&e)); }
+    inner = E::A(3); print(mix(E::N(&inner))); print(inner);
+    print("{} {} {} {}", w(W::P(E::A(1), 2)), w(W::P(E::B(0.0, 3), 4)), w(W::Q(5, E::A(6))), w(W::Q(7, E::B(0.0, 8))));
+    print("{} {} {}", w(W::R("abc")), w(W::S { n: 1, t: "hello" }), w(W::P(E::Z, 1)));
+    let r: Result<i32, i32> = Err(4); print(both(r)); let q: Result<[u8], [u8]> = Ok("yes"); print(both(q));
+    let o = Some(3); let z = match o { Some(k) => i(k), None => 0 }; print(z);
+    let l = P::L(f32x4(1.0, 2.0, 3.0, 4.0));
+    print("{} {} {} {}", lane(l), lane(P::M(1, splat(7.0))), lane(P::O([1, 2, 3], &l)), lane(P::Q { at: &l, of: [4, 5, 6] }));
+    let other = P::M(1, splat(7.0)); print(lane(P::O([1, 2, 3], &other)));
+    let mut v: Vec<E> = Vec::new(); v.push(E::A(9)); v.push(E::Z); v.push(E::A(1)); v.push(E::B(0.5, 2)); print("{} {}", pop(&v), v.len); free(v.ptr);
+    print("{} {} {} {}", first(K::Y, K::X), first(K::X, K::Z), first(K::Y, K::Z), first(K::X, K::X));
+    let n = Some(7); let u: u8 = match n { Some(k) => k, None => 0 }; print(u);
+    let w: Result<i64, i64> = Ok(1); match w { Ok(q) | Err(q) => { let q = q + 1; print(q); } }
+}
+"##, "8 1 1 2 1 6 6 1 2 2 2 3 2 7 0 2 3 3 3 -7 0 0 0 0 4 4 4 -7 0 0 0 0 4 900 900 -7 0 0 0 0 1000 -1 -1 -7 0 0 0 0 -1 8 A(..) 1002 3004 6005 8007 3 5 0 4 yes 3 3 7 3 5 2 21 1 1 2 11 0 7 2");
+}
+
 #[test]
 fn match_errors() {
     let d = dir("match_errors");
@@ -1341,7 +1389,17 @@ fn match_errors() {
         ("match e { E::C { x } => {} _ => {} }", "field `y` of `E::C` is not in the pattern (`..` leaves out the others)"),
         ("match e { E::C { z, .. } => {} _ => {} }", "`E::C` has no field `z`"),
         ("match e { E::A(mut x) => {} _ => {} }", "`x` cannot be `mut`: declare `e` with `let mut`"),
-        ("match e { E::A(x) | E::B(_, x) => {} _ => {} }", "patterns joined by `|` cannot name their values (write `_`, or an arm for each)"),
+        ("match e { E::A(x) | E::B(_, x) => {} _ => {} }", "a name has one type in patterns joined by `|`: `x` is `i32`, and here `i64`"),
+        ("match e { E::A(x) | E::B(..) => {} _ => {} }", "patterns joined by `|` name the same values: `x` is missing in this one"),
+        ("match e { E::A(_) | E::C { x, .. } => {} _ => {} }", "patterns joined by `|` name the same values: `x` is missing in this one"),
+        ("match e { E::A(x) | E::C { x, y } => {} _ => {} }", "patterns joined by `|` name the same values: `y` is missing in this one"),
+        ("match e { E::A(x) | E::C { mut x, .. } => {} _ => {} }", "`x` is `mut` in only some of the patterns joined by `|`"),
+        ("match e { E::A(mut x) | E::C { mut x, .. } => {} _ => {} }", "`x` cannot be `mut`: declare `e` with `let mut`"),
+        ("let E::A(mut x) | E::C { mut x, .. } = e else { return; };", "no `mut` in the pattern of a `let .. else`: `x` is a copy, so write `let mut x = x;` after it"),
+        ("match e { E::A(x) | E::A(x) => {} _ => {} }", "never reached: the patterns above take all of its values"),
+        ("match e { E::A(x | x) => {} _ => {} }", "never reached: the patterns above take all of its values"),
+        ("match e { E::B(_ | _, _) => {} _ => {} }", "never reached: the patterns above take all of its values"),
+        ("match t { T::E(E::A(x) | E::C { x, .. }) | T::P(..) => {} _ => {} }", "patterns joined by `|` name the same values: `x` is missing in this one"),
         ("match e { E::A(3) => {} E::B(..) | E::C { .. } => {} }", "this `match` does not handle `E::A(0)` (`_ => ..` takes all others)"),
         ("match e { E::A(1.5) => {} _ => {} }", "pattern: expected `i32`, found `f64`"),
         ("match e { E::B(1.5, _) => {} _ => {} }", "a pattern cannot compare a `f32`: give it a name, and look at it in the arm"),
@@ -1352,7 +1410,8 @@ fn match_errors() {
         ("match t { T::P(..) | T::E(E::A(_) | E::B(..)) => {} }", "this `match` does not handle `T::E(E::C)` (`_ => ..` takes all others)"),
         ("match t { T::P(..) | T::E(E::A(_) | E::B(..) | E::C { y: 0, .. }) => {} }", "this `match` does not handle `T::E(E::C { y: -1, .. })` (`_ => ..` takes all others)"),
         ("match t { T::P(E::A(_), _) => {} _ => {} }", "pattern: expected `K`, found `E`"),
-        ("match t { T::P(a, K::X) | T::P(_, a) => {} _ => {} }", "patterns joined by `|` cannot name their values (write `_`, or an arm for each)"),
+        ("match t { T::P(a, K::X | a) => {} _ => {} }", "`a` is there twice in this pattern"),
+        ("match t { T::P(a, K::X) | T::P(K::X, a) => {} }", "this `match` does not handle `T::E`, `T::P(K::Y, K::Y | K::Z)`, `T::P(K::Z, K::Y | K::Z)` (`_ => ..` takes all others)"),
         ("match n { 'ab' => {} _ => {} }", "a character literal is one character and a `'` (a string is written \"..\")"),
         ("let a = '';", "a character literal has one character"),
         ("let a = ''';", "write `'\\''` for the character `'`"),

@@ -399,9 +399,7 @@ fn ty(w: *Walk, t: *Type) -> Result<(), Fault> {
         Type::Never | Type::Unit => Ok(()),
         Type::Named(mut name, pos) => if holds(w.params, name) { Ok(()) } else { rename(w, w.types, &name, pos) },
         Type::Of(mut name, args, pos) => { rename(w, w.types, &name, pos)?; tys(w, args) }
-        Type::Ptr(x) => ty(w, x),
-        Type::Slice(x) => ty(w, x),
-        Type::List(x) => ty(w, x),
+        Type::Ptr(x) | Type::Slice(x) | Type::List(x) => ty(w, x),
         Type::Array(x, n) => { ty(w, x)?; expr(w, n) }
         Type::Fn(params, ret) => { tys(w, params)?; if let Some(r) = ret { ty(w, r)?; } Ok(()) }
     }
@@ -436,8 +434,7 @@ fn stmt(w: *Walk, s: *Stmt) -> Result<(), Fault> {
             pattern(w, &l.pat, l.pat_pos)?;
         }
         Stmt::Assign { target, value, .. } => { expr(w, target)?; expr(w, value)?; }
-        Stmt::Expr(e) => expr(w, e)?,
-        Stmt::Ended(e) => expr(w, e)?,
+        Stmt::Expr(e) | Stmt::Ended(e) => expr(w, e)?,
         Stmt::While { cond, mut body } => { expr(w, cond)?; block(w, &body)?; }
         Stmt::Loop { mut body } => block(w, &body)?,
         Stmt::Defer(body, _) => block(w, body)?,
@@ -505,13 +502,8 @@ fn expr(w: *Walk, e: *Expr) -> Result<(), Fault> {
             Some(l) => if let Some(to) = l.to { change(w, &name, to); },
             None => rename(w, w.values, &name, pos)?,
         },
-        ExprKind::Binary(_, a, b) => { expr(w, a)?; expr(w, b)?; }
-        ExprKind::Index(a, b) => { expr(w, a)?; expr(w, b)?; }
-        ExprKind::ArrayRepeat(a, b) => { expr(w, a)?; expr(w, b)?; }
-        ExprKind::Unary(_, x) => expr(w, x)?,
-        ExprKind::Try(x) => expr(w, x)?,
-        ExprKind::AddrOf(x) => expr(w, x)?,
-        ExprKind::Field(x, _) => expr(w, x)?,
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::ArrayRepeat(a, b) => { expr(w, a)?; expr(w, b)?; }
+        ExprKind::Unary(_, x) | ExprKind::Try(x) | ExprKind::AddrOf(x) | ExprKind::Field(x, _) => expr(w, x)?,
         ExprKind::Call { mut name, type_args, args } => { call(w, &name, pos)?; tys(w, type_args)?; exprs(w, args)?; }
         ExprKind::CallPtr(f, args) => { expr(w, f)?; exprs(w, args)?; }
         ExprKind::SliceOf(x, from, to) => { expr(w, x)?; some_expr(w, from)?; some_expr(w, to)?; }

@@ -40,8 +40,7 @@ fn area(s: Shape) -> f32 {
 // A pointer to an enum can be matched as it is.
 fn move_right(s: *Shape, by: f32) {
     match s {
-        Shape::Circle(mut at, _) => at.x += by,
-        Shape::Rect { mut at, .. } => at.x += by,
+        Shape::Circle(mut at, _) | Shape::Rect { mut at, .. } => at.x += by,
         _ => {}
     }
 }

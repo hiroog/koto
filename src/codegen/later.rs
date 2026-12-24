@@ -24,7 +24,7 @@ type Number = (u32, u32);
 
 // Which numbers in a type are open. It has the form of the type, where pointers, arrays and slices
 // have that of what is in them.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) enum Open {
     #[default]
     Firm,            // none
@@ -395,6 +395,22 @@ impl FnCx<'_, '_> {
                         self.open_names(p, &f.ty, &open_part(t, def.params(), all), out);
                     }
                 }
+            }
+            (Pattern::Or(ps), _) => {
+                // a name has a value in each of them: it is open only if that is the same number
+                let mut all: Vec<Name> = Vec::new();
+                for (p, _) in ps {
+                    let mut own = Vec::new();
+                    self.open_names(p, ty, open, &mut own);
+                    for n in own {
+                        match all.iter_mut().find(|x| x.name == n.name) {
+                            Some(x) if x.open != n.open => x.open = Open::Firm,
+                            Some(_) => {}
+                            None => all.push(n),
+                        }
+                    }
+                }
+                out.extend(all);
             }
             // (they hide other names)
             _ => p.names(&mut |n, _| out.push(Name { name: n.into(), ty: Ty::Unit, open: Open::Firm })),
