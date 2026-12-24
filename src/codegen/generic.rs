@@ -335,24 +335,10 @@ impl Types {
     // `e` is the value for a field of the type `t`
     fn learn_from(&self, t: &TypeAst, e: &Expr, type_of: impl Fn(&Expr) -> Option<Ty>, args: &mut Args) {
         if self.resolve_in(t, args).is_err() {
-            // by itself a string literal is a `*u8`, but for a `[T]` it can only be a `[u8]`
-            let text = matches!(t, TypeAst::Slice(_)) && gives_text(e);
-            if let Some(got) = if text { Some(Ty::Slice(Box::new(Ty::U8))) } else { type_of(e) } {
+            if let Some(got) = type_of(e) {
                 self.learn(t, &got, args);
             }
         }
-    }
-}
-
-// Is `e` a string literal, or one of its results?
-fn gives_text(e: &Expr) -> bool {
-    let tail = |b: &Block| b.tail.as_deref().is_some_and(gives_text);
-    match &e.kind {
-        ExprKind::Str(_) => true,
-        ExprKind::Block(b) => tail(b),
-        ExprKind::If { then, els, .. } => tail(then) || els.as_deref().is_some_and(gives_text),
-        ExprKind::Match(_, arms) => arms.iter().any(|a| gives_text(&a.body)),
-        _ => false,
     }
 }
 
@@ -465,7 +451,10 @@ impl<'a> FnCx<'a, '_> {
                     match types.resolve_in(&p.ty, &known) {
                         Ok(t) => t,
                         Err(e) if known.iter().all(|k| k.1.is_some()) => return Err(e),
-                        Err(_) => return err(a.pos, format!("{what}: expected `{}`, found `{}`", written(&p.ty), self.show(&v.ty))),
+                        Err(_) => {
+                            let hint = if let ExprKind::Str(_) = a.kind { format!(" (a string literal is a `[u8]` only where that type is known: write the types, `{name}::<..>(..)`)") } else { String::new() };
+                            return err(a.pos, format!("{what}: expected `{}`, found `{}`{hint}", written(&p.ty), self.show(&v.ty)));
+                        }
                     }
                 }
             };
@@ -649,7 +638,7 @@ impl<'a> FnCx<'a, '_> {
             }
         }
         let mut args = unknown(def.params());
-        if list.len() > 1 || list.iter().any(|x| gives_text(x.1)) {
+        if list.len() > 1 {
             let (open, firm): (Vec<_>, Vec<_>) = list.iter().filter(|x| !self.flexible(x.1)).partition(|x| self.is_open(x.1));
             for &(t, e) in firm.into_iter().chain(open) {
                 types.learn_from(t, e, |e| self.type_of(e), &mut args);

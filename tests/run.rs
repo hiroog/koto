@@ -2980,10 +2980,10 @@ fn defer_errors() {
     }
 }
 
-// a string literal for `[T]`: `T` is `u8`
+// a string literal for `[T]` does not tell what `T` is: it is written, or something else tells it
 #[test]
-fn text_tells_the_type() {
-    let d = dir("text_tells_the_type");
+fn text_does_not_tell_the_type() {
+    let d = dir("text_does_not_tell_the_type");
     std::fs::copy(example("arena.k"), d.join("arena.k")).unwrap();
     let src = source(&d, "uses.k", r#"
 use "arena.k";
@@ -2997,15 +2997,15 @@ fn both<T>(a: [T], b: [T]) -> i64 { a.len + b.len }
 fn ptr<T>(x: T) -> i64 { size_of::<T>() }
 fn main() {
     let mut a = Arena { .. }; defer release(&a);
-    let s = keep(&a, "abc"); print(s);
+    let s = keep::<u8>(&a, "abc"); print(s);
     let t: [u8] = "whole";
-    for b in [true, false] { print(keep(&a, if b { "yes" } else { t })); print(keep(&a, if b { t } else { "no" })); }
-    print(keep(&a, match s.len { 3 => "three", _ => { let q = 1; "other" } }));
-    print(has("abc", 98)); print(has("abc", 'x')); print(count('a', "banana")); print(count(97, "banana"));
-    print(len("hello")); print(both("ab", s)); print(both(s, "")); print(ptr("abc"));
-    let x = Span { s: "span", n: 3 }; print(x.s);
-    let y = One { s: "one" }; print(y.s);
-    if let E::A(z) = E::A("enum") { print(z); }
+    for b in [true, false] { print(keep::<u8>(&a, if b { "yes" } else { t })); print(keep(&a, if b { t } else { "no" })); }
+    print(keep::<u8>(&a, match s.len { 3 => "three", _ => { let q = 1; "other" } }));
+    print(has::<u8>("abc", 98)); print(has("abc", 'x')); print(count('a', "banana")); print(count::<u8>(97, "banana"));
+    print(len::<u8>("hello")); print(both("ab", s)); print(both(s, "")); print(ptr("abc"));
+    let x: Span<u8> = Span { s: "span", n: 3 }; print(x.s);
+    let y: One<u8> = One { s: "one" }; print(y.s);
+    let e: E<u8> = E::A("enum"); if let E::A(z) = e { print(z); }
     print(keep_one(&a, "ptr")[0]);
     print(keep::<u8>(&a, "old"));
 }
@@ -3017,11 +3017,14 @@ fn main() {
         }
     }
     for (line, want) in [
-        ("both(\"ab\", v[..]);", "argument of `both`: expected `[u8]`, found `[i64]`"),
-        ("has(\"abc\", 300);", "300 does not fit in u8"),
+        ("both(\"ab\", v[..]);", "argument of `both`: expected `[i64]`, found `*u8`"),
+        ("has::<u8>(\"abc\", 300);", "300 does not fit in u8"),
+        ("has(\"abc\", 98);", "argument of `has`: expected `[i64]`, found `*u8`"),
+        ("both(\"ab\", \"c\");", "argument of `both`: expected `[T]`, found `*u8` (a string literal is a `[u8]` only where that type is known: write the types, `both::<..>(..)`)"),
+        ("let o = One { s: \"one\" };", "the type `T` in `One<T>` is not known here: write it, as in `let x: One<T> = ..`"),
         ("both(p, p);", "argument of `both`: expected `[T]`, found `*u8`"),
     ] {
-        let e = compile_error(&d, &format!("fn has<T>(s: [T], x: T) {{ }}\nfn both<T>(a: [T], b: [T]) {{ }}\nfn main() {{ let v = [1i64, 2]; let p = \"abc\"; {line} }}"));
+        let e = compile_error(&d, &format!("fn has<T>(s: [T], x: T) {{ }}\nfn both<T>(a: [T], b: [T]) {{ }}\nstruct One<T> {{ s: [T] }}\nfn main() {{ let v = [1i64, 2]; let p = \"abc\"; {line} }}"));
         assert!(e.contains(want), "{line}: {e}");
     }
 }
