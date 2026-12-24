@@ -314,16 +314,54 @@ fn edges_and_errors() {
     }
 }
 
-// Types that lead to themselves, next to one that has no name: src/names.rs does not end for these, so
-// this looks only at what koto says. (Code generation has an error for such a type.)
+// Types that lead to themselves, next to one that has no name. (Code generation has an error for them.)
 #[test]
 fn types_without_an_end() {
     let d = directory("names_loops");
     write(&d, "a.k", "type A = B; type B = A; extern fn f(x: A); extern fn g(x: *i64, y: i64); extern fn h(x: A, y: A);");
     write(&d, "t.k", "use \"a.k\"; type C = C; extern fn f(x: *i64); extern fn g(x: C, y: C); extern fn h(x: *i64, y: C);");
-    let o = Command::new(KOTO).arg(root().join("self/resolve.k")).args(["--debug", "--"]).arg(d.join("t.k")).output().unwrap();
-    let said = String::from_utf8(o.stdout).unwrap();
-    assert!(o.status.success() && said.contains("Program(["), "{said} {}", String::from_utf8_lossy(&o.stderr));
+    write(&d, "b.k", "type A = *B; type B = [A]; type D = Option<D>; extern fn f(x: A); extern fn g(x: fn(A) -> B); extern fn h(x: D);");
+    write(&d, "u.k", "use \"b.k\"; type C = *[C]; extern fn f(x: *[C]); extern fn g(x: fn(*[*i64]) -> C); extern fn h(x: Option<Option<C>>);");
+    let mut c = Command::new(KOTO);
+    c.arg(root().join("self/resolve.k")).args(["--debug", "--"]);
+    let mut paths = ["t.k", "u.k"].map(|p| d.join(p).to_str().unwrap().to_string()).to_vec();
+    // two files with types like these, and one that uses both
+    let mut x = 1u64;
+    let mut pick = |n: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % n
+    };
+    fn ty(pick: &mut dyn FnMut(u64) -> u64, names: &str, depth: u32) -> String {
+        let inside = |pick: &mut dyn FnMut(u64) -> u64| ty(pick, names, depth + 1);
+        match pick(if depth < 3 { 9 } else { 4 }) {
+            0..3 => names[pick(3) as usize..][..1].to_string(),
+            3 => "i64".to_string(),
+            4 | 5 => format!("*{}", inside(pick)),
+            6 => format!("[{}]", inside(pick)),
+            7 => format!("Option<{}>", inside(pick)),
+            _ => format!("fn({}) -> {}", inside(pick), inside(pick)),
+        }
+    }
+    for k in 0..100 {
+        for (file, names) in [("l", "ABC"), ("m", "DEF")] {
+            let mut text = String::new();
+            names.chars().for_each(|n| text += &format!("type {n} = {}; ", ty(&mut pick, names, 0)));
+            (0..6).for_each(|n| text += &format!("extern fn f{n}(x: {}); ", ty(&mut pick, names, 0)));
+            write(&d, &format!("{file}{k}.k"), &text);
+        }
+        write(&d, &format!("r{k}.k"), &format!("use \"l{k}.k\"; use \"m{k}.k\"; fn g() {{ f0(1); }} fn main() {{}}"));
+        paths.push(d.join(format!("r{k}.k")).to_str().unwrap().to_string());
+    }
+    let said = compare(c, &paths, false);
+    assert!(said[..2].iter().all(|s| s.starts_with("Program(")), "{said:?}");
+    // some declarations are the same and some are not
+    let same = said[2..].iter().filter(|s| s.starts_with("Program(")).count();
+    assert!((10..90).contains(&same), "{same}");
+    // the compiler itself comes to an end as well
+    write(&d, "main.k", "use \"a.k\"; extern fn f(x: *i64); fn main() {}");
+    let o = Command::new(KOTO).arg(d.join("main.k")).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("a.k:1:1: error: type `A` is defined by itself"), "{said}");
 }
 
 // all errors of src/names.rs

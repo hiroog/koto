@@ -260,7 +260,6 @@ fn same_lists(c: *Compare, a: [*Type], b: [*Type]) -> bool {
 }
 
 fn same_types(c: *Compare, a: *Type, b: *Type) -> bool {
-    // (src/names.rs looks only at two names, and does not end for `type A = B; type B = A;` and a `*i64`)
     let mut now = Pair { .. };
     if let Type::Named(x, _) = a { now.a = x; } else { now.other = a; }
     if let Type::Named(y, _) = b { now.b = y; } else { now.other = b; }

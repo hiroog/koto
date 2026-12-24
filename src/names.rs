@@ -235,7 +235,18 @@ fn same_externs(externs: &[ExternDef], aliases: &[TypeDef]) -> Same {
 // types, does not accept two declarations with that name if they differ.
 struct Compare<'a> {
     aliases: &'a [TypeDef],
-    going_on: Vec<(&'a str, &'a str)>, // an alias that leads to itself ends here
+    going_on: Vec<(Side<'a>, Side<'a>)>, // an alias that leads to itself ends here
+}
+
+// one of two types that are compared: by its name, or which one it is in the tree if it has none
+#[derive(PartialEq)]
+enum Side<'a> {
+    Name(&'a str),
+    Other(*const TypeAst),
+}
+
+fn side(t: &TypeAst) -> Side<'_> {
+    if let TypeAst::Named(n, _) = t { Side::Name(n) } else { Side::Other(t) }
 }
 
 impl<'a> Compare<'a> {
@@ -257,11 +268,12 @@ impl<'a> Compare<'a> {
     }
 
     fn types(&mut self, a: &'a TypeAst, b: &'a TypeAst) -> bool {
-        if let (TypeAst::Named(x, _), TypeAst::Named(y, _)) = (a, b) {
-            if x == y || self.going_on.contains(&(x, y)) {
+        let now = (side(a), side(b));
+        if let (Side::Name(_), _) | (_, Side::Name(_)) = now {
+            if now.0 == now.1 || self.going_on.contains(&now) {
                 return true;
             }
-            self.going_on.push((x, y));
+            self.going_on.push(now);
         }
         match (self.alias(a), self.alias(b)) {
             (None, None) => {}

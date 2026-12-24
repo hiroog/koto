@@ -2565,7 +2565,7 @@ koto self\resolve.k -- examples\count_names.k         # 使うファイルを全
 koto self\resolve.k -- --bind examples\window.k       # koto bind が読むとき(これから書くファイルは読まない)
 koto self\resolve.k -- --time 200 examples\window.k   # 200 回のうちの、一番速い時間
 ```
-- `self/load.k`(168 行)の `load_uses(&arena, &program, binding)` がファイルを読んで1つの木にまとめ、`self/names.k`(527 行。Rust 版は 556 行)の `resolve` が名前を決める。木の中の名前を、その場で書き換える
+- `self/load.k`(168 行)の `load_uses(&arena, &program, binding)` がファイルを読んで1つの木にまとめ、`self/names.k`(526 行。Rust 版は 568 行)の `resolve` が名前を決める。木の中の名前を、その場で書き換える
 - `Program` に `files` と `links` を足した(`src/ast.rs` と同じ)。木を書き出す部分は `parse.k` から `self/show.k` に分け、`resolve.k` と共有する
 - C の宣言を比べるために、名前を一度書き換えて元に戻す所がある。Rust 版は型を写してから書き換えるが、koto 版は、書き換えた場所と前の名前を覚えておいて戻す(木を写す関数が要らない)
 
@@ -2589,12 +2589,14 @@ koto 側をわざと1か所ずつ壊した 57 通りのうち、54 通りはこ�
 - 同じファイルかを決めるときの大文字と小文字。Rust 版は Unicode の小文字にして比べ、koto 版は Windows の `CompareStringOrdinal` に聞く。特別な文字では答えが違うことがありうる
 - `\\?\` で始まるパスの中の `..` は、koto 版では扱っていない
 
-**見つけたこと**(Rust 版は直していない): **コンパイラが止まらなくなるプログラムがある**。輪になった `type` を使う `extern fn` が、別のファイルのポインタの型の宣言と並ぶとき:
+**見つけたこと**(v0.47 の後で、Rust 版も直した): **コンパイラが止まらなくなるプログラムがあった**。輪になった `type` を使う `extern fn` が、別のファイルのポインタの型の宣言と並ぶとき:
 ```
 type A = B; type B = A; extern fn f(x: A);              // one.k
-use "one.k"; extern fn f(x: *i64); fn main() {}         // これをコンパイルすると、終わらない
+use "one.k"; extern fn f(x: *i64); fn main() {}         // これをコンパイルすると、終わらなかった
 ```
-`src/names.rs` の `Compare::types` が、輪を「名前と名前」の組でしか覚えていないため。koto 版は「名前と、名前でない型」の組も覚えて終わる。Rust 版も同じ直し方でよく、直せば、コード生成の「`A` is defined by itself」のエラーになるはず。
+`src/names.rs` の `Compare::types` が、輪を「名前と名前」の組でしか覚えていなかったため。koto 版と同じく「名前と、名前でない型」の組も覚えるようにした。今は、コード生成の「type `A` is defined by itself」のエラーになる。
+- `tests/names.rs` の `types_without_an_end` は、koto 版が終わることしか見ていなかった。今は2つの版の結果を比べ、輪になった型を乱数で作ったプログラム 100 組も比べる(全部同じ)。コンパイラが上の例でエラーを出して終わることも見る
+- 前からのプログラムへの影響はない: `main` のある 49 本 × 3通りの exe 147 個は、リンクした時刻のほかは v0.46 と同じ。コード生成までの時間は、4本の合計で 96.8 ms(同じコンパイラの写しが 97.0 ms)に対して 97.6 ms
 
 **足りない言語機能**(どれも回り道で書けた。上ほど効く):
 1. (v0.47 で入った。下記)**`|` で並べたパターンの中で、値に名前を付けられない**(v0.19 から)。`Type::Ptr(x) | Type::Slice(x) | Type::List(x) => ty(w, x)` と書けず、同じ中身のアームを並べる。Rust 版の4行が 12 行になった。木をたどる処理はこの後(型検査、コード生成)も続くので、一番効く。
