@@ -906,11 +906,29 @@ impl Types {
     fn koto_sig(&self, module: &dyn Module, params: &[Ty], ret: &Ty) -> ir::Signature {
         let mut sig = module.make_signature();
         sig.call_conv = CallConv::Tail;
+        if self.ret_in_memory(ret) {
+            sig.params.push(AbiParam::new(module.target_config().pointer_type()));
+        }
         for p in params {
             sig.params.extend(self.leaf_list(p).into_iter().map(|(_, t)| AbiParam::new(t)));
         }
-        sig.returns.extend(self.leaf_list(ret).into_iter().map(|(_, t)| AbiParam::new(t)));
+        if !self.ret_in_memory(ret) {
+            sig.returns.extend(self.leaf_list(ret).into_iter().map(|(_, t)| AbiParam::new(t)));
+        }
         sig
+    }
+
+    // Does a koto function give this back in memory? The `tail` convention has 8 registers for
+    // integers and 8 for floats and vectors. What does not fit is written to a place of the
+    // caller, whose address is a hidden first argument, as in C.
+    fn ret_in_memory(&self, ret: &Ty) -> bool {
+        const REGS: usize = 8; // of each kind
+        if self.nleaves(ret) <= REGS {
+            return false;
+        }
+        let leaves = self.leaf_list(ret);
+        let ints = leaves.iter().filter(|(_, t)| t.is_int()).count();
+        ints > REGS || leaves.len() - ints > REGS
     }
 
     // a function of a type that no function with an address (an `extern fn`) can have
@@ -1580,6 +1598,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 address_only: false,
                 as_arg: false,
                 ret: info.ret.clone(),
+                ret_to: None,
+                ret_slot: None,
                 def: f,
                 type_args: &info.type_args,
                 term: false,
@@ -2023,6 +2043,8 @@ struct FnCx<'a, 'f> {
     loops: Vec<LoopCx>,
     defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
     ret: Ty,
+    ret_to: Option<Value>, // where the function writes what it returns, if that does not fit in registers
+    ret_slot: Option<ir::StackSlot>, // where the functions called here write such values (see koto_call)
     def: &'a FnDef,               // the function, or the inline fn being expanded
     type_args: &'a generic::Args, // what the types that are parameters of the function stand for
     as_arg: bool, // the expression that comes now is an argument, a slice of an array that has no name
@@ -2122,6 +2144,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.mem_uses = mem_uses(&f.body, &self.types.consts);
         let mut scope = HashMap::new();
         let mut k = 0;
+        if self.types.ret_in_memory(&info.ret) {
+            self.ret_to = Some(args[0]);
+            k = 1;
+        }
         for (i, (p, ty)) in f.params.iter().zip(&info.params).enumerate() {
             if let Some(func) = info.given(i) {
                 scope.insert(p.name.clone(), Local::function(ty.clone(), func));
@@ -2148,10 +2174,24 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let pos = f.body.tail.as_ref().map(|t| t.pos).unwrap_or(f.pos);
                 return err(pos, format!("function `{}` must return `{}`, but its body ends with `{}`", info.name, self.show(&ret), self.show(&v.ty)));
             }
-            self.b.ins().return_(&v.vals);
+            self.give_back(&v.vals);
         }
         self.b.seal_all_blocks();
         Ok(())
+    }
+
+    // the `ret` instruction, with the value of the function in registers or written for the caller
+    fn give_back(&mut self, vals: &[Value]) {
+        match self.ret_to {
+            Some(addr) => {
+                let v = V { ty: self.ret.clone(), vals: vals.to_vec() };
+                self.write(&Place::Mem { ty: v.ty.clone(), addr, off: 0, ro: None }, &v);
+                self.b.ins().return_(&[]);
+            }
+            None => {
+                self.b.ins().return_(vals);
+            }
+        }
     }
 
     // the end of a function that returns `!` is reached
@@ -2194,9 +2234,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let args: Vec<BlockArg> = vals.iter().map(|&x| BlockArg::Value(x)).collect();
                 self.b.ins().jump(blk, &args);
             }
-            None => {
-                self.b.ins().return_(vals);
-            }
+            None => self.give_back(vals),
         }
         self.term = true;
     }
@@ -4012,8 +4050,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn slot(&mut self, size: u32, align: u32) -> ir::StackSlot {
+        self.b.create_sized_stack_slot(Self::slot_data(size, align))
+    }
+
+    fn slot_data(size: u32, align: u32) -> ir::StackSlotData {
         let align = align.max(8);
-        self.b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, size.max(8).next_multiple_of(align), align.trailing_zeros() as u8))
+        ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, size.max(8).next_multiple_of(align), align.trailing_zeros() as u8)
     }
 
     // copy a struct value to a fresh stack slot (field layout as in memory)
@@ -4075,6 +4117,16 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn koto_call(&mut self, f: &FnInfo, args: &[Value]) -> V {
+        // The value is read right after the call, so all calls in a function share one place.
+        let to = self.types.ret_in_memory(&f.ret).then(|| self.ret_place(&f.ret));
+        let with_to: Vec<Value>;
+        let args = match to {
+            Some(to) => {
+                with_to = [to].into_iter().chain(args.iter().copied()).collect();
+                &with_to
+            }
+            None => args,
+        };
         let c = if f.id == FnInfo::no_id() {
             // the unknown function in an `inline fn` that is only checked, or one that it is given
             // to: this code is not kept
@@ -4089,7 +4141,22 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if f.ret == Ty::Never {
             return self.no_return();
         }
+        if let Some(addr) = to {
+            return self.read(&Place::Mem { ty: f.ret.clone(), addr, off: 0, ro: None });
+        }
         V { ty: f.ret.clone(), vals: self.b.inst_results(c).to_vec() }
+    }
+
+    // the address of `ret_slot`, which gets large enough for `ty`
+    fn ret_place(&mut self, ty: &Ty) -> Value {
+        let (size, align) = self.types.size_align(ty);
+        // the stack is aligned to 16, which is enough: an `f32x8` is written and read in halves
+        let need = Self::slot_data(size, align.min(16));
+        let ss = *self.ret_slot.get_or_insert_with(|| self.b.create_sized_stack_slot(need.clone()));
+        let slot = &mut self.b.func.sized_stack_slots[ss];
+        slot.size = slot.size.max(need.size);
+        slot.align_shift = slot.align_shift.max(need.align_shift);
+        self.b.ins().stack_addr(types::I64, ss, 0)
     }
 
     // after a call of a function that returns `!`: the code there does not go on

@@ -112,7 +112,7 @@ fn join_names(a: *Arena, toks: [Token]) -> [Token] {
 }
 
 // The tree of a file from all its tokens (`lex`). It changes them, and points to the texts in them.
-fn parse(a: *Arena, toks: [Token]) -> Result<*Program, Fault> {
+fn parse(a: *Arena, toks: [Token]) -> Result<Program, Fault> {
     let mut p = Parser { a: a, toks: join_names(a, toks), .. };
     defer free(p.halved.ptr);
     program(&p)
@@ -150,8 +150,8 @@ fn new_name(p: *Parser) -> Result<[u8], Fault> {
     Ok(name)
 }
 
-fn program(p: *Parser) -> Result<*Program, Fault> {
-    let all = keep_one(p.a, Program { .. });
+fn program(p: *Parser) -> Result<Program, Fault> {
+    let mut all = Program { .. };
     loop {
         match peek(p) {
             Tok::Eof => return Ok(all),
@@ -283,19 +283,19 @@ fn some_value(p: *Parser) -> Result<Option<*Expr>, Fault> {
     if eat(p, Tok::Eq) { Ok(Some(expr(p, false)?)) } else { Ok(None) }
 }
 
-fn type_def(p: *Parser) -> Result<*TypeDef, Fault> {
+fn type_def(p: *Parser) -> Result<TypeDef, Fault> {
     let pos = here(p);
     bump(p);
     let name = new_name(p)?;
     expect(p, Tok::Eq)?;
     let t = ty(p)?;
     expect(p, Tok::Semi)?;
-    Ok(keep_one(p.a, TypeDef { name: name, ty: t, pos: pos }))
+    Ok(TypeDef { name: name, ty: t, pos: pos })
 }
 
 // `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`
-fn use_def(p: *Parser) -> Result<*UseDef, Fault> {
-    let u = keep_one(p.a, UseDef { pos: here(p), .. });
+fn use_def(p: *Parser) -> Result<UseDef, Fault> {
+    let mut u = UseDef { pos: here(p), .. };
     bump(p);
     u.path = file_name(p)?;
     if eat(p, Tok::As) {
@@ -333,8 +333,8 @@ fn file_name(p: *Parser) -> Result<[u8], Fault> {
     if is_utf8(s) { Ok(s) } else { fail(pos, "a file name must be UTF-8") }
 }
 
-fn struct_def(p: *Parser) -> Result<*StructDef, Fault> {
-    let s = keep_one(p.a, StructDef { pos: here(p), .. });
+fn struct_def(p: *Parser) -> Result<StructDef, Fault> {
+    let mut s = StructDef { pos: here(p), .. };
     bump(p);
     s.name = new_name(p)?;
     s.params = type_params(p)?;
@@ -374,8 +374,8 @@ fn field_defs(p: *Parser) -> Result<[Field], Fault> {
 // the name of a value without one: 0, 1, ..
 fn nth(p: *Parser, n: i64) -> [u8] { format(room, p.a, "{}", n) }
 
-fn enum_def(p: *Parser) -> Result<*EnumDef, Fault> {
-    let e = keep_one(p.a, EnumDef { pos: here(p), .. });
+fn enum_def(p: *Parser) -> Result<EnumDef, Fault> {
+    let mut e = EnumDef { pos: here(p), .. };
     bump(p);
     e.name = new_name(p)?;
     e.params = type_params(p)?;
@@ -401,7 +401,7 @@ fn enum_def(p: *Parser) -> Result<*EnumDef, Fault> {
     Ok(e)
 }
 
-fn const_def(p: *Parser) -> Result<*ConstDef, Fault> {
+fn const_def(p: *Parser) -> Result<ConstDef, Fault> {
     let pos = here(p);
     bump(p);
     let name = new_name(p)?;
@@ -409,11 +409,11 @@ fn const_def(p: *Parser) -> Result<*ConstDef, Fault> {
     expect(p, Tok::Eq)?;
     let value = expr(p, false)?;
     expect(p, Tok::Semi)?;
-    Ok(keep_one(p.a, ConstDef { name: name, ty: t, value: value, pos: pos }))
+    Ok(ConstDef { name: name, ty: t, value: value, pos: pos })
 }
 
 // `static [mut] name: T;` (zeros) or `static [mut] name: T = constant;`
-fn static_def(p: *Parser) -> Result<*StaticDef, Fault> {
+fn static_def(p: *Parser) -> Result<StaticDef, Fault> {
     let pos = here(p);
     bump(p);
     let mutable = eat(p, Tok::Mut);
@@ -422,12 +422,12 @@ fn static_def(p: *Parser) -> Result<*StaticDef, Fault> {
     let t = ty(p)?;
     let init = some_value(p)?;
     expect(p, Tok::Semi)?;
-    Ok(keep_one(p.a, StaticDef { name: name, mutable: mutable, ty: t, init: init, pos: pos }))
+    Ok(StaticDef { name: name, mutable: mutable, ty: t, init: init, pos: pos })
 }
 
 // `extern ["lib"] fn f(..) -> T;` declares a C function;
 // `extern fn f(..) -> T { .. }` defines a koto function with the C calling convention
-fn extern_def(p: *Parser) -> Result<Result<*FnDef, *ExternDef>, Fault> {
+fn extern_def(p: *Parser) -> Result<Result<FnDef, ExternDef>, Fault> {
     let pos = here(p);
     bump(p);
     let mut lib: Option<[u8]> = None;
@@ -443,10 +443,10 @@ fn extern_def(p: *Parser) -> Result<Result<*FnDef, *ExternDef>, Fault> {
     let back = ret(p)?;
     if at(p, Tok::LBrace) {
         if lib != None { return fail(pos, "a function with a body cannot name a library (write `extern fn name(..) { .. }`)"); }
-        return Ok(Ok(keep_one(p.a, FnDef { c_abi: true, name: name, params: all, ret: back, body: block(p)?, pos: pos, .. })));
+        return Ok(Ok(FnDef { c_abi: true, name: name, params: all, ret: back, body: block(p)?, pos: pos, .. }));
     }
     expect(p, Tok::Semi)?;
-    Ok(Err(keep_one(p.a, ExternDef { lib: lib, name: name, params: all, ret: back, pos: pos })))
+    Ok(Err(ExternDef { lib: lib, name: name, params: all, ret: back, pos: pos }))
 }
 
 fn params(p: *Parser) -> Result<[Param], Fault> {
@@ -463,8 +463,8 @@ fn params(p: *Parser) -> Result<[Param], Fault> {
     Ok(f.params)
 }
 
-fn fn_def(p: *Parser) -> Result<*FnDef, Fault> {
-    let f = keep_one(p.a, FnDef { pos: here(p), .. });
+fn fn_def(p: *Parser) -> Result<FnDef, Fault> {
+    let mut f = FnDef { pos: here(p), .. };
     f.inlined = eat(p, Tok::Inline);
     expect(p, Tok::Fn)?;
     f.name = new_name(p)?;
@@ -477,7 +477,7 @@ fn fn_def(p: *Parser) -> Result<*FnDef, Fault> {
 
 fn node(p: *Parser, kind: ExprKind, pos: Pos) -> *Expr { keep_one(p.a, Expr { kind: kind, pos: pos }) }
 
-fn one_stmt(p: *Parser, s: Stmt) -> [*Stmt] { keep(p.a, [keep_one(p.a, s)][..]) }
+fn one_stmt(p: *Parser, s: Stmt) -> [Stmt] { keep(p.a, [s][..]) }
 
 // `{ s }` as an expression
 fn only(p: *Parser, s: Stmt, pos: Pos) -> *Expr {
@@ -486,7 +486,7 @@ fn only(p: *Parser, s: Stmt, pos: Pos) -> *Expr {
 
 // after `for`: one range `i in a..b`, or names for the elements of slices and arrays that
 // are gone over side by side, with `i in a..` for a number that goes along
-fn for_loop(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
+fn for_loop(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     let mut items: [ForItem] = none();
     let mut endless = true;
     loop {
@@ -502,7 +502,7 @@ fn for_loop(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
             if items.len > 0 || at(p, Tok::Comma) {
                 return stop(p, start, "next to other names, a range has no end: `{} in a..` (the elements decide how many there are)", name);
             }
-            return Ok(keep_one(p.a, Stmt::For { var: name, start: over, end: end, body: loop_body(p)?, pos: pos }));
+            return Ok(Stmt::For { var: name, start: over, end: end, body: loop_body(p)?, pos: pos });
         }
         for x in items { if x.name == name { return stop(p, start, "`{}` is there twice in this `for`", name); } }
         if !number {
@@ -514,7 +514,7 @@ fn for_loop(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
         if !eat(p, Tok::Comma) { break; }
     }
     if endless { return fail(pos, "this `for` has no end: write `a..b`, or go over a slice or an array as well"); }
-    Ok(keep_one(p.a, Stmt::ForEach { items: items, body: loop_body(p)?, pos: pos }))
+    Ok(Stmt::ForEach { items: items, body: loop_body(p)?, pos: pos })
 }
 
 // after `match`
@@ -627,7 +627,7 @@ fn at_variant(p: *Parser) -> bool {
 }
 
 // after `let`: `pattern [: T] = init else { .. };`
-fn let_else(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
+fn let_else(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     let mut l = LetElse { pat_pos: here(p), pos: pos, .. };
     l.pat = pattern(p, false)?;
     l.ty = some_ty(p)?;
@@ -639,12 +639,12 @@ fn let_else(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
     if brace { return fail(l.els_pos, "write what is before this `else` in parentheses: it looks like the `else` of an `if`"); }
     l.els = block(p)?;
     expect(p, Tok::Semi)?;
-    Ok(keep_one(p.a, Stmt::LetElse(keep_one(p.a, l))))
+    Ok(Stmt::LetElse(keep_one(p.a, l)))
 }
 
 // after the `let` of an `if` or `while`: `pattern = value`
 struct LetCondition { on: *Expr, pat: Pattern, pos: Pos }
-fn let_condition(p: *Parser) -> Result<*LetCondition, Fault> {
+fn let_condition(p: *Parser) -> Result<LetCondition, Fault> {
     let pos = here(p);
     let pat = pattern(p, false)?;
     expect(p, Tok::Eq)?;
@@ -652,7 +652,7 @@ fn let_condition(p: *Parser) -> Result<*LetCondition, Fault> {
     if let ExprKind::Binary(BinOp::And | BinOp::Or, ..) = on.kind {
         return fail(on.pos, "a `let` in a condition stands alone: put the other condition in an `if` of its own");
     }
-    Ok(keep_one(p.a, LetCondition { on: on, pat: pat, pos: pos }))
+    Ok(LetCondition { on: on, pat: pat, pos: pos })
 }
 
 // `if let pattern = value { a } else { b }` is `match value { pattern => a, _ => b }`
@@ -666,13 +666,13 @@ fn if_let(p: *Parser, pos: Pos, ns: bool) -> Result<*Expr, Fault> {
 }
 
 // `while let pattern = value { a }` is `loop { match value { pattern => a, _ => break } }`
-fn while_let(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
+fn while_let(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     let c = let_condition(p)?;
     let start = here(p);
     let body = node(p, ExprKind::Block(loop_body(p)?), start);
     let arms = [Arm { pat: c.pat, pos: c.pos, body: body }, Arm { pat: Pattern::Else, pos: pos, body: only(p, Stmt::Break(pos), pos) }];
     let round = node(p, ExprKind::Match(c.on, keep(p.a, arms[..])), pos);
-    Ok(keep_one(p.a, Stmt::Loop { body: Block { stmts: one_stmt(p, Stmt::Expr(round)), tail: None } }))
+    Ok(Stmt::Loop { body: Block { stmts: one_stmt(p, Stmt::Expr(round)), tail: None } })
 }
 
 // the `else` of an `if`, if there is one
@@ -717,10 +717,8 @@ fn block(p: *Parser) -> Result<Block, Fault> {
     Ok(b)
 }
 
-fn done(p: *Parser, s: Stmt) -> Result<Option<*Stmt>, Fault> { Ok(Some(keep_one(p.a, s))) }
-
 // One statement; None if it was the value of the block, which goes to `tail`.
-fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<*Stmt>, Fault> {
+fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<Stmt>, Fault> {
     let pos = here(p);
     match peek(p) {
         Tok::Let => {
@@ -732,24 +730,24 @@ fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<*Stmt>, Fault> {
             expect(p, Tok::Eq)?;
             let init = expr(p, false)?;
             expect(p, Tok::Semi)?;
-            return done(p, Stmt::Let { name: name, mutable: mutable, ty: t, init: init, pos: pos });
+            return Ok(Some(Stmt::Let { name: name, mutable: mutable, ty: t, init: init, pos: pos }));
         }
         Tok::While => {
             bump(p);
             if eat(p, Tok::Let) { return Ok(Some(while_let(p, pos)?)); }
             let cond = expr(p, true)?;
-            return done(p, Stmt::While { cond: cond, body: loop_body(p)? });
+            return Ok(Some(Stmt::While { cond: cond, body: loop_body(p)? }));
         }
-        Tok::Loop => { bump(p); return done(p, Stmt::Loop { body: loop_body(p)? }); }
+        Tok::Loop => { bump(p); return Ok(Some(Stmt::Loop { body: loop_body(p)? })); }
         Tok::For => { bump(p); return Ok(Some(for_loop(p, pos)?)); }
-        Tok::Break => { may_leave(p, "break")?; bump(p); expect(p, Tok::Semi)?; return done(p, Stmt::Break(pos)); }
-        Tok::Continue => { may_leave(p, "continue")?; bump(p); expect(p, Tok::Semi)?; return done(p, Stmt::Continue(pos)); }
+        Tok::Break => { may_leave(p, "break")?; bump(p); expect(p, Tok::Semi)?; return Ok(Some(Stmt::Break(pos))); }
+        Tok::Continue => { may_leave(p, "continue")?; bump(p); expect(p, Tok::Semi)?; return Ok(Some(Stmt::Continue(pos))); }
         Tok::Return => {
             may_leave(p, "return")?;
             bump(p);
             let v = if at(p, Tok::Semi) { None } else { Some(expr(p, false)?) };
             expect(p, Tok::Semi)?;
-            return done(p, Stmt::Return(v, pos));
+            return Ok(Some(Stmt::Return(v, pos)));
         }
         Tok::Defer => { bump(p); return Ok(Some(defer_stmt(p, pos)?)); }
         _ => {}
@@ -760,7 +758,7 @@ fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<*Stmt>, Fault> {
         e = primary(p, false)?;
         match peek(p) {
             Tok::Dot | Tok::Question => e = operators(p, postfix(p, e)?, 0, false)?,
-            Tok::Minus | Tok::Amp | Tok::LBracket => return done(p, Stmt::Ended(e)),
+            Tok::Minus | Tok::Amp | Tok::LBracket => return Ok(Some(Stmt::Ended(e))),
             _ => if at(p, Tok::As) || binop_info(peek(p)) != None {
                 return fail(here(p), "a statement that starts with `if`, `match` or `{` ends after its `}`: write `( )` around it to go on with its value");
             },
@@ -771,11 +769,11 @@ fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<*Stmt>, Fault> {
     if let Some(op) = assign_op(p) {
         let value = expr(p, false)?;
         expect(p, Tok::Semi)?;
-        return done(p, Stmt::Assign { target: e, op: op, value: value, pos: pos });
+        return Ok(Some(Stmt::Assign { target: e, op: op, value: value, pos: pos }));
     }
-    if eat(p, Tok::Semi) { return done(p, Stmt::Expr(e)); }
+    if eat(p, Tok::Semi) { return Ok(Some(Stmt::Expr(e))); }
     if at(p, Tok::RBrace) { tail[0] = Some(e); return Ok(None); }
-    if has_block(e) { return done(p, Stmt::Expr(e)); }
+    if has_block(e) { return Ok(Some(Stmt::Expr(e))); }
     stop(p, here(p), "expected `;`, found {}", found(p))
 }
 
@@ -802,7 +800,7 @@ fn may_leave(p: *Parser, word: [u8]) -> Result<(), Fault> {
 }
 
 // after `defer`: one expression or assignment, or a block
-fn defer_stmt(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
+fn defer_stmt(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     let outer = p.deferred;
     p.deferred = Some(0);
     match peek(p) {
@@ -829,7 +827,7 @@ fn defer_stmt(p: *Parser, pos: Pos) -> Result<*Stmt, Fault> {
         body.stmts = one_stmt(p, s);
     }
     p.deferred = outer;
-    Ok(keep_one(p.a, Stmt::Defer(keep_one(p.a, body), pos)))
+    Ok(Stmt::Defer(keep_one(p.a, body), pos))
 }
 
 // `no_struct`: disallow `Name { .. }` literals (conditions of if/while/for), like Rust.

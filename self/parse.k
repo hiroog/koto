@@ -80,7 +80,7 @@ fn pat(o: Out, x: Pattern) {
 
 fn for_item(o: Out, f: ForItem) { o.append("ForItem("); text(o, f.name); o.format(", {}, ", f.mutable); tree(o, f.over); o.format(", {}", f.number); end(o, f.pos); }
 
-fn statement(o: Out, s: *Stmt) {
+fn statement(o: Out, s: Stmt) {
     match s {
         Stmt::Let { name, mutable, ty, init, pos } => {
             o.append("Let(");
@@ -185,10 +185,10 @@ fn tree(o: Out, e: *Expr) {
     end(o, e.pos);
 }
 
-fn use_of(o: Out, u: *UseDef) { o.append("UseDef("); text(o, u.path); sep(o); option(o, u.alias, text); sep(o); texts(o, u.headers); end(o, u.pos); }
-fn type_of(o: Out, t: *TypeDef) { o.append("TypeDef("); text(o, t.name); sep(o); ty_of(o, t.ty); end(o, t.pos); }
-fn const_of(o: Out, c: *ConstDef) { o.append("ConstDef("); text(o, c.name); sep(o); option(o, c.ty, ty_of); sep(o); tree(o, c.value); end(o, c.pos); }
-fn static_of(o: Out, s: *StaticDef) {
+fn use_of(o: Out, u: UseDef) { o.append("UseDef("); text(o, u.path); sep(o); option(o, u.alias, text); sep(o); texts(o, u.headers); end(o, u.pos); }
+fn type_of(o: Out, t: TypeDef) { o.append("TypeDef("); text(o, t.name); sep(o); ty_of(o, t.ty); end(o, t.pos); }
+fn const_of(o: Out, c: ConstDef) { o.append("ConstDef("); text(o, c.name); sep(o); option(o, c.ty, ty_of); sep(o); tree(o, c.value); end(o, c.pos); }
+fn static_of(o: Out, s: StaticDef) {
     o.append("StaticDef(");
     text(o, s.name);
     o.format(", {}, ", s.mutable);
@@ -197,7 +197,7 @@ fn static_of(o: Out, s: *StaticDef) {
     option(o, s.init, tree);
     end(o, s.pos);
 }
-fn struct_of(o: Out, s: *StructDef) {
+fn struct_of(o: Out, s: StructDef) {
     o.append("StructDef(");
     text(o, s.name);
     sep(o);
@@ -208,7 +208,7 @@ fn struct_of(o: Out, s: *StructDef) {
     end(o, s.pos);
 }
 fn variant_of(o: Out, v: VariantDef) { o.append("VariantDef("); text(o, v.name); sep(o); list(o, v.fields, field); sep(o); option(o, v.value, tree); end(o, v.pos); }
-fn enum_of(o: Out, e: *EnumDef) {
+fn enum_of(o: Out, e: EnumDef) {
     o.append("EnumDef(");
     text(o, e.name);
     sep(o);
@@ -220,7 +220,7 @@ fn enum_of(o: Out, e: *EnumDef) {
     end(o, e.pos);
 }
 fn param(o: Out, p: Param) { o.append("Param("); text(o, p.name); o.format(", {}, ", p.mutable); ty_of(o, p.ty); o.push(')'); }
-fn fn_of(o: Out, f: *FnDef) {
+fn fn_of(o: Out, f: FnDef) {
     o.format("FnDef({}, {}, ", f.inlined, f.c_abi);
     text(o, f.name);
     sep(o);
@@ -233,7 +233,7 @@ fn fn_of(o: Out, f: *FnDef) {
     block_of(o, f.body);
     end(o, f.pos);
 }
-fn extern_of(o: Out, f: *ExternDef) {
+fn extern_of(o: Out, f: ExternDef) {
     o.append("ExternDef(");
     option(o, f.lib, text);
     sep(o);
@@ -245,7 +245,7 @@ fn extern_of(o: Out, f: *ExternDef) {
     end(o, f.pos);
 }
 
-fn show(o: Out, p: *Program) {
+fn show(o: Out, p: Program) {
     o.append("Program(");
     list(o, p.uses, use_of);
     o.append(", [], [], ");             // (files and links: src/main.rs fills them later)
@@ -268,7 +268,7 @@ fn show(o: Out, p: *Program) {
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
 
 // lexes and parses it: the two times are added to `times`
-fn read(a: *Arena, source: [u8], times: *[f64; 2]) -> Result<*Program, Fault> {
+fn read(a: *Arena, source: [u8], times: *[f64; 2]) -> Result<Program, Fault> {
     let start = clock();
     let mut tokens: Vec<Token> = Vec::with_capacity(source.len / 3);
     defer free(tokens.ptr);

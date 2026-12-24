@@ -3533,3 +3533,155 @@ fn number_type_errors() {
         assert!(e.contains(&format!("error.k:{line}:")) && e.contains(want), "{code}: {e}");
     }
 }
+
+// What does not fit in 8 registers for integers and 8 for floats is returned in memory. (The numbers
+// were worked out by another program.)
+#[test]
+fn large_values() {
+    let d = dir("large_values");
+    let code = r#"
+struct I8 { a: [i64; 8] }
+struct I9 { a: [i64; 9] }
+struct Mix { a: [i64; 8], x: [f64; 8] }              // 8 of each kind: the most that fits in registers
+struct F9 { x: [f32; 9] }
+struct Odd { a: u8, b: i16, x: f64, c: [i32; 7], p: *i64, y: f32, s: [u8] }
+struct V { m: [f32x8; 5], n: u8 }
+enum Shape { Nothing, Big(I9), Pair { a: I8, b: f64 }, Word([u8]) }
+enum Bad { Small(i64), Long(I9) }
+
+fn i8s(n: i64) -> I8 { let mut r = I8 { .. }; for i in 0..8 { r.a[i] = n + i; } r }
+fn i9s(n: i64) -> I9 { let mut r = I9 { .. }; for i in 0..9 { r.a[i] = n + i; } r }
+fn mix(n: i64) -> Mix { let mut r = Mix { a: i8s(n).a, .. }; for i in 0..8 { r.x[i] = (n + i) as f64 * 0.5; } r }
+fn f9(n: f32) -> F9 { F9 { x: [n, n + 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, n * 2.0] } }
+fn odd(a: u8, s: [u8], p: *i64) -> Odd { Odd { a: a, b: -3, x: 1.25, c: [1, 2, 3, 4, 5, 6, a as i32], p: p, y: 0.5, s: s } }
+fn vecs(x: f32) -> V { V { m: [splat::<f32x8>(x), splat::<f32x8>(1.0), splat::<f32x8>(2.0), splat::<f32x8>(3.0), splat::<f32x8>(x + 4.0)], n: 7 } }
+fn sum(s: [i64]) -> i64 { let mut t = 0; for x in s { t = t * 3 + x; } t }
+fn total(a: I9, b: I9) -> i64 { sum(a.a[..]) - 2 * sum(b.a[..]) }
+fn twice(a: I9) -> I9 { let mut r = a; for mut x in r.a { x *= 2; } r }
+fn table() -> [i64; 40] { let mut t = [0; 40]; for i in 0..40 { t[i] = i * i; } t }
+
+// `return`, `?` and the end of the body, with and without a `defer`
+fn checked(n: i64) -> Result<I8, Bad> {
+    if n < 0 { return Err(Bad::Small(n)); }
+    if n > 100 { return Err(Bad::Long(i9s(n))); }
+    Ok(i8s(n))
+}
+fn through(n: i64, log: *i64) -> Result<I9, Bad> {
+    defer log[0] += 1;
+    if n == 7 { return Ok(i9s(700)); }
+    let a = checked(n)?;
+    defer log[0] += 10;
+    let b = checked(n + 50)?;
+    Ok(I9 { a: [a.a[0], b.a[0], a.a[7], b.a[7], 0, 0, 0, 0, 1] })
+}
+fn show(r: Result<I9, Bad>) {
+    match r {
+        Ok(v) => print("ok {}", sum(v.a[..])),
+        Err(Bad::Small(n)) => print("small {}", n),
+        Err(Bad::Long(v)) => print("long {}", sum(v.a[..])),
+    }
+}
+fn shape(k: i64) -> Shape {
+    match k { 0 => Shape::Nothing, 1 => Shape::Big(i9s(5)), 2 => Shape::Pair { a: i8s(2), b: 0.75 }, _ => Shape::Word("word") }
+}
+// each call has a place of its own while others are active
+fn down(n: i64) -> I9 {
+    if n == 0 { return i9s(0); }
+    let a = down(n - 1);
+    let b = down(n - 1);
+    let mut r = a;
+    for mut x in r.a, y in b.a, i in 0.. { x += y + i * n; }
+    r
+}
+inline fn larger(a: I9, b: I9) -> I9 { if a.a[0] > b.a[0] { return a; } b }
+fn both(x: i64) -> I9 { larger(i9s(x), i9s(10)) }
+fn made<T>(x: T, n: i64) -> Option<[T; 12]> { if n == 0 { None } else { Some([x; 12]) } }
+fn apply(f: fn(I9) -> I9, x: I9) -> I9 { f(f(x)) }
+
+// What a C function does that returns a large struct: it gets the address first, and gives it back.
+extern fn c_i9(to: *I9, n: i32, x: f64) -> *I9 { to[0] = i9s(n as i64 + x as i64); to }
+struct Small3 { a: u8, b: u8, c: u8 }
+extern fn c_small(to: *Small3, n: i64) -> *Small3 { to[0] = Small3 { a: n as u8, b: 2, c: 3 }; to }
+
+fn main() -> i64 {
+    print("{} {}", sum(i8s(1).a[..]), sum(i9s(1).a[..]));
+    let m = mix(3);
+    print("{} {} {}", sum(m.a[..]), m.x[0], m.x[7]);
+    let f = f9(1.5);
+    print("{} {} {}", f.x[0], f.x[1], f.x[8]);
+    let mut n = 42;
+    let o = odd(200, "text", &n);
+    print("{} {} {} {} {} {} {} {}", o.a, o.b, o.x, o.c[0], o.c[6], o.p[0], o.y, o.s);
+    let v = vecs(0.5);
+    print("{} {} {}", hsum(v.m[0]), hsum(v.m[4]), v.n);
+    print(total(i9s(1), i9s(100)));
+    let mut x = i9s(1);
+    x = twice(twice(x));
+    print(sum(x.a[..]));
+    let p = alloc::<I9>(3);
+    defer free(p);
+    p[1] = i9s(4);
+    p[1] = twice(p[1]);
+    p[2] = twice(p[1]);
+    print("{} {} {} {}", p[0].a[8], sum(p[1].a[..]), sum(p[2].a[..]), twice(p[1]).a[8]);
+    print("{} {}", table()[39], table()[2]);
+    let mut log = 0;
+    for k in [1, 60, -1, 7, 200] { show(through(k, &log)); }
+    print(log);
+    for k in 0..4 {
+        match shape(k) {
+            Shape::Nothing => print("nothing"),
+            Shape::Big(b) => print(sum(b.a[..])),
+            Shape::Pair { a, b } => print("{} {}", sum(a.a[..]), b),
+            Shape::Word(w) => print(w),
+        }
+    }
+    print(sum(down(6).a[..]));
+    print("{} {}", both(3).a[8], both(30).a[8]);
+    let Some(w) = made("ab", 1) else { return 1; };
+    print("{} {}", w[11], made(1.5, 0) == None);
+    print(sum(apply(twice, i9s(1)).a[..]));
+    i9s(1);
+    let g = c_i9 as fn(i32, f64) -> I9;
+    print("{} {}", sum(g(3, 4.5).a[..]), total(g(1, 0.0), g(99, 1.0)));
+    let h = c_small as fn(i64) -> Small3;
+    print("{} {}", h(300).a, h(5).c);
+    0
+}
+"#;
+    let want = "\
+4916 14757
+11476 1.5 5
+1.5 2.5 3
+200 -3 1.25 1 200 42 0.5 text
+4 36 7
+-1963275
+59028
+0 88560 177120 48
+1521 4
+ok 138025
+long 1087426
+small -1
+ok 6893616
+long 1973116
+25
+nothing
+54121
+8196 0.75
+word
+904544
+18 38
+ab 1
+59028
+73803 -1963275
+44 3
+";
+    let src = source(&d, "large_values.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"], &["--opt=none", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stderr), "");
+            assert_eq!(text(&o.stdout), want);
+            assert_eq!(o.status.code(), Some(0));
+        }
+    }
+}

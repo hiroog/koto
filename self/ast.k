@@ -1,6 +1,6 @@
 // The syntax tree that parser.k makes: the types of src/ast.rs, with the same names and in the same order.
-// Everything lies in one arena, so a tree is good until that is released. Expressions, statements,
-// types and definitions are always behind a pointer; a list is a slice (`add` in parser.k makes it longer).
+// Everything lies in one arena, so a tree is good until that is released. Expressions and
+// types are always behind a pointer; a list is a slice (`add` in parser.k makes it longer).
 use "lexer.k";
 
 enum Type {
@@ -54,17 +54,17 @@ struct StaticDef { name: [u8], mutable: bool, ty: *Type, init: Option<*Expr>, po
 
 // what one file defines
 struct Program {
-    uses: [*UseDef],
-    types: [*TypeDef],
-    consts: [*ConstDef],
-    statics: [*StaticDef],
-    structs: [*StructDef],
-    enums: [*EnumDef],
-    fns: [*FnDef],
-    externs: [*ExternDef],
+    uses: [UseDef],
+    types: [TypeDef],
+    consts: [ConstDef],
+    statics: [StaticDef],
+    structs: [StructDef],
+    enums: [EnumDef],
+    fns: [FnDef],
+    externs: [ExternDef],
 }
 
-struct Block { stmts: [*Stmt], tail: Option<*Expr> }
+struct Block { stmts: [Stmt], tail: Option<*Expr> }
 
 enum BinOp { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge, And, Or, BitAnd, BitOr, BitXor, Shl, Shr }
 enum UnOp { Neg, Not }
