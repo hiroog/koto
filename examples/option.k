@@ -116,7 +116,8 @@ fn main() {
     // `else` may also leave the loop, or go on with the next round
     let mut sum = 0;
     for s in ["12", "-", "30"] {
-        let Some(mut n) = number(s) else { continue; };             // `mut`: a new variable, as in `let mut n`
+        let Some(n) = number(s) else { continue; };
+        let mut n = n;                              // a copy that can change
         n *= 10;
         sum += n;
     }

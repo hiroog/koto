@@ -1083,17 +1083,21 @@ impl<'a> FnCx<'a, '_> {
     }
 
     // The names of an arm. A plain name gets the value that is there when the arm starts;
-    // `mut name` is the place itself, so that assigning to it changes the enum; with `copies`
-    // it is a variable of its own.
+    // `mut name` is the place itself, so that assigning to it changes the enum. With `copies`
+    // (`let .. else`) all are variables of their own, and `mut` is an error.
     fn arm_names(&mut self, names: &[Named], mut known: Known, copies: bool) -> R<HashMap<String, Local>> {
         let mut out = HashMap::new();
         for n in names {
             let (&at, up) = n.path.split_last().expect("names are inside a variant");
             let from = self.look(&mut known, up, None);
             let local = match self.value_in(&from, at) {
+                _ if copies && n.mutable => {
+                    let x = &n.name;
+                    return err(n.pos, format!("no `mut` in the pattern of a `let .. else`: `{x}` is a copy, so write `let mut {x} = {x};` after it"));
+                }
                 p if copies => {
                     let v = self.read(&p);
-                    self.bind(&n.name, &n.ty, &v.vals, n.mutable)
+                    self.bind(&n.name, &n.ty, &v.vals, false)
                 }
                 Place::Mem { ro: Some(v), .. } if n.mutable => {
                     return err(n.pos, format!("`{}` cannot be `mut`: declare `{v}` with `{}`", n.name, self.how_mutable(&v)));

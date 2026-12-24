@@ -1497,6 +1497,18 @@ fn option() {
     expected_output("option.k", &["--debug", "--verify"]);
 }
 
+// the names of a `let .. else` are copies: in a `match`, `mut` is the place itself
+#[test]
+fn no_mut_in_let_else() {
+    let d = dir("no_mut_in_let_else");
+    for (pattern, at) in [("Some(E::P(mut n, _))", 15), ("Some(E::S { mut n })", 17), ("Some(E::S { n: mut n })", 17)] {
+        let e = compile_error(&d, &format!("enum E {{ P(i64, i64), S {{ n: i64 }} }}\nfn f(o: Option<E>) {{\nlet {pattern} = o else {{ return; }}; n = 1; }}\nfn main() {{ f(None); }}"));
+        assert!(e.contains(&format!("error.k:3:{at}: error: no `mut` in the pattern of a `let .. else`: `n` is a copy, so write `let mut n = n;` after it")), "{pattern}: {e}");
+    }
+    let src = source(&d, "t.k", "fn main() { let o = Some(0); let Some(n) = o else { return; }; let mut n = n; let x = 5i32; n += x; print(n); print(size_of::<i32>()); }");
+    assert_eq!(text(&output(command(Path::new(KOTO)).arg(&src)).stdout), "5\n4\n");
+}
+
 // a name inside a pattern is a new variable, so it cannot be that of a constant; outside, a
 // constant is compared as before
 #[test]
@@ -1555,8 +1567,8 @@ fn shifted(p: *Option<i64>) -> i64 { let Some(x) = (p as *Option<i64>)[1] else {
 fn cast2(p: *void) -> i64 { let q = p as *Option<Option<i64>>; match q { Some(Some(x)) => x, Some(None) => -1, None => -2 } }
 fn key(p: Plain) -> i32 { let Plain::P(k) = p else { return 0; }; k }
 fn text(s: [u8]) -> bool { let Some("yes") = Some(s) else { return false; }; true }
-fn ptr(p: *Option<i64>) { match p { Some(mut n) => n += 1, None => {} } let Some(mut n) = p else { return; }; n += 100; }
-fn addr(o: Option<Pt>) -> f32 { let Some(mut q) = o else { return 0.0; }; let r = &q; r.x += 1.0; q.x + q.y }
+fn ptr(p: *Option<i64>) { match p { Some(mut n) => n += 1, None => {} } let Some(n) = p else { return; }; let mut n = n; n += 100; }
+fn addr(o: Option<Pt>) -> f32 { let Some(q) = o else { return 0.0; }; let mut q = q; let r = &q; r.x += 1.0; q.x + q.y }
 fn vecs() -> Option<f32x4> { Some(f32x4(1.0, 2.0, 3.0, 4.0)) }
 fn main() {
     match quarter(12) { Some(n) => print(n), None => print("none") }
