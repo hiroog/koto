@@ -115,7 +115,8 @@ fn main() {
 
     // `else` may also leave the loop, or go on with the next round
     let mut sum = 0;
-    for s in ["12", "-", "30"] {
+    let texts: [[u8]; 3] = ["12", "-", "30"];
+    for s in texts {
         let Some(n) = number(s) else { continue; };
         let mut n = n;                              // a copy that can change
         n *= 10;

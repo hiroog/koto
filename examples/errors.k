@@ -57,7 +57,8 @@ fn list(all: *Vec<[u8]>, from: i64) {
 fn main() {
     let mut r = Report { .. };
     defer { release(&r.memory); free(r.all.ptr); }
-    for text in ["width = 640", "height 480", "fps = fast", "fps =", "depth = 24", "width = 10240"], line in 1.. { setting(&r, line, text); }
+    let lines: [[u8]; 6] = ["width = 640", "height 480", "fps = fast", "fps =", "depth = 24", "width = 10240"];
+    for text in lines, line in 1.. { setting(&r, line, text); }
     list(&r.all, 0);
     //= line 2: expected `=` after `height 480`, but there is nothing
     //= line 3: expected a number from 1 to 240, found `fast`

@@ -100,7 +100,8 @@ fn main() -> i64 {
     print(dot(f[..], f[1..].ptr[-1..2]));           //= 14
 
     // an array that is written right here: it is made once, before the loop
-    for name in ["one", "three"], n in [1, 3] { print("{} {} {}", name, name.len, n); }
+    let names: [[u8]; 2] = ["one", "three"];        // (without a name, the strings would be `*u8`, as in any array without a type)
+    for name in names, n in [1, 3] { print("{} {} {}", name, name.len, n); }
     //= one 3 1
     //= three 5 3
     let mut low = 5;

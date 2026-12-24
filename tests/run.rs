@@ -400,8 +400,8 @@ fn half(k: i64) -> Option<i64> { if k % 2 == 0 { Some(k / 2) } else { None } }
 fn never() -> i64 { for x in [1, { return 5; }] { print(x); } 0 }
 fn main() {
     for x in [note(1), note(2), note(3)], i in 0.. { print("{} {} {}", i, x, calls); }
-    for s in ["ab", "", "cde"] { print("{} {}", s, s.len); }
-    let t: [u8] = "text"; for s in ["x", t] { print("{}", s.len); }
+    let l: [[u8]; 3] = ["ab", "", "cde"]; for s in l { print("{} {}", s, s.len); }
+    let t: [u8] = "text"; for s in [t, "x"] { print("{}", s.len); }
     for x in three() { print(x); } print(calls);
     for p in make().at { print("{} {}", p.x, p.y); }
     for p in [P { x: 5, y: 2.5 }, P { x: 6, y: 3.5 }], z in [0; 2] { print("{} {}", p.x, p.y + z as f64); }
@@ -415,14 +415,18 @@ fn main() {
     let mut keep: *i32 = null; for x in [4i32, 5, 6] { if x == 5 { keep = &x; } } print(keep[0]);
 }
 "#);
-    let want = "0 1 123|1 2 123|2 3 123|ab 2| 0|cde 3|1|4|7|8|9|124|1 0.5|2 1.5|5 2.5|6 3.5|23|0|0|2|1|2|3|4|3|4|7|-1|10|4|-1|5|1.5|2.5|5|";
+    let want = "0 1 123|1 2 123|2 3 123|ab 2| 0|cde 3|4|1|7|8|9|124|1 0.5|2 1.5|5 2.5|6 3.5|23|0|0|2|1|2|3|4|3|4|7|-1|10|4|-1|5|1.5|2.5|5|";
     for flags in [&["--verify"][..], &["--debug", "--verify"]] {
         for o in both_with(&src, &d, flags) {
             assert_eq!((text(&o.stdout).replace('\n', "|"), text(&o.stderr)), (want.into(), String::new()));
         }
     }
-    // string literals are `[u8]`, but next to a `*u8` they are that
-    numbers("unnamed_texts", "fn main() { let p: *u8 = \"abc\"; for x in [\"b\", p] { print(x[0]); } let t: [u8] = \"ab\"; for x in [t, \"a\"] { print(x.len); } }", "98 97 2 1");
+    // the elements have the type that they have in a `let`: string literals are `*u8`
+    numbers("unnamed_texts", "fn main() { let p: *u8 = \"abc\"; for x in [\"b\", p] { print(x[0]); } for x in [\"c\", \"d\"] { print(x[0]); } let t: [u8] = \"ab\"; for x in [t, \"a\"] { print(x.len); } }", "98 97 99 100 2 1");
+    for (line, want) in [("for x in [\"a\", \"b\"] { print(x.len); }", "`*u8` has no field `len`"), ("let t: [u8] = \"a\"; for x in [\"b\", t] { }", "array element: expected `*u8`, found `[u8]`")] {
+        let e = compile_error(&d, &format!("fn main() {{ {line} }}"));
+        assert!(e.contains(want), "{line}: {e}");
+    }
     // the same machine code as with a name
     let asm = |name: &str, line: &str| {
         let src = source(&d, name, &format!("fn f(a: i64, b: i64) -> i64 {{ let mut t = 0; {line} {{ t += x; }} t }}\nfn main() {{ print(f(1, 2)); }}"));
@@ -3132,9 +3136,9 @@ fn main() {
     let x = 2.5f32;
     print("{} {} {}", sum([1, 2, 3][..]), sum([1.0, x][..]), twice([1.5, 2.0][..]));
     print("{} {}", first([4, 5][..]), first([4, 5][1..]));
-    print("{} {}", has([1, 2, 3][..], 3u8), has(["a", "b"][..], "b"));
+    print("{} {}", has([1, 2, 3][..], 3u8), has::<[u8]>(["a", "b"][..], "b"));
     print("{} {} {}", sum(table(3)[..]), sum(table(3)[1..3]), sum(make().a[..]));
-    print("{} {} {}", names(["a", p][..]), names(["a", "b"][..]), sum([5i16; 4][..]));
+    print("{} {} {} {}", names(["a", p][..]), names(["a", "b"][..]), names::<[u8]>(["a", "b"][..]), sum([5i16; 4][..]));
     print("{} {}", first([0; 3][..]), down(10));
     print(total([G { t: "ab", k: 1 }, G { t: "c", k: 2 }][..]));
     let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
@@ -3147,7 +3151,7 @@ fn main() {
     print("{} {} {} {}", a[0], a[1], b[0], b[1]);
 }
 "#);
-    let want = "a\nword\n2\ny\nz\n2\n6 3.5 7\n4 5\n1 1\n18 9 24\n8 16 20\n0 55\n6\nabce\n1498500\n1 2 3 4\n";
+    let want = "a\nword\n2\ny\nz\n2\n6 3.5 7\n4 5\n1 1\n18 9 24\n8 8 16 20\n0 55\n6\nabce\n1498500\n1 2 3 4\n";
     for flags in [&["--verify"][..], &["--debug", "--verify"]] {
         for o in both_with(&src, &d, flags) {
             assert_eq!((text(&o.stdout).as_str(), text(&o.stderr).as_str()), (want, ""));

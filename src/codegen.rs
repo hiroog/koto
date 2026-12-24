@@ -2806,15 +2806,6 @@ impl<'a, 'f> FnCx<'a, 'f> {
         matches!(t, Ty::Array(..) | Ty::Slice(_) | Ty::List(_))
     }
 
-    // `[u8]`, if that is the type of the elements in an array without a name: some are string
-    // literals, and nothing else is a `*u8`
-    fn texts(&self, xs: &[Expr]) -> Option<Ty> {
-        let text = Ty::Slice(Box::new(Ty::U8));
-        let is_literal = |x: &&Expr| matches!(x.kind, ExprKind::Str(_));
-        let fits = xs.iter().any(|x| is_literal(&x)) && xs.iter().find(|x| !is_literal(x)).is_none_or(|x| self.type_of(x).as_ref() == Some(&text));
-        fits.then_some(text)
-    }
-
     // An argument. Only here can it be a slice of an array that has no name: that is put into
     // memory which is there until this function returns.
     fn arg(&mut self, e: &Expr, want: Option<&Ty>) -> R<V> {
@@ -2824,8 +2815,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
     // The elements that `base` has or points to; None if the code there does not go on.
     // `other` is the error for a value without elements. `unnamed`: an array that is a value is put
-    // into memory; its elements are of the type `want`, if that is known. If not, string literals in
-    // it are `[u8]` if nothing else in it is a `*u8`.
+    // into memory; its elements are of the type `want`, if that is known.
     fn elements(&mut self, base: &Expr, unnamed: bool, want: Option<&Ty>, other: &str) -> R<Option<Elements>> {
         let bp = if Self::is_place(base) {
             match self.base_place(base)? {
@@ -2835,7 +2825,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         } else {
             let of = |t: Ty, n: u32| Ty::Array(Box::new(t), n);
             let want = match &base.kind {
-                ExprKind::ArrayLit(xs) if unnamed => want.cloned().or_else(|| self.texts(xs)).map(|t| of(t, xs.len() as u32)),
+                ExprKind::ArrayLit(xs) if unnamed => want.cloned().map(|t| of(t, xs.len() as u32)),
                 ExprKind::ArrayRepeat(_, n) if unnamed => want.cloned().zip(self.types.array_len(n, self.type_args).ok()).map(|(t, n)| of(t, n)),
                 _ => None,
             };
@@ -3595,9 +3585,6 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(*t),
                 t => t.lane_ty(),
             },
-            ExprKind::SliceOf(b, ..) if matches!(&b.kind, ExprKind::ArrayLit(xs) if self.texts(xs).is_some()) => {
-                Some(Ty::Slice(Box::new(Ty::Slice(Box::new(Ty::U8)))))
-            }
             ExprKind::SliceOf(b, ..) => match self.type_of(b)? {
                 Ty::Ptr(t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::List(t) => Some(Ty::Slice(t)),
                 _ => None,
