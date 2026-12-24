@@ -47,7 +47,7 @@ fn main() -> i64 {
     memcpy(&b[0], &a[0], size_of::<[i32; 4]>());
     qsort(&b[0], 4, 4, by_value);
     print(b[0]); print(b[3]);                       // 10 40
-    memcpy(&b[0], &a[0] + 1, 8);                    // `+ 1` steps over an i32
+    memcpy(&b[0], &a[1], 8);                        // from the second i32 on
     print(b[0]); print(b[1]);                       // 10 30
     let s = Slot { data: p, on_use: use_node };
     print(s.on_use(s.data));                        // 3

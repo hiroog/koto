@@ -38,7 +38,7 @@ fn room<T>(a: *Arena, n: i64) -> [T] {
         start = 0;
     }
     a.used = start + bytes;
-    ((a.block.ptr + start) as *T)[0..n]
+    (&a.block.ptr[start] as *T)[0..n]
 }
 
 // a copy of all elements

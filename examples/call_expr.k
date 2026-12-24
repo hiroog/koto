@@ -13,7 +13,7 @@ extern fn lldiv(a: i64, b: i64) -> Pair;            // returns a struct through 
 extern fn obj_add(o: *Obj, k: i32) -> i32 { o.n += k; o.n }
 extern fn obj_name(o: *Obj) -> *u8 { "object" }
 extern fn obj_reset(o: *Obj) { o.n = 0; }
-extern fn obj_next(o: *Obj) -> *Obj { o + 1 }
+extern fn obj_next(o: *Obj) -> *Obj { &o[1] }
 extern fn twice(x: i32) -> i32 { x * 2 }
 extern fn square(x: i32) -> i32 { x * x }
 
@@ -33,7 +33,7 @@ fn main() -> i64 {
     print(strlen(o.v.name(o)));                     // 6
     print(o.v.name(o)[0]);                          // 111 ('o')
     print(o.v.next(o).n);                           // 100
-    print(o.v.next(o).v.add(o + 1, 1));             // 101
+    print(o.v.next(o).v.add(&o[1], 1));             // 101
     o.v.reset(o);
     print(o.n);                                     // 0
 

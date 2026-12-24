@@ -3766,8 +3766,6 @@ impl<'a, 'f> FnCx<'a, 'f> {
             }
         }
         let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-        // in `p + 1` where a `*void` is wanted, p keeps its own type: the 1 is scaled by it
-        let exp = exp.filter(|t| !matches!(t, Ty::Ptr(_)));
         // literal typing: `x * 2.0` gives the literal x's type, whichever side it is on
         let (mut lv, rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
             let rv = val!(self, r, if arith { exp } else { None });
@@ -3792,14 +3790,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     fn binop_values(&mut self, op: BinOp, lv: V, rv: V, pos: Pos) -> R<V> {
-        // pointer offset: `p + i` is the address of p[i] (i scaled by the element size)
-        if let (Ty::Ptr(elem), BinOp::Add | BinOp::Sub, true) = (&lv.ty, op, rv.ty.is_int()) {
-            self.sized(elem, pos)?;
-            let i = self.widen(&rv.ty, rv.vals[0]);
-            let (size, _) = self.types.size_align(elem);
-            let bytes = self.b.ins().imul_imm_s(i, size as i64);
-            let r = if op == BinOp::Add { self.b.ins().iadd(lv.vals[0], bytes) } else { self.b.ins().isub(lv.vals[0], bytes) };
-            return Ok(V::one(lv.ty, r));
+        if let (Ty::Ptr(_), BinOp::Add | BinOp::Sub, true) = (&lv.ty, op, rv.ty.is_int()) {
+            return err(pos, "a pointer is not a number: the address of an element is `&p[i]` (`&p[-i]` for one before it)");
         }
         if lv.ty != rv.ty {
             return err(pos, format!("operands of {:?} differ: `{}` vs `{}` (use `as` to convert)", op, self.show(&lv.ty), self.show(&rv.ty)));

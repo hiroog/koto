@@ -261,7 +261,7 @@ fn main() -> i64 {
 extern \"kernel32\" fn RtlFillMemory(to: *u8, n: u64, v: u8);
 ";
     // in koto code, and in a library it calls
-    let in_library = code.replace("p[1] = 5;", "RtlFillMemory(p as *u8 + 4, 100, 1);");
+    let in_library = code.replace("p[1] = 5;", "RtlFillMemory(&(p as *u8)[4], 100, 1);");
     assert_ne!(in_library, code);
     for (name, code, library) in [("own.k", code, ""), ("library.k", &in_library, "  in ntdll.dll\n")] {
         crash_in_window(&d, name, code, library);
@@ -483,7 +483,7 @@ fn debug_slices() {
         ("let a = [0; 10]; let s = a[2..5][i - 11..];", "range -1..3 is out of bounds: the length is 3"),
         ("let a = [0; 10]; let s = a[..]; let p = &s[i + 1];", "index 11 is out of bounds: the length is 10"),
         ("let s = alloc::<f32>(10)[0..i + 1];", "range 0..11 is out of bounds: the length is 10"),
-        ("let s = (alloc::<f32>(10) + 7)[0..4];", "range 0..4 is out of bounds: the pointer is at element 7 of 10"),
+        ("let s = (&alloc::<f32>(10)[7])[0..4];", "range 0..4 is out of bounds: the pointer is at element 7 of 10"),
         ("let s = alloc::<f32>(10)[-1..4];", "range -1..4 is out of bounds: the length is 10"),
         ("let s = alloc::<f32>(10)[i..4];", "range 10..4 ends before it starts"),
         ("let p = alloc::<f32>(10); free(p); let s = p[0..4];", "range 0..4 of memory that was freed (it had 10 elements)"),
@@ -514,25 +514,37 @@ fn main() {
 ", &["--debug"], 3, "koto: index 3 is out of bounds: the length is 3\n  at sum (t.k:4)\n  at main (t.k:10)\n");
 }
 
+// `&p[i]` is the only way to write the address of an element
+#[test]
+fn pointers_are_not_numbers() {
+    let d = dir("pointer_errors");
+    for code in ["let q = p + 1;", "let q = p - i;", "let mut q = p; q += 1;", "let mut q = p; q -= i;", "print((p + i)[0]);", "take(p + 1);", "take(p as *void + 1);"] {
+        let e = compile_error(&d, &format!("fn take(p: *void) {{}}\nfn main() {{ let p = alloc::<i32>(4); let i = 1i32;\n    {code}\n}}"));
+        assert!(e.contains("error.k:3:") && e.contains("a pointer is not a number: the address of an element is `&p[i]`"), "{code}: {e}");
+    }
+    let e = compile_error(&d, "fn main() { let p = alloc::<i32>(4); print((p - p) as i64); }");
+    assert!(e.contains("Sub is not defined for `*i32`"), "{e}");
+}
+
 #[test]
 fn debug_alloc_blocks() {
     stops("debug_blocks", &[
         ("let p = alloc::<f32>(10); p[i] = 1.0;", "index 10 is out of bounds: the length is 10"),
         ("let p = alloc::<f32>(10); print(p[i - 11]);", "index -1 is out of bounds: the length is 10"),
         ("let p = alloc::<f32>(10); print(p[1000000000]);", "index 1000000000 is out of bounds: the length is 10"),
-        ("let p = alloc::<f32>(10) + 7; print(p[3]);", "index 3 is out of bounds: the pointer is at element 7 of 10"),
-        ("let p = alloc::<f32>(10) + i; print(p[0]);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = &alloc::<f32>(10)[7]; print(p[3]);", "index 3 is out of bounds: the pointer is at element 7 of 10"),
+        ("let p = &alloc::<f32>(10)[i]; print(p[0]);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
         ("let p = alloc::<f32>(10) as *f32x8; print(hsum(p[1]));", "index 1 is out of bounds: the pointer is at byte 0 of 40"),
-        ("let p = alloc::<u8>(10) + 7; print((p as *u32)[0]);", "index 0 is out of bounds: the pointer is at byte 7 of 10"),
-        ("let p = alloc::<S>(10) + i; p.n = 1;", "index 0 is out of bounds: the pointer is at element 10 of 10"),
-        ("let p = alloc::<S>(10) + i; print(&p.next.n);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = &alloc::<u8>(10)[7]; print((p as *u32)[0]);", "index 0 is out of bounds: the pointer is at byte 7 of 10"),
+        ("let p = &alloc::<S>(10)[i]; p.n = 1;", "index 0 is out of bounds: the pointer is at element 10 of 10"),
+        ("let p = &alloc::<S>(10)[i]; print(&p.next.n);", "index 0 is out of bounds: the pointer is at element 10 of 10"),
         ("let p = alloc::<S>(1); p.next = alloc::<S>(3); print(p.next[3].n);", "index 3 is out of bounds: the length is 3"),
         ("let p = alloc::<f32>(10); let q = &p[11];", "index 11 is out of bounds: the length is 10"),
         ("let p = alloc::<f32>(0); p[0] = 1.0;", "index 0 is out of bounds: the length is 0"),
         ("let p = alloc::<i64>(1000000); p[1000000] = 1;", "index 1000000 is out of bounds: the length is 1000000"),
         ("let p = alloc::<i32>(10); free(p); print(p[2]);", "index 2 of memory that was freed (it had 10 elements)"),
         ("let p = alloc::<i32>(10); free(p); free(p);", "free of memory that was already freed"),
-        ("let p = alloc::<i32>(10); free(p + 1);", "free of a pointer that did not come from alloc"),
+        ("let p = alloc::<i32>(10); free(&p[1]);", "free of a pointer that did not come from alloc"),
     ]);
 }
 
@@ -551,19 +563,19 @@ fn f() -> i64 {
     let p = alloc::<i32>(100);
     for i in 0..100 { p[i] = i as i32; }
     print(last(p, &p[100]));
-    print((p + 50)[-50] + (p + 50)[49]);                // from the middle of a block
-    let one = p - 1;
+    print((&p[50])[-50] + (&p[50])[49]);                // from the middle of a block
+    let one = (p as i64 - 4) as *i32;
     print(one[1] + one[100]);                           // numbered from 1
     let big = alloc::<i64>(1000000);
-    let far = big - 500000;
+    let far = (big as i64 - 4000000) as *i64;
     far[1499999] = 7;
     print(far[1499999] + big[0]);
-    let e = p + 100;
+    let e = &p[100];
     print(e as i64 - p as i64);
     for i in 0..4 { for j in 0..5 { grid[i][j] = (i * 10 + j) as i16; } }
     print(grid[n][4]);
     let s = alloc::<S>(2);
-    s.next = s + 1;
+    s.next = &s[1];
     s.next.a[n] = 5;
     let q = &s.next.a[n];
     print(q[0] + s[1].a[3]);
@@ -682,7 +694,7 @@ fn declaration_errors() {
     for (code, message) in [
         ("struct X;\nfn main() { let x = X { .. }; }", "X"),
         ("struct X;\nfn f(x: X) {}\nfn main() {}", "only the name of `X` is known"),
-        ("struct X;\nfn f(x: *X) -> *X { x + 1 }\nfn main() {}", "the size of `X` is not known"),
+        ("struct X;\nfn f(x: *X) -> *X { &x[1] }\nfn main() {}", "the size of `X` is not known"),
         ("struct X;\nfn f(x: *X) -> i32 { x.a }\nfn main() {}", "the fields of `X` are not known"),
         ("type A = *B;\ntype B = A;\nfn main() {}", "is defined by itself"),
         ("type A = i32;\ntype A = i64;\nfn main() {}", "defined twice"),

@@ -47,7 +47,7 @@ fn render() {
     let age = t - app.click_frame;
     let amp = max(256 - age * 2, 0);                // the ripple fades out over ~2 s
     for y in 0..h {
-        let row = (app.pixels + y * w)[0..w];
+        let row = (&app.pixels[y * w])[0..w];
         let sy = s[(y * 3 + t * 2) & 1023] + s[(y * 2 - t * 3) & 1023];
         let dy = y - cy;
         for mut pixel in row, x in 0.. {

@@ -30,12 +30,12 @@ fn main() -> i64 {
     write(buf);                                 // OK
     free(buf);
 
-    // the OS high-resolution counter, through out-parameters (p + i is the address of p[i])
+    // the OS high-resolution counter, through out-parameters (&c[i] is the address of c[i])
     let c = alloc::<i64>(3);
     QueryPerformanceFrequency(c);
-    QueryPerformanceCounter(c + 1);
+    QueryPerformanceCounter(&c[1]);
     Sleep(20);
-    QueryPerformanceCounter(c + 2);
+    QueryPerformanceCounter(&c[2]);
     let ms = (c[2] - c[1]) as f64 * 1000.0 / c[0] as f64;
     print(ms >= 15.0 && ms < 1000.0);           // 1 (Sleep(20) took about 20 ms)
     free(c);

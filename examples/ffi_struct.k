@@ -50,7 +50,7 @@ fn main() -> i64 {
 
     // a function pointer in a variable, called from koto
     let cmp: fn(*i32, *i32) -> i32 = by_value;
-    print(cmp(a, a + 1));                                 // -1
+    print(cmp(a, &a[1]));                                 // -1
     free(a);
 
     let n = alloc::<i64>(1);
