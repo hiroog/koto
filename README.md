@@ -2374,6 +2374,44 @@ error: this would compare addresses, not text: `T` is `*u8` here. Write the type
 - `has::<*u8>(..)` と書いてもエラー。番地で比べたいなら、`*void` にして渡すか、比べる所で片方を `as *void` にする。`T` と関係のない `*u8` どうしも、`T` が `*u8` の呼び出しではエラーになる
 - 確かめたこと: サンプル 46 本 × `--debug` の有無の exe 92 個は、前のコンパイラのものと、リンクした時刻のほかは全部同じ(機械語も関数の並ぶ順も)。出力も、測った時間のほかは同じ(窓を出すサンプルは動かしていない)。ビルド時間は測定の揺れの中(合計の中央値の差は、同じコンパイラの写しどうしの差と同じくらい)
 
+### koto で書いた字句解析(セルフホストの1つ目)
+コンパイラの `src/lexer.rs` と同じ結果を出す字句解析を koto で書いた。言語とコンパイラは変えていない。
+```
+koto self\lex.k -- examples\window.k                  # 単語を1行に1つ: 行:桁、種類、値
+koto self\lex.k -- --time 200 examples\window.k       # 200 回読んだうちの、一番速い時間
+```
+- `self/lexer.k`(424 行。Rust 版は 393 行)が部品で、`lex(&arena, text, file, &tokens)` が単語を `Vec<Token>` に足す。誤りは、位置と文を持つ `Err(Fault)` で返す。`self/lex.k`(107 行)は、それを書き出すだけのプログラム
+- 名前と、エスケープのない文字列は、ソースの一部を指す `[u8]`。写すのは、エスケープのある文字列、`"""` の文字列、誤りの文と小数の文字だけで、`Arena` に置く。だから単語は、ソースと `Arena` がある間だけ使える
+- 小数の値は C の `strtod` で決める
+- `examples/koto_lexer.k` は `count_names.k` 用の簡単なもので、そのまま残した(値も位置も返さない)
+
+**確かめたこと**(`tests/lexer.rs`。`src/lexer.rs` をそのまま読み込み、単語の種類、値、行と桁、誤りの文と位置を比べる。小数は 64 ビット全部):
+
+| 比べたもの | 結果 |
+|---|---|
+| `examples/` と `self/` の全部のファイル(56 本。exe と、`--debug` の JIT) | 同じ |
+| 境目と誤りの短い例(閉じていない文字列、大きすぎる数、変なエスケープ、CRLF、全角の空白など) | 同じ |
+| サンプルの切れ端 3000 個(決まった乱数で、最大3か所を壊す)と、小数 3000 個 | 同じ |
+
+koto 側をわざと1か所ずつ壊した7通りは、どれもこのテストで見つかった。
+
+| `examples/` の 54 本(200,693 バイト、46,957 単語)を1回(Pコアに固定。200 回の最良値の、9回の中央値) | 時間 |
+|---|---|
+| `self/lexer.k`(exe) | 1.03 ms |
+| `src/lexer.rs`(`-O`) | 1.37 ms |
+
+差は言語の速さではなく作りの違い。Rust 版は名前と文字列を1つずつ確保して写し、koto 版は写さない。
+
+**足りない言語機能**: なくて書けなかった所はない。遠回りになった所は次の通り(次に足す候補。上ほど効く。まだ何も足していない):
+1. **値のない形の名前を表示できない**。`print(t)` は、番号を出すよう言うエラー。`lex.k` は、名前を返すだけの `match` 2つに 28 行を使い、形を足すたびに直す。構文解析の誤り(`expected Semi, found RBrace`)でも同じ表が要る
+2. **値のある列挙型を `==` で比べられない**。`t.tok == Tok::Eof` や `x == None` も `if let` か `match` になる。構文解析は「次の単語が `;` か」をずっと調べるので、字句解析より困る
+3. **組 `(a, b)` がない**。2つの `Option` を一度に調べるのに、`if let` を重ねた(1か所)。単語と位置は、名前の付いた `Token` にしたので困らなかった
+4. 小さなこと: `match` のアームに `for` を直接書けず、`{ }` で包む。フィールドと同じ名前の変数を `pos: pos` と2度書く
+
+**見つけたこと**(どれも直していない):
+- `src/lexer.rs` は `"\x+f"` を 15 と読む(Rust の `from_str_radix` が `+` を許すため)。`need two hex digits` のエラーになるのが正しそう。koto 版は同じ結果になるよう合わせてある。直すなら両方
+- `examples/koto_lexer.k` のキーワードの表に `defer` がなく、名前として数えている(`defer` は v0.29 で、この表はその前から)
+
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
 - 意味は普通の呼び出しと同じ。引数は呼び出し前に一度だけ評価され、本体からは自分の引数しか見えない。`return` は展開箇所の直後へのジャンプになる
@@ -2413,6 +2451,7 @@ error: this would compare addresses, not text: `T` is `*u8` here. Write the type
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
+`self/` は koto で書き直しているコンパイラ。今は字句解析だけ(`lexer.k`)
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
