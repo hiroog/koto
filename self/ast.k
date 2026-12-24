@@ -52,9 +52,18 @@ struct ExternDef { lib: Option<[u8]>, name: [u8], params: [Param], ret: Option<*
 struct ConstDef { name: [u8], ty: Option<*Type>, value: *Expr, pos: Pos }
 struct StaticDef { name: [u8], mutable: bool, ty: *Type, init: Option<*Expr>, pos: Pos }        // no init: zeros
 
-// what one file defines
+// Lines are counted through all files: a file has the lines from `before` + 1 on.
+struct SourceFile { path: [u8], before: u32, lines: u32 }
+
+// what a file has from one `use`
+struct Link { file: u32, alias: Option<[u8]> }          // Pos.file, or NOT_READ
+const NOT_READ: u32 = 0xFFFFFFFF;                       // the file that `koto bind` is about to write
+
+// what one file defines, or (load.k) all files of a program
 struct Program {
     uses: [UseDef],
+    files: [SourceFile],                // by Pos.file: the program, then the files that are used
+    links: [[Link]],                    // for each file: those that it uses
     types: [TypeDef],
     consts: [ConstDef],
     statics: [StaticDef],

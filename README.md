@@ -2485,7 +2485,7 @@ koto self\parse.k -- --time 200 examples\window.k     # 200 回読んだうち�
 - `self/ast.k`(129 行)が木の型。`src/ast.rs` と同じ名前、同じ並び。`self/parser.k`(1060 行。Rust 版は 1133 行)の `parse(&arena, tokens[..])` が `Result<Program, Fault>` を返す。`self/parse.k`(321 行)は、それを書き出すだけのプログラム
 - 木は全部 `Arena` に置く。式と型はいつもポインタの先で、並びはスライス(文と定義も、v0.46 から値の並び)。1つずつ `free` する所はなく、途中の誤りで抜けても漏れない
 - 長さの分からない並びは、`add(arena, &list, x)` でためる。長さが 1、2、4、8.. になったら倍の場所に写すので、容量を別に持たない
-- まだないもの: `use` のファイルを読むこと(`src/main.rs`)と、名前を決めること(`src/names.rs`)
+- `use` のファイルを読むこと(`src/main.rs`)と、名前を決めること(`src/names.rs`)は、3つ目で書いた(下記)。そのとき、木を書き出す部分を `self/show.k` に分けた
 
 **比べ方**(`tests/parser.rs`): `src/parser.rs` をそのまま読み込み、木の `{:?}` から項目の名前を除いて短くしたものと、`self/parse.k` の出力を比べる。
 `{:?}` は型から自動で作られるので、木に項目を足したとき、比べ忘れることがない。小数は 64 ビット全部、誤りは文と位置を比べる。
@@ -2558,6 +2558,51 @@ fn fn_def(p: *Parser) -> Result<FnDef, Fault> { .. }    // 今までは *FnDef
 
 **見つけたこと**(直していない): 変数の番号で引くか `&` を取るために、`f32x8` を持つローカル変数がスタックに置かれると、`stack slot alignment of 32 bytes is larger ..` の backend error で止まる(前から)。戻り値の置き場所は 16 バイト境界で足りるので、これには当たらない。
 
+### koto で書いた `use` の読み込みと名前の解決(セルフホストの3つ目)
+コンパイラの `load_uses`(`src/main.rs`)と `src/names.rs` と同じことをする部分を koto で書いた。言語とコンパイラは変えていない。
+```
+koto self\resolve.k -- examples\count_names.k         # 使うファイルを全部読み、名前を決めた後の木を書き出す
+koto self\resolve.k -- --bind examples\window.k       # koto bind が読むとき(これから書くファイルは読まない)
+koto self\resolve.k -- --time 200 examples\window.k   # 200 回のうちの、一番速い時間
+```
+- `self/load.k`(168 行)の `load_uses(&arena, &program, binding)` がファイルを読んで1つの木にまとめ、`self/names.k`(535 行。Rust 版は 556 行)の `resolve` が名前を決める。木の中の名前を、その場で書き換える
+- `Program` に `files` と `links` を足した(`src/ast.rs` と同じ)。木を書き出す部分は `parse.k` から `self/show.k` に分け、`resolve.k` と共有する
+- C の宣言を比べるために、名前を一度書き換えて元に戻す所がある。Rust 版は型を写してから書き換えるが、koto 版は、書き換えた場所と前の名前を覚えておいて戻す(木を写す関数が要らない)
+
+**比べ方**(`tests/names.rs`): `src/main.rs` を `include!` でテストに取り込み、本物の `load_uses` をそのまま呼ぶ。そのためにコンパイラに足したものはない。比べるのは木の全部(ファイルの表、`use` のつながり、位置とそのファイルの番号)か、誤りの文と位置。
+
+| 比べたもの(どれも、普通に読むときと `--bind` の両方) | 結果 |
+|---|---|
+| `examples/` と `self/` の全部のファイル(63 本)と、パスの書き方を変えた 18 通り。exe と、`--debug` の JIT | 同じ |
+| 手書きの小さなプログラム 499 個(`src/names.rs` の誤りの文は、どの種類も出る) | 同じ |
+| 6つのファイルが使い合うプログラム 1500 組の、名前と `use` を乱数で入れ替えたもの | 同じ |
+
+koto 側をわざと1か所ずつ壊した 57 通りのうち、54 通りはこのテストで見つかる(うち 12 通りは、例が足りなかったので足した)。残りの3つのうち2つは、結果が変わらない壊し方だった。1つは、今いるフォルダのファイルを `C:t.k` と書いてコンパイルするときの処理で、テストがない。
+
+| 字句解析から名前の解決まで(Pコアに固定。200 回の最良値の、5回の中央値。使うファイルを読む時間を含む) | koto(exe) | Rust(`-O`) |
+|---|---|---|
+| `examples/` の 54 本 | 3.01 ms | 4.73 ms |
+| `self/resolve.k`(10 個のファイル) | 2.42 ms | 3.17 ms |
+
+**Rust 版と違う所**(どれも分かっていて違える):
+- ファイルを開けない理由の文。Rust 版は Windows の文と番号、koto 版は `file.k` の C の文(`No such file or directory`)。テストは番号と文を対応させて比べる
+- 同じファイルかを決めるときの大文字と小文字。Rust 版は Unicode の小文字にして比べ、koto 版は Windows の `CompareStringOrdinal` に聞く。特別な文字では答えが違うことがありうる
+- `\\?\` で始まるパスの中の `..` は、koto 版では扱っていない
+
+**見つけたこと**(Rust 版は直していない): **コンパイラが止まらなくなるプログラムがある**。輪になった `type` を使う `extern fn` が、別のファイルのポインタの型の宣言と並ぶとき:
+```
+type A = B; type B = A; extern fn f(x: A);              // one.k
+use "one.k"; extern fn f(x: *i64); fn main() {}         // これをコンパイルすると、終わらない
+```
+`src/names.rs` の `Compare::types` が、輪を「名前と名前」の組でしか覚えていないため。koto 版は「名前と、名前でない型」の組も覚えて終わる。Rust 版も同じ直し方でよく、直せば、コード生成の「`A` is defined by itself」のエラーになるはず。
+
+**足りない言語機能**(どれも回り道で書けた。上ほど効く):
+1. **`|` で並べたパターンの中で、値に名前を付けられない**(v0.19 から)。`Type::Ptr(x) | Type::Slice(x) | Type::List(x) => ty(w, x)` と書けず、同じ中身のアームを並べる。Rust 版の4行が 12 行になった。木をたどる処理はこの後(型検査、コード生成)も続くので、一番効く。
+   どの形でも同じ名前が同じ型で出ることを条件にすれば、Rust と同じ決まりになる
+2. **条件の中で `let` と `&&` を並べられない**(構文解析から)。`if` を重ねた所が `names.k` にまた出た(`local`、`rename`、`same_types`)
+3. **2つの値を一度に `match` できない**(組がない。字句解析から)。型どうしを比べる `same_types` で、アームごとに `if let .. { .. } else { false }` を書いた
+4. 小さなこと: `if` の片方が `""`、もう片方が `[u8]` だとエラーで、変数に型を書いて受ける。`Map<[*T]> { .. }` と書けず、変数の型に書く。`match` のアームに `for` を直接書けない(字句解析から)
+
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
 - 意味は普通の呼び出しと同じ。引数は呼び出し前に一度だけ評価され、本体からは自分の引数しか見えない。`return` は展開箇所の直後へのジャンプになる
@@ -2597,7 +2642,7 @@ fn fn_def(p: *Parser) -> Result<FnDef, Fault> { .. }    // 今までは *FnDef
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
-`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)と構文解析(`parser.k`。木は `ast.k`)
+`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)
