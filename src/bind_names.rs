@@ -22,7 +22,7 @@ pub struct Names {
     // of the function being looked at
     locals: HashSet<String>,
     vars: Vec<(String, Pos)>,
-    maybe: HashSet<String>, // in a pattern: a constant that is not declared, or a new name
+    pub maybe: HashSet<String>, // names of new variables that could be constants of a header
 }
 
 impl Names {
@@ -167,7 +167,8 @@ impl Names {
     fn pattern(&mut self, p: &Pattern, pos: Pos) {
         match p {
             Pattern::Any | Pattern::Else => {}
-            // a constant of a header, or a new name: told apart by how they are written
+            // A new name, but if a header has a constant of that name, that is to be an error: it is
+            // looked up if it is written like one.
             Pattern::Name(n, false) if n.contains("::") || !n.contains(|c: char| c.is_ascii_lowercase()) => {
                 self.maybe.insert(n.clone());
                 self.vars.push((n.clone(), pos));

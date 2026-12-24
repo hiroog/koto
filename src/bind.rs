@@ -43,7 +43,8 @@ pub fn run(path: &str, prog: &mut Program) -> Result<(), CompileError> {
     let mut w = Writer { c, names: &names, out: Default::default(), opaque: Default::default(), rec_names: Default::default(), libs: Libs::new() };
     let mut problems = Vec::new();
     for (k, (name, pos)) in names.wanted.iter().enumerate() {
-        if let Err(e) = w.name(name, macros.get(&k).copied()) {
+        let done = w.name(name, macros.get(&k).copied());
+        if let (Err(e), false) = (done, names.maybe.contains(name)) {
             problems.push((*pos, format!("`{name}` {e}")));
         }
     }

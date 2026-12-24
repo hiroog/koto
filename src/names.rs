@@ -64,6 +64,11 @@ pub fn local_and_global(name: &str) -> (&str, &str) {
     name.split_once('?').unwrap_or((name, name))
 }
 
+// `Some(LIMIT)`: it would look like a comparison, but be a new variable
+pub fn constant_in_pattern<T>(name: &str, pos: Pos) -> R<T> {
+    err(pos, format!("`{name}` is a constant, but a name in here is a new variable: write another name, and compare it in the arm (`if x == {name} {{ .. }}`)"))
+}
+
 pub fn resolve(p: &mut Program) -> R<()> {
     if p.files.len() == 1 && p.links.iter().flatten().next().is_none() {
         return Ok(());
@@ -455,17 +460,12 @@ impl<'a> Walk<'a> {
     fn pattern(&mut self, p: &mut Pattern, pos: Pos) -> R<()> {
         match p {
             Pattern::Any | Pattern::Else => Ok(()),
-            Pattern::Name(n, mutable) => {
-                if n.contains("::") {
-                    if self.find(self.values, n, pos)?.is_some_and(|d| !d.1) {
-                        return err(pos, format!("`{n}` is not a constant"));
-                    }
-                    return self.rename(self.values, n, pos);
-                }
-                // a constant, or a new name
-                let constant = !*mutable && self.lookup(n).is_none() && self.find(self.values, n, pos)?.is_some_and(|d| d.1);
-                if constant { self.rename(self.values, n, pos) } else { self.local(n, pos) }
-            }
+            // always a new variable
+            Pattern::Name(n, _) => match self.find(self.values, n, pos)? {
+                Some((_, true)) => constant_in_pattern(n, pos),
+                Some(_) if n.contains("::") => err(pos, format!("`{n}` cannot be the name of a new variable")),
+                _ => self.local(n, pos),
+            },
             Pattern::Value(x) => self.expr(x),
             Pattern::Range(x, y, _) => {
                 self.expr(x)?;

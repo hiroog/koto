@@ -664,10 +664,7 @@ impl<'a> FnCx<'a, '_> {
             Pattern::Any | Pattern::Else => Pat::Any,
             // `()`
             Pattern::Value(Expr { kind: ExprKind::Block(b), .. }) if *ty == Ty::Unit && b.stmts.is_empty() && b.tail.is_none() => Pat::Any,
-            Pattern::Name(n, false) if types.consts.contains_key(n) && self.lookup(n).is_none() => {
-                let e = Expr { kind: ExprKind::Var(n.clone()), pos };
-                self.pattern(&Pattern::Value(e), ty, pos, path, names, marks)?
-            }
+            Pattern::Name(n, _) if types.consts.contains_key(n) => return crate::names::constant_in_pattern(n, pos),
             Pattern::Name(n, mutable) => {
                 if names.iter().any(|x| x.name == *n) {
                     return err(pos, format!("`{n}` is there twice in this pattern"));

@@ -787,6 +787,12 @@ fn main() {
     // the same again: nothing depends on what was written before
     assert!(bind(&src).status.success());
     assert_eq!(std::fs::read_to_string(d.join("decls.k")).unwrap(), decls);
+    // a constant of the header is found inside a pattern too: there it is an error, not a new name
+    let src = source(&d, "pattern.k", "use \"blue.k\" from \"test.h\";\nfn main() { match Some(6) { Some(BLUE) => {} Some(N) => print(N), None => {} } }\n");
+    let o = bind(&src);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let e = text(&output(command(Path::new(KOTO)).arg(&src)).stderr);
+    assert!(e.contains("pattern.k:2:34: error: `BLUE` is a constant, but a name in here is a new variable"), "{e}");
 }
 
 #[test]
@@ -940,13 +946,12 @@ enum Op { Add, Mul }
 enum E { Num(i64), X, Neg(*E), Bin(Op, *E, *E) }
 enum K { A, B(i32), C { x: u8, y: bool } }
 enum W { P(K, K), Q(f32), R(i64) }
-const LIM = 7;
 const NL = '\n';
 fn n(e: E) -> *E { let p = alloc::<E>(1); p[0] = e; p }
 fn f(e: *E) -> i64 {
     match e {
         E::Neg(E::Neg(a)) => 100 + f(a),
-        E::Neg(E::Num(LIM | 1..=3)) => 1,
+        E::Neg(E::Num(7 | 1..=3)) => 1,
         E::Neg(_) => 2,
         E::Bin(Op::Mul, E::Num(0), _) | E::Bin(Op::Mul, _, E::Num(0)) => 3,
         E::Bin(Op::Add, E::Num(a), E::Num(b)) => a * 10 + b,
@@ -1417,7 +1422,7 @@ static f: fn(i64) -> i64 = s::twice;
 fn count(x: i64) -> i64 { x + 1 }
 fn less(a: i64, b: i64) -> bool { a > b }
 fn sign(c: u8) -> i64 { match c { s::PLUS => 1, '-' => 2, _ => 3 } }
-fn size(o: Option<i64>) -> i64 { match o { Some(s::SIZE) => 1, Some(n) => n, None => 0 } }
+fn size(o: Option<i64>) -> i64 { match o { Some(n) => if n == s::SIZE { 1 } else { n }, None => 0 } }
 fn length(x: *Shape) -> i64 {
     match x {
         Shape::Mine(s::Shape::Dot(_)) => 0,
@@ -1451,7 +1456,8 @@ fn main() {
         ("fn f(x: s::Nothing) {} fn main() {}", "there is no type `Nothing` in "),
         ("fn s::f() {} fn main() {}", "expected a name without a file, found `s::f`"),
         ("fn main() { let s::x = 1; }", "expected a name without a file, found `s::x`"),
-        ("fn f(o: Option<i64>) { match o { Some(s::count) => {}, _ => {} } } fn main() {}", "`s::count` is not a constant"),
+        ("fn f(o: Option<i64>) { match o { Some(s::count) => {}, _ => {} } } fn main() {}", "`s::count` cannot be the name of a new variable"),
+        ("fn f(o: Option<i64>) { match o { Some(s::SIZE) => {}, _ => {} } } fn main() {}", "`s::SIZE` is a constant, but a name in here is a new variable"),
         ("struct s { x: i32 } fn main() {}", "`s` is also the name of a file here"),
         ("use \"t.k\" as s; fn main() {}", "two files are called `s` here"),
         ("use \"t.k\" as min; fn main() {}", "`min` is there in every program"),
@@ -1489,6 +1495,35 @@ fn bind_for_used_files() {
 fn option() {
     expected_output("option.k", &[]);
     expected_output("option.k", &["--debug", "--verify"]);
+}
+
+// a name inside a pattern is a new variable, so it cannot be that of a constant; outside, a
+// constant is compared as before
+#[test]
+fn constants_in_patterns() {
+    let d = dir("constants_in_patterns");
+    let own = "const LIMIT = 7;\nenum E { P { w: i64 }, Q(Option<i64>) }\n";
+    source(&d, "limits.k", own);
+    for head in [own, "use \"limits.k\";\n\n"] {
+        for code in [
+            "match o { Some(LIMIT) => {} _ => {} }",
+            "match o { Some(LIMIT | 3) => {} _ => {} }",
+            "match o { Some(mut LIMIT) => {} _ => {} }",
+            "if let Some(LIMIT) = o { }",
+            "while let Some(LIMIT) = o { }",
+            "let Some(LIMIT) = o else { return; };",
+            "let LIMIT = 3; match o { Some(LIMIT) => {} _ => {} }",
+            "match E::Q(o) { E::Q(Some(LIMIT)) => {} _ => {} }",
+            "match E::Q(o) { E::P { w: LIMIT } => {} _ => {} }",
+        ] {
+            let e = compile_error(&d, &format!("{head}fn main() {{ let o = Some(1i64);\n{code}\n}}"));
+            assert!(e.contains("error.k:4:") && e.contains("`LIMIT` is a constant, but a name in here is a new variable: write another name, and compare it in the arm (`if x == LIMIT { .. }`)"), "{code}: {e}");
+        }
+        let src = source(&d, "t.k", &format!("{head}fn f(o: Option<i64>) -> i64 {{ match o {{ Some(x) => if x == LIMIT {{ 1 }} else {{ x }}, None => 0 }} }}
+fn g(n: i64) -> i64 {{ match n {{ LIMIT => 1, LIMIT..=9 => 2, _ => 3 }} }}
+fn main() {{ print(\"{{}} {{}} {{}} {{}} {{}} {{}}\", f(Some(7)), f(Some(8)), f(None), g(7), g(8), g(10)); }}"));
+        assert_eq!(text(&output(command(Path::new(KOTO)).arg(&src)).stdout), "1 8 0 1 2 3\n");
+    }
 }
 
 // types for the parameters of enums: from the context, from the values, inside each other, by
