@@ -46,7 +46,7 @@ fn hex_digit(c: u8) -> Option<u8> {
         _ => None,
     }
 }
-fn is_hex(c: u8) -> bool { if let Some(_) = hex_digit(c) { true } else { false } }
+fn is_hex(c: u8) -> bool { hex_digit(c) != None }
 
 // byte `i`, or 0 after the end
 inline fn byte(s: [u8], i: i64) -> u8 { if i < s.len { s[i] } else { 0 } }
@@ -419,6 +419,6 @@ fn lex(a: *Arena, text: [u8], file: u32, out: *Vec<Token>) -> Result<(), Fault> 
     loop {
         let t = next(&l)?;
         out.push(t);
-        if let Tok::Eof = t.tok { return Ok(()); }
+        if t.tok == Tok::Eof { return Ok(()); }
     }
 }

@@ -77,7 +77,7 @@ fn tokens_of(source: *u8) -> Vec<Token> {
     loop {
         let t = next(&l);
         all.push(t);
-        if let Token::End = t { return all; }
+        if t == Token::End { return all; }
     }
 }
 

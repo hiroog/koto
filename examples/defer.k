@@ -54,7 +54,7 @@ fn main() {
     if let Some(n) = squares("345") { print(n); }
     //=   free 3 numbers
     //= 50
-    if let None = squares("12x4") { print("no number"); }
+    if squares("12x4") == None { print("no number"); }
     //=   free 2 numbers
     //= no number
     print(order(false));

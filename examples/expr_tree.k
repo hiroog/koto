@@ -116,7 +116,7 @@ fn eval(e: *Expr, x: f64) -> f64 {
     }
 }
 
-fn is(e: *Expr, value: f64) -> bool { match e { Expr::Num(n) => n == value, _ => false } }
+fn is(e: *Expr, value: f64) -> bool { e[0] == Expr::Num(value) }
 
 // 1 * a = a, 0 + a = a, -(-a) = a, and what has no x in it is computed
 fn simplify(nodes: *Arena, e: *Expr) -> *Expr {

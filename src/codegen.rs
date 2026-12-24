@@ -3776,6 +3776,22 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 lv.ty = rv.ty.clone();
             }
         }
+        if let (BinOp::Eq | BinOp::Ne, Ty::Enum(_, None), true) = (op, &lv.ty, lv.ty == rv.ty) {
+            // where one side is a variant as it is written, only that one has to be compared
+            let written = |e: &Expr| {
+                let ExprKind::Variant(x) = &e.kind else { return None };
+                match self.types.variant(&x.ty, &x.name, Some(&lv.ty), e.pos) {
+                    Ok(Which::Known(_, k)) => Some(k),
+                    _ => None,
+                }
+            };
+            let same = match (written(l), written(r)) {
+                (Some(k), None) => self.same_enums(&rv, &lv, Some(k), pos)?,
+                (_, k) => self.same_enums(&lv, &rv, k, pos)?,
+            };
+            let r = if op == BinOp::Eq { same } else { self.b.ins().bxor_imm_s(same, 1) };
+            return Ok(V::one(Ty::Bool, r));
+        }
         self.binop_values(op, lv, rv, pos)
     }
 

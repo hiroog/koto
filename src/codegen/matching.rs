@@ -435,6 +435,95 @@ impl<'a> FnCx<'a, '_> {
         self.call_runtime("koto_variant_name", &[all, tag], &[types::I64]).unwrap()
     }
 
+    // ---- `==`
+
+    // why values of this type, which are in a variant, cannot be compared
+    fn not_compared(&self, t: &Ty) -> Option<String> {
+        let text = |t: &Ty| matches!(t, Ty::Ptr(e) if **e == Ty::U8);
+        match t {
+            Ty::Enum(i, None) => self.variants_not_compared(*i, None),
+            t if text(t) || matches!(t, Ty::Slice(e) if text(e)) => Some("this would compare addresses, not text".into()),
+            Ty::Slice(e) if Self::compares_as_bytes(e) => None,
+            t if t.is_float() || *t == Ty::Unit || Self::compares_as_bytes(t) => None,
+            _ => Some("`==` cannot compare all values".into()),
+        }
+    }
+
+    // the same for variant `k` of an enum, or for all, with the one that is to blame
+    fn variants_not_compared(&self, i: usize, k: Option<usize>) -> Option<String> {
+        let all = self.types.info(i).variants.iter().zip(0..).filter(|v| k.is_none_or(|k| k == v.1));
+        all.flat_map(|(v, _)| v.fields.iter().map(move |f| (v, f))).find_map(|(v, f)| {
+            let why = self.not_compared(&f.ty)?;
+            Some(if why.contains(':') { why } else { format!("{why}: `{}` has a `{}`", v.name, self.show(&f.ty)) })
+        })
+    }
+
+    // `a == b` for enums with values: the same variant, and the values in it are the same.
+    // `k`: that of `b`, if it is written there; then no other one is looked at.
+    pub(super) fn same_enums(&mut self, a: &V, b: &V, k: Option<usize>, pos: Pos) -> R<Value> {
+        let Ty::Enum(i, _) = a.ty else { unreachable!("enums") };
+        if let Some(why) = self.variants_not_compared(i, k) {
+            return err(pos, format!("{why} (use `match`)"));
+        }
+        let types = self.types;
+        let (tag, variants) = (types.tag(i), &types.info(i).variants);
+        let same = self.b.ins().icmp(IntCC::Equal, a.vals[0], b.vals[0]);
+        let with_values: Vec<usize> = (0..variants.len()).filter(|&v| k.is_none_or(|k| k == v) && variants[v].fields.iter().any(|f| f.ty != Ty::Unit)).collect();
+        if with_values.is_empty() {
+            return Ok(same);
+        }
+        let done = self.b.create_block();
+        self.b.append_block_param(done, types::I8);
+        let blocks: Vec<ir::Block> = with_values.iter().map(|_| self.b.create_block()).collect();
+        if k.is_some() {
+            self.b.ins().brif(same, blocks[0], &[], done, &[BlockArg::Value(same)]);
+        } else {
+            let (which, others) = (self.b.create_block(), self.b.create_block());
+            self.b.ins().brif(same, which, &[], done, &[BlockArg::Value(same)]);
+            self.b.switch_to_block(which);
+            let cases = with_values.iter().zip(&blocks).map(|(&v, &to)| Case { lo: self.tag_number(i, v), hi: self.tag_number(i, v), to }).collect();
+            self.dispatch(a.vals[0], &tag.ty, cases, others);
+            self.b.switch_to_block(others);
+            let yes = self.b.ins().iconst(types::I8, 1);
+            self.b.ins().jump(done, &[BlockArg::Value(yes)]);
+        }
+        let (a, b) = (Place::Val(a.clone()), Place::Val(b.clone()));
+        for (v, block) in with_values.into_iter().zip(blocks) {
+            self.b.switch_to_block(block);
+            // first those that take one comparison, all of them; then each of the others only if
+            // all before it are the same
+            let long = |t: &Ty| matches!(t, Ty::Slice(_) | Ty::Enum(_, None));
+            let fields = &variants[v].fields;
+            let mut order: Vec<usize> = (0..fields.len()).filter(|&f| fields[f].ty != Ty::Unit).collect();
+            order.sort_by_key(|&f| long(&fields[f].ty));
+            let mut so_far: Option<Value> = None;
+            for f in order {
+                let t = &fields[f].ty;
+                if let (Some(x), true) = (so_far, long(t)) {
+                    let next = self.b.create_block();
+                    self.b.ins().brif(x, next, &[], done, &[BlockArg::Value(x)]);
+                    self.b.switch_to_block(next);
+                    so_far = None;
+                }
+                let (x, y) = (self.value_in(&a, (v, f)), self.value_in(&b, (v, f)));
+                let (x, y) = (self.read(&x), self.read(&y));
+                let same = match t {
+                    Ty::Slice(_) => self.same_slices(&x, &y, pos)?,
+                    Ty::Enum(_, None) => self.same_enums(&x, &y, None, pos)?,
+                    t if t.is_float() => self.b.ins().fcmp(FloatCC::Equal, x.vals[0], y.vals[0]),
+                    _ => self.b.ins().icmp(IntCC::Equal, x.vals[0], y.vals[0]),
+                };
+                so_far = Some(match so_far {
+                    Some(z) => self.b.ins().band(z, same),
+                    None => same,
+                });
+            }
+            self.b.ins().jump(done, &[BlockArg::Value(so_far.unwrap())]);
+        }
+        self.b.switch_to_block(done);
+        Ok(self.b.block_params(done)[0])
+    }
+
     // ---- match
 
     // The arms are written once each, and each is entered from one place: the values are

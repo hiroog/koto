@@ -916,6 +916,100 @@ fn main() {
     }
 }
 
+// `==` of enums with values: the same variant with the same values. Compared with a `match`-like
+// check in the program itself, for all pairs
+#[test]
+fn enum_equality() {
+    let d = dir("enum_equality");
+    let code = r#"
+enum Num { I8, F64 }
+enum Tok { Ident([u8]), Int(i64, Option<Num>, bool), Float(f64), Pair { a: f32, b: i16, c: *i32 }, V(Option<Option<i8>>), Unit(Result<(), i32>), Semi, Eof }
+enum Far: i64 { A(i32) = -5, B(i32) = 7000000000, C = 1 }
+struct P { x: i32 }
+enum Has { P(P), Name(*u8), N(i32), No }
+struct Token { tok: Tok, line: i32 }
+static end: Tok = Tok::Eof;
+
+fn index<T>(s: [T], x: T) -> i64 { for y in s, i in 0.. { if y == x { return i; } } -1 }
+fn calls(n: *i32) -> Option<i32> { n[0] += 1; Some(n[0]) }
+
+fn main() {
+    let mut n = 1i32;
+    let word = "let it be";
+    let text: [u8] = "it";
+    let all = [
+        Tok::Ident("it"), Tok::Ident("be"), Tok::Ident(""),
+        Tok::Int(1, None, true), Tok::Int(1, None, false), Tok::Int(2, None, true), Tok::Int(1, Some(Num::I8), true), Tok::Int(1, Some(Num::F64), true),
+        Tok::Float(1.5), Tok::Float(-1.5),
+        Tok::Pair { a: 1.0, b: 2, c: &n }, Tok::Pair { a: 1.0, b: 3, c: &n }, Tok::Pair { a: 1.5, b: 2, c: &n }, Tok::Pair { a: 1.0, b: 2, c: null },
+        Tok::V(None), Tok::V(Some(None)), Tok::V(Some(Some(0))), Tok::V(Some(Some(1))),
+        Tok::Unit(Ok(())), Tok::Unit(Err(0)), Tok::Unit(Err(1)),
+        Tok::Semi, Tok::Eof,
+    ];
+    // each is the same as itself only
+    let mut wrong = 0;
+    for x in all, i in 0.. { for y in all, j in 0.. { if (x == y) != (i == j) || (x != y) != (i != j) { wrong += 1; } } }
+    for x in all, i in 0.. { if index(all[..], x) != i { wrong += 1; } }
+    print("wrong {}", wrong);
+
+    // the text counts, not where it is
+    print("{} {}", all[0] == Tok::Ident(word[4..6]), Tok::Ident(text) == all[0]);
+    let nan = 0.0 / 0.0;
+    print("{} {} {}", Tok::Float(nan) == Tok::Float(nan), Tok::Float(0.0) == Tok::Float(-0.0), Tok::Float(1.5) != all[8]);
+
+    // one that is written there: on either side, in a field, behind a pointer, from a static
+    let t = Token { tok: Tok::Eof, line: 3 };
+    let p = &t;
+    print("{} {} {} {}", t.tok == Tok::Eof, Tok::Semi == p.tok, p.tok != Tok::Semi, end == t.tok);
+    print("{} {}", all[3] == Tok::Int(1, None, true), all[10] == (Tok::Pair { b: 2, a: 1.0, c: &n }));
+
+    // `None`, and a variant without values, whatever is in the others
+    let mut some: Option<P> = Some(P { x: 1 });
+    print("{} {}", some == None, None != some);
+    some = None;
+    print("{} {}", some == None, None != some);
+    let mut has = Has::P(P { x: 1 });
+    print("{} {}", has == Has::No, has == Has::N(1));
+    has = Has::N(1);
+    print("{} {} {}", has == Has::No, has == Has::N(1), has == Has::N(2));
+
+    // each side is evaluated once
+    let mut count = 0;
+    print("{} {}", calls(&count) == Some(1), count);
+    print("{} {}", calls(&count) == calls(&count), count);
+    let mut v: Vec<i32> = Vec::new();
+    v.push(4);
+    print("{} {} {}", v.pop() == Some(4), v.pop() == None, v.len);
+    free(v.ptr);
+
+    print("{} {} {}", Far::A(1) == Far::A(1), Far::B(1) == Far::A(1), Far::C == Far::C);
+    let mut a = Some(1);
+    let b: Option<u8> = Some(1);
+    print("{} {}", a == b, index([None, a, Some(3)][..], Some(3)));
+}
+"#;
+    let want = "wrong 0\n1 1\n0 1 0\n1 0 1 1\n1 1\n0 1\n1 0\n0 0\n0 1 0\n1 1\n0 3\n1 1 0\n1 0 1\n1 2\n";
+    let src = source(&d, "t.k", code);
+    for flags in [&["--verify"][..], &["--opt=none"], &["--debug"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stderr), "");
+            assert_eq!(text(&o.stdout), want, "{flags:?}");
+        }
+    }
+    for (line, message) in [
+        ("h == h", "`==` cannot compare all values: `Has::P` has a `P` (use `match`)"),
+        ("Has::P(P { x: 1 }) != h", "`==` cannot compare all values: `Has::P` has a `P` (use `match`)"),
+        ("p == p", "`==` cannot compare all values: `Some` has a `P` (use `match`)"),
+        ("h == Has::Name(\"a\")", "this would compare addresses, not text: `Has::Name` has a `*u8` (use `match`)"),
+        ("t == Some(\"a\")", "this would compare addresses, not text: `Some` has a `*u8` (use `match`)"),
+        ("h == p", "operands of Eq differ: `Has` vs `Option<P>` (use `as` to convert)"),
+        ("p < p", "Lt is not defined for `Option<P>`, which has values (use `match`)"),
+    ] {
+        let e = compile_error(&d, &format!("struct P {{ x: i32 }} enum Has {{ P(P), Name(*u8), N(i32), No }} fn f(h: Has, p: Option<P>, t: Option<*u8>) -> bool {{ {line} }} fn main() {{}}"));
+        assert!(e.trim_end().ends_with(&format!("error: {message}")), "{line}\n{e}");
+    }
+}
+
 // statics, elements, numbers of variants, tables of jumps at the ends of the types
 #[test]
 fn enum_values() {
@@ -1277,7 +1371,7 @@ fn match_errors() {
         ("let a = E::A(1, 2);", "`E::A` has 1 value(s), 2 given"),
         ("let a = E::C { x: 1 };", "missing field `y` in `E::C` (end the literal with `..` to make the other fields zero)"),
         ("let a = Q::X;", "unknown enum `Q`"),
-        ("if e == e {}", "Eq is not defined for `E`, which has values (use `match`)"),
+        ("if e < e {}", "Lt is not defined for `E`, which has values (use `match`)"),
         ("if k < k {}", "Lt is not defined for `K`"),
         ("print(\"{:x}\", k);", "cannot print `K` in hexadecimal"),
         ("print(\"{:c}\", k);", "cannot print `K` as a character (`{:c}` takes a `u8`)"),
@@ -1679,7 +1773,7 @@ fn option_errors() {
         ("let a: Option<i64> = Some(1u8);", "value of `Some`: expected `i64`, found `u8`"),
         ("let a: Option<i64> = o;", "expected `Option<i64>`, found `Option<i32>`"),
         ("let a = Some(1, 2);", "`Some` has 1 value(s), 2 given"),
-        ("let a = o == None;", "which has values (use `match`)"),
+        ("let a = o < None;", "Lt is not defined for `Option<i32>`, which has values (use `match`)"),
         ("let Some = 3;", "a `let` with a pattern needs an `else`"),
         ("let Some(a) = o;", "a `let` with a pattern needs an `else`"),
         ("let Some(a) = o else { g(); };", "this `else` must leave"),

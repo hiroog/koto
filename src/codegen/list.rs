@@ -335,7 +335,7 @@ impl FnCx<'_, '_> {
     // ---- text
 
     // do these elements have the same value exactly if they have the same bytes?
-    fn compares_as_bytes(t: &Ty) -> bool {
+    pub(super) fn compares_as_bytes(t: &Ty) -> bool {
         t.is_int() || matches!(t, Ty::Bool | Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Enum(_, Some(_)))
     }
 

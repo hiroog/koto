@@ -59,7 +59,7 @@ fn main() -> i64 {
         count(&n, s);
         free(s.ptr);        // the names are kept, not the file
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1400 tokens, 78 different names
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1399 tokens, 78 different names
     if let Some(c) = names::get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 9 times
     show(&n, 5);
     //=    33 Token
