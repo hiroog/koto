@@ -70,6 +70,7 @@ fn main() {
     print("{} {}", favourite as i32, favourite == Color::Red);      //= 2 0
     print("{} {}", Key::Down as i32, step(Key::Up));                //= 40 -1
     print("{} {}", size_of::<Color>(), size_of::<Shape>());         //= 1 24
+    print("{} {} {}", Key::Escape, Shape::Empty, screen);           //= Escape Empty Rect { .. }
 
     let mut s = Shape::Circle(Vec2 { x: 1.0, y: 2.0 }, 2.0);
     move_right(&s, 0.5);

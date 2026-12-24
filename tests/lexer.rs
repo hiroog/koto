@@ -18,7 +18,7 @@ fn root() -> &'static Path {
 // what self/lex.k prints for it
 fn shown(src: &str) -> String {
     let mut out = String::new();
-    let suffix = |s: &Option<String>| s.clone().unwrap_or("-".into());
+    let suffix = |s: &Option<String>| s.as_ref().map_or("-".into(), |s| s.to_uppercase()); // as the variants of Num
     match lexer::lex(src, 0) {
         Ok(all) => {
             for (t, p) in all {

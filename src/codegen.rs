@@ -1225,6 +1225,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_copy", crate::rt::koto_copy as *const u8);
     jb.symbol("koto_same", crate::rt::koto_same as *const u8);
     jb.symbol("koto_order", crate::rt::koto_order as *const u8);
+    jb.symbol("koto_variant_name", crate::rt::koto_variant_name as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
     jb.symbol("koto_args", crate::rt::koto_args as *const u8);
     if opts.debug {
@@ -4302,7 +4303,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return self.vec_math(name, l, a, &args[1..], pos);
         }
         match name {
-            "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Slice(_)) => {
+            "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Slice(_) | Ty::Enum(..)) => {
                 let (kind, v) = self.printable(&a, &format::PLAIN, args[0].pos)?;
                 let (desc, vals) = self.format_call(&[Piece::Value(format::PLAIN)], &[kind], &[v]);
                 self.call_host(self.host.print, &[desc, vals]);
@@ -4315,7 +4316,6 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     Ty::Bool => self.b.ins().uextend(types::I64, x.unwrap()),
                     Ty::F64 => x.unwrap(),
                     Ty::F32 => self.b.ins().fpromote(types::F64, x.unwrap()),
-                    Ty::Enum(_, Some(_)) => return err(args[0].pos, format!("cannot print `{}` (print its number: `x as i32`)", self.show(&ty))),
                     t => return err(args[0].pos, format!("cannot print `{}`", self.show(t))),
                 };
                 let id = if ty.is_float() {
@@ -4521,7 +4521,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Ty::Ptr(_) | Ty::FnPtr(..) if spec.hex => (b'x', x.unwrap()),
             Ty::Ptr(t) if **t == Ty::U8 => (b's', x.unwrap()),
             Ty::Ptr(_) | Ty::FnPtr(..) => (b'p', x.unwrap()),
-            Ty::Enum(_, Some(_)) => return bad("(print its number: `x as i32`)"),
+            Ty::Enum(i, _) => (b's', self.variant_name(*i, x.unwrap())),
             _ => return bad("(print its parts)"),
         })
     }

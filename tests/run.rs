@@ -870,6 +870,52 @@ fn numbers(test: &str, code: &str, want: &str) {
     }
 }
 
+// `{}` shows the name of a variant, and that it has values
+#[test]
+fn enum_names() {
+    let d = dir("enum_names");
+    let code = r#"
+enum Num { I8, F64 }
+enum Key: i32 { Left = 37, Up, Neg = -5 }
+enum Big: u64 { A = 0xFFFF_FFFF_FFFF_FFFF, B = 3 }
+enum Tok { Ident([u8]), Int(i64, Option<Num>), Rect { a: f32, b: f64 }, Semi }
+struct Token { tok: Tok, line: i32 }
+static mut none: Key;
+fn show<T>(x: T) { print("[{}] [{:8}]", x, x); }
+fn log(text: Format) { print("log {}", text); }
+fn main() {
+    print(Num::F64);
+    print(Tok::Semi);
+    print("{} {} {} {} {}", Key::Up, Key::Neg, Key::Left, Big::A, Big::B);
+    show(Tok::Rect { .. });
+    show(Tok::Semi);
+    show(Some(3));
+    let n: Option<i32> = None;
+    show(n);
+    let t = [Token { tok: Tok::Int(3, None), line: 4 }];
+    log("expected {}, found {} in {}", Tok::Semi, t[0].tok, t[0].line);
+    let mut b = [0u8; 20];
+    let n = format(b[..], "{}", t[0].tok);
+    print("{} {}", n, b[..n]);
+    let mut out: Vec<u8> = Vec::new();
+    out.format("{}{}", Tok::Ident("a"), Num::I8);
+    print(out[..]);
+    free(out.ptr);
+    let r: Result<(), Num> = Err(Num::I8);
+    print(r);
+    print(none);
+}
+"#;
+    let want = "F64\nSemi\nUp Neg Left A B\n[Rect { .. }] [Rect { .. }]\n[Semi] [Semi    ]\n[Some(..)] [Some(..)]\n[None] [None    ]\nlog expected Semi, found Int(..) in 4\n7 Int(..)\nIdent(..)I8\nErr(..)\n?\n";
+    let src = source(&d, "t.k", code);
+    for flags in [&["--verify"][..], &["--opt=none"], &["--debug"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stderr), "");
+            assert_eq!(text(&o.stdout), want, "{flags:?}");
+        }
+    }
+}
+
 // statics, elements, numbers of variants, tables of jumps at the ends of the types
 #[test]
 fn enum_values() {
@@ -1233,7 +1279,9 @@ fn match_errors() {
         ("let a = Q::X;", "unknown enum `Q`"),
         ("if e == e {}", "Eq is not defined for `E`, which has values (use `match`)"),
         ("if k < k {}", "Lt is not defined for `K`"),
-        ("print(k);", "cannot print `K` (print its number: `x as i32`)"),
+        ("print(\"{:x}\", k);", "cannot print `K` in hexadecimal"),
+        ("print(\"{:c}\", k);", "cannot print `K` as a character (`{:c}` takes a `u8`)"),
+        ("print(\"{:.2}\", e);", "cannot print `E` with a number of decimals (`.N`)"),
         ("print(e.x);", "`E` is an enum: get at its values with `match`"),
         ("let a: i32 = k;", "initializer of `a`: expected `i32`, found `K`"),
         ("let a = 1 as K;", "cannot cast `i64` to `K`"),

@@ -517,6 +517,28 @@ pub unsafe extern "C" fn koto_order(a: *const u8, a_len: i64, b: *const u8, b_le
     }
 }
 
+// The name of the variant whose number is `tag`, with a NUL. `all`: how many there are, then the
+// number of each and where its name is, from `all` on (8 bytes each), then the names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koto_variant_name(all: *const u8, tag: i64) -> *const u8 {
+    unsafe {
+        let at = |k: i64| (all as *const i64).offset(k as isize).read_unaligned();
+        let n = at(0);
+        // mostly they count up from 0
+        if tag >= 0 && tag < n && at(1 + 2 * tag) == tag {
+            return all.offset(at(2 + 2 * tag) as isize);
+        }
+        let mut k = 0;
+        while k < n {
+            if at(1 + 2 * k) == tag {
+                return all.offset(at(2 + 2 * k) as isize);
+            }
+            k += 1;
+        }
+        c"?".as_ptr() as *const u8 // memory in which there is no value of this enum
+    }
+}
+
 static CLOCK_START: AtomicI64 = AtomicI64::new(0);
 
 // seconds since the first call

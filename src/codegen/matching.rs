@@ -84,6 +84,17 @@ impl EnumTag {
     }
 }
 
+impl StructInfo {
+    // how a variant is written: its form, and what follows the name
+    fn form(&self) -> (Form, &'static str) {
+        match self.fields.first() {
+            None => (Form::Unit, ""),
+            Some(f) if f.name.starts_with(|c: char| c.is_ascii_digit()) => (Form::Tuple, "(..)"),
+            Some(_) => (Form::Named, " { .. }"),
+        }
+    }
+}
+
 // The registers that hold the values of any variant. `leaves`: those of each variant.
 // Machine values are aligned to their size, so two that overlap lie one inside the other:
 // the larger one is a slot.
@@ -155,17 +166,10 @@ impl Types {
 
     // a variant has to be written in the form in which it was declared
     pub(super) fn check_form(&self, v: &StructInfo, form: Form, pos: Pos) -> R<()> {
-        let declared = match v.fields.first() {
-            None => Form::Unit,
-            Some(f) if f.name.starts_with(|c: char| c.is_ascii_digit()) => Form::Tuple,
-            Some(_) => Form::Named,
-        };
-        let how = match declared {
-            _ if declared == form => return Ok(()),
-            Form::Unit => "",
-            Form::Tuple => "(..)",
-            Form::Named => " { .. }",
-        };
+        let (declared, how) = v.form();
+        if declared == form {
+            return Ok(());
+        }
         err(pos, format!("write `{}{how}`: the variant {}", v.name, if declared == Form::Unit { "has no values" } else { "has values" }))
     }
 
@@ -404,6 +408,31 @@ impl<'a> FnCx<'a, '_> {
             }
         }
         Ok(self.pack(i, k, &types.variant_leaves(info), &vals))
+    }
+
+    // The address of the name of the variant with this tag, for `{}`: `Semi`, and `Int(..)` or
+    // `Rect { .. }` where it has values. The names are data of the function that shows them (see
+    // koto_variant_name for how they are laid out).
+    pub(super) fn variant_name(&mut self, i: usize, tag: Value) -> Value {
+        let types = self.types;
+        let t = types.tag(i);
+        let mut data = (t.variants.len() as i64).to_le_bytes().to_vec();
+        let mut names = Vec::new();
+        for (k, (name, number)) in t.variants.iter().enumerate() {
+            data.extend(number.to_le_bytes());
+            data.extend(((1 + 2 * t.variants.len()) * 8 + names.len()).to_le_bytes());
+            names.extend(name.bytes());
+            names.extend(if t.plain { "" } else { types.info(i).variants[k].form().1 }.bytes());
+            names.push(0);
+        }
+        data.extend(names);
+        let all = match self.texts.iter().find(|x| x.1 == data) {
+            Some(x) => self.module.declare_data_in_func(x.0, self.b.func),
+            None => self.text_data(&data),
+        };
+        let all = self.b.ins().symbol_value(types::I64, all);
+        let tag = self.widen(&t.ty, tag);
+        self.call_runtime("koto_variant_name", &[all, tag], &[types::I64]).unwrap()
     }
 
     // ---- match

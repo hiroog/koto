@@ -6,49 +6,19 @@ use "lexer.k";
 use "../examples/file.k";
 use "../examples/arena.k";
 
-fn name_of(t: Tok) -> [u8] {
-    match t {
-        Tok::Ident(_) => "Ident", Tok::Int(_, _, _) => "Int", Tok::Float(_, _) => "Float", Tok::Str(_) => "Str",
-        Tok::Fn => "Fn", Tok::Inline => "Inline", Tok::Extern => "Extern", Tok::Const => "Const", Tok::Static => "Static",
-        Tok::Let => "Let", Tok::Mut => "Mut", Tok::Struct => "Struct", Tok::Enum => "Enum", Tok::Match => "Match",
-        Tok::If => "If", Tok::Else => "Else", Tok::While => "While", Tok::Loop => "Loop", Tok::For => "For", Tok::In => "In",
-        Tok::Break => "Break", Tok::Continue => "Continue", Tok::Return => "Return", Tok::Defer => "Defer", Tok::As => "As",
-        Tok::True => "True", Tok::False => "False", Tok::Null => "Null",
-        Tok::LParen => "LParen", Tok::RParen => "RParen", Tok::LBrace => "LBrace", Tok::RBrace => "RBrace",
-        Tok::LBracket => "LBracket", Tok::RBracket => "RBracket",
-        Tok::Comma => "Comma", Tok::Semi => "Semi", Tok::Colon => "Colon", Tok::ColonColon => "ColonColon",
-        Tok::Arrow => "Arrow", Tok::FatArrow => "FatArrow", Tok::Dot => "Dot", Tok::DotDot => "DotDot", Tok::DotDotEq => "DotDotEq",
-        Tok::Plus => "Plus", Tok::Minus => "Minus", Tok::Star => "Star", Tok::Slash => "Slash", Tok::Percent => "Percent",
-        Tok::Eq => "Eq", Tok::EqEq => "EqEq", Tok::Ne => "Ne", Tok::Lt => "Lt", Tok::Le => "Le", Tok::Gt => "Gt", Tok::Ge => "Ge",
-        Tok::AndAnd => "AndAnd", Tok::OrOr => "OrOr", Tok::Bang => "Bang", Tok::Question => "Question",
-        Tok::Amp => "Amp", Tok::Pipe => "Pipe", Tok::Caret => "Caret", Tok::Shl => "Shl", Tok::Shr => "Shr",
-        Tok::PlusEq => "PlusEq", Tok::MinusEq => "MinusEq", Tok::StarEq => "StarEq", Tok::SlashEq => "SlashEq",
-        Tok::Eof => "Eof",
-    }
-}
-
-fn suffix_name(n: Option<Num>) -> [u8] {
-    let Some(n) = n else { return "-"; };
-    match n {
-        Num::I8 => "i8", Num::I16 => "i16", Num::I32 => "i32", Num::I64 => "i64",
-        Num::U8 => "u8", Num::U16 => "u16", Num::U32 => "u32", Num::U64 => "u64",
-        Num::F32 => "f32", Num::F64 => "f64",
-    }
+// the type at the end of a number
+fn show_suffix(out: *Vec<u8>, suffix: Option<Num>) {
+    match suffix { Some(n) => out.format(" {}", n), None => out.append(" -") }
 }
 
 fn show(out: *Vec<u8>, t: Token) {
-    out.format("{}:{} {}", t.pos.line, t.pos.col, name_of(t.tok));
+    out.format("{}:{} ", t.pos.line, t.pos.col);
     match t.tok {
-        Tok::Ident(s) => out.format(" {}", s),
-        Tok::Int(n, suffix, digits) => {
-            let how: [u8] = match digits { Digits::Decimal => "Decimal", Digits::Hex => "Hex", Digits::Char => "Char" };
-            out.format(" {} {} {}", n, suffix_name(suffix), how);
-        }
-        Tok::Float(x, suffix) => {
-            out.format(" {:016x} {}", (&x as *u64)[0], suffix_name(suffix));       // all bits of it
-        }
-        Tok::Str(s) => { out.push(' '); for c in s { out.format("{:02x}", c); } }
-        _ => {}
+        Tok::Ident(s) => out.format("Ident {}", s),
+        Tok::Int(n, suffix, digits) => { out.format("Int {}", n); show_suffix(out, suffix); out.format(" {}", digits); }
+        Tok::Float(x, suffix) => { out.format("Float {:016x}", (&x as *u64)[0]); show_suffix(out, suffix); }       // all bits of it
+        Tok::Str(s) => { out.append("Str "); for c in s { out.format("{:02x}", c); } }
+        _ => out.format("{}", t.tok),
     }
     out.push('\n');
 }
