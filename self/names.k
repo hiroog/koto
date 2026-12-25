@@ -3,6 +3,7 @@
 // The names in the tree are changed in their place.
 use "lexer.k";
 use "ast.k";
+use "lists.k";
 use "parser.k";
 use "../examples/arena.k";
 use "../examples/names.k" as map;

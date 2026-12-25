@@ -1614,6 +1614,8 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 type_args: &info.type_args,
                 term: false,
             };
+            #[cfg(test)]
+            trace::body(&types, info, check_only);
             let result = cx.function(f, info);
             if result.is_ok() && cx.later.is_done() {
                 let cfg = cx.module.target_config();
@@ -1659,6 +1661,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
 
     #[cfg(test)]
     {
+        trace::made(&made.borrow());
         trace::layouts(&types, structs, enums);
         return err(Pos { line: 1, col: 1, file: 0 }, trace::DONE);
     }
@@ -3214,6 +3217,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if let Some(want) = exp.filter(|t| **t != v.ty) {
             v = self.needed(e, v, want);
         }
+        #[cfg(test)]
+        trace::line(&format!("{}:{}:{} {}", e.pos.file, e.pos.line, e.pos.col, self.show(&v.ty)));
         Ok(v)
     }
 

@@ -5,7 +5,7 @@
 // that says: not known, or nothing in particular is needed.
 use "lexer.k";
 use "ast.k";
-use "parser.k";
+use "lists.k";
 use "walk.k";
 use "../examples/arena.k";
 use "../examples/names.k" as map;

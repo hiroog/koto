@@ -114,3 +114,8 @@ fn expr_returns(e: *Expr) -> bool {
         ExprKind::Block(b) => block_returns(b),
     }
 }
+
+// The two names in `ExprKind::Call`, if they differ: that of a local variable, which is called if it is a function
+// pointer, and that of the function that is called if it is not (`local?global`, see names.k).
+fn local_name(n: [u8]) -> [u8] { for x in n, i in 0.. { if x == '?' { return n[..i]; } } n }
+fn global_name(n: [u8]) -> [u8] { for x in n, i in 0.. { if x == '?' { return n[i + 1..]; } } n }

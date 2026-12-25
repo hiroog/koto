@@ -48,11 +48,9 @@ fn exe(test: &str, flags: &[&str]) -> PathBuf {
 // what is compared: line ends do not count, nor in which words the system says why it cannot read a file
 fn clean(s: &str) -> String {
     let s = s.trim_end_matches('\n').replace('\r', "");
-    // (the bodies of functions are not checked in koto yet)
-    let s = s.find("\nfunctions\n").map_or(&s[..], |n| &s[..n + 10]);
     match s.starts_with("error ") && s.contains(" cannot read ") {
         true => s[..s.find(" cannot read ").unwrap()].to_string(),
-        false => s.to_string(),
+        false => s,
     }
 }
 
@@ -203,6 +201,48 @@ fn directory(test: &str) -> PathBuf {
     d
 }
 
+// what an error in a function says
+const BODIES: [&str; 151] = [
+    "main must be `fn main()` or `fn main() -> i64`", "unknown name `", "`, found `", " elements, found ", " (`x[..]` is a slice of the whole array `x`)", " (`p[0..n]` is a slice of `n` elements)",
+    " (`v[..]` is a slice of the elements of a `Vec`)", " (of a pointer to a `Vec`, `v[0][a..b]` is a slice of the", " (`s.ptr` is the pointer in a slice `s`)", " (get the value out with `?`, `let .. else` or `match`)",
+    ": expected `", "`, but its body ends with `", "` must not return (`-> !`): end it with a `loop` without", "` may be an `Err`, and nothing looks at it: hand it on with", "initializer of `",
+    "left side of assignment is not assignable", "while condition", "for-range must be over integers, found `", "range end", "`break`/`continue` outside of a loop", "return value",
+    "a `for` goes over arrays, slices and ranges (`a..b`)", "` cannot be `mut`: declare `", "` cannot be `mut`: the array has no name, so nothing could", "`: go over what it points to (`p[0]`)",
+    "a pointer does not know how many elements there are: go", " elements, but here the length is ", "`: declare it with `let mut`", "cannot assign to a temporary value", "`: declare it with `", "static mut",
+    "` is a koto function here, not a value: it can be called,", "` is a `Format`: it can only stand where a format string", "` uses koto's own calling convention; only an `extern fn`", "unknown variable `",
+    "vector lane index must be a constant 0..", "only pointers, arrays and slices can be indexed, found `", "index must be an integer, found `", "cannot take a slice of a temporary array, except as an", ", found `",
+    "only arrays, slices and pointers have slices", "`: take the slice of what it points to (`p[0][a..]`)", "a pointer does not know how many elements there are: write", "the ends of a slice must be integers, found `", " for `[",
+    " is out of bounds", "` (lanes: x y z w or [k])", "a slice has `.ptr` and `.len`, no `", "` hides the constant `", " is out of bounds for `[", "a temporary array can only be indexed by a constant (store",
+    "` is an enum: get at its values with `match`", "` are not known (`struct ", "`null` is a pointer, but `", "a slice is written without `&`: `x[..]`", "`&` needs a variable, a field or an element",
+    "` (a `for` loop variable lives in a register)", "cannot take the address of a temporary value (a constant or", "array element", "function pointer", "only function pointers can be called, found `", "call through `",
+    "a `*void` has no elements: convert it first (`p as *T`)", "` is not known (`struct ", "if condition", "operand of && / ||", "this would compare addresses, not text: compare a `[u8]`",
+    "` here. Write the type in the call that decides it: `", "a pointer is not a number: the address of an element is", "` (use `as` to convert)", "`, which has values (use `match`)", "` (lane counts differ)", " argument(s), ",
+    "argument of `", "masks come from comparisons; they cannot be constructed", "lane of `", "to print several values, start with a format string:", "buffer of `format`",
+    "\", values..)` with a function that gives the memory: the", "buffer size must be an integer, found `", "alloc count must be an integer, found `", "cannot print `", "free expects a pointer", "second argument of `",
+    "`, which gives `format` its memory", "the format string has ", " argument(s) and then a format string with its values, ", "with a number of decimals (`.N`)", "as a character (`", "in a width or in hexadecimal",
+    "in hexadecimal", "(print its parts)", "cannot splat into `", "splat value", "select needs a mask (from a vector comparison), found `", "select branches", "select works on vectors",
+    "mask and values have different lane counts", "hsum needs f32xN or i32xN, found `", "` needs a mask, found `", "shuffle works on 4-lane vectors, found `", "shuffle lanes must be constants 0..3",
+    "` calls itself; recursive functions cannot be inline", " type(s), ", "`pop` gives the `Option<T>` that every program has, but", "` in `", " (a string literal is a `[u8]` only where that type is",
+    ">` is not known here: write it, `", "`, so there is no pointer to one: give the name of a", ">` is not known here", " value(s), ", "` (end the literal with `..` to make the other fields zero)",
+    "` is not known here: write it, as in `let x: ", "a `Vec` is made by `Vec::new()` or `Vec::with_capacity(n)`", "the capacity must be an integer, found `", "a `Vec` has `.push(x)`, `.append(s)`, `.format(\"..\", ..)`",
+    "argument of `push`", "argument of `append`", "`format` writes text into a `Vec<u8>`, found `", "` needs a variable, a field or an element", "a `Vec` has `.ptr`, `.len` and `.cap`, no `",
+    "` cannot be compared with `==` (write a function)", "enum `", "` and `", "`: the variant ", "has values", "value of `", "this would compare addresses, not text", "`==` cannot compare all values", "` has a `",
+    " (use `match`)", "`match` works on enums, integers, `bool` and text (`[u8]`),", "never reached: the patterns above take all of its values", "this `match` does not handle ",
+    "this `else` must leave: end it with `return`, `break` or", "`?` works on `Option<T>` and `Result<T, E>`, found `", "` needs a function that returns `", "`?` returns the error as it is: it is `",
+    "`: give it a name, and look at it in the arm", "pattern: expected `", "` is there twice in this pattern", "a range is a pattern for integers, not for `", "this range is empty",
+    "patterns joined by `|` name the same values: `", "a name has one type in patterns joined by `|`: `", "` is `mut` in only some of the patterns joined by `|`", " named (`..` leaves out the last ones)",
+    "` is not in the pattern (`..` leaves out the others)", "` needs an arm `_ => ..` for all other values", "no `mut` in the pattern of a `let .. else`: `", "` in the format string (known: `{}`, `{:8}`, `{:.3}`,",
+];
+
+fn is_good(said: &str) -> bool {
+    !said.lines().any(|l| l.starts_with("error "))
+}
+
+// the errors of these programs that have one of these texts
+fn kinds<'a>(said: &[String], texts: &[&'a str]) -> Vec<&'a str> {
+    texts.iter().filter(|w| said.iter().any(|s| s.rfind("\nerror ").map_or(s.starts_with("error "), |_| true) && s[s.rfind("\nerror ").unwrap_or(0)..].contains(**w))).copied().collect()
+}
+
 // writes the programs, and compares them
 fn compare_texts(test: &str, all: &[String]) -> Vec<String> {
     let d = directory(test);
@@ -244,53 +284,222 @@ fn declaration_errors() {
     all.extend((13..18).map(|n| deep(n) + "fn main() { }"));
     all.push(DECLS.to_string());
     let said = compare_texts("check_declarations", &all);
-    assert!(said.last().unwrap().ends_with("\nfunctions"), "{}", said.last().unwrap());
+    assert!(is_good(said.last().unwrap()), "{}", said.last().unwrap());
     for what in DECLARED {
         assert!(said.iter().any(|s| s.lines().last().unwrap().starts_with("error ") && s.contains(what)), "nothing gives {what}");
     }
 }
 
-// DECLS, with some words in the place of others
-#[test]
-fn other_declarations() {
+// numbers below n, the same ones each time
+fn numbers() -> impl FnMut(usize) -> usize {
     let mut seed = 1u64;
-    let mut random = |n: usize| {
+    move |n| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
         (seed % n as u64) as usize
-    };
-    let is_name = |s: &str| s.starts_with(|c: char| c.is_ascii_alphanumeric());
+    }
+}
+
+fn is_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+// the words of a program, and what is between them
+fn words_of(s: &str) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    for c in DECLS.chars() {
+    for c in s.chars() {
         match parts.last_mut() {
             Some(l) if (c.is_ascii_alphanumeric() || c == '_') == is_name(l) && is_name(l) => l.push(c),
             _ => parts.push(c.into()),
         }
     }
+    parts
+}
+
+// the program with some words in the place of others, up to three. `words`: where words are
+fn changed(parts: &[String], words: &[usize], more: &[&str], random: &mut impl FnMut(usize) -> usize) -> String {
+    let signs = ["*", "[", "]", "<", ">", "(", ")", ",", "+", "-", "/", "=", "&", "|", "!", ":", ";", ".."];
+    let mut p = parts.to_vec();
+    for _ in 0..1 + random(3) {
+        let at = words[random(words.len())];
+        match random(12) {
+            0 => p[at] = String::new(),
+            1 => p[at] = format!("{}{}", signs[random(signs.len())], p[at]),
+            2 => p[at] = format!("{}, {}", p[at], parts[words[random(words.len())]]),
+            3..6 => p[at] = more[random(more.len())].to_string(),
+            _ => p[at] = parts[words[random(words.len())]].clone(),
+        }
+    }
+    p.concat()
+}
+
+// DECLS, with some words in the place of others
+#[test]
+fn other_declarations() {
+    let mut random = numbers();
+    let parts = words_of(DECLS);
     let words: Vec<usize> = (0..parts.len()).filter(|&k| is_name(&parts[k])).collect();
     let more = ["void", "Format", "Vec", "Option", "Result", "i8", "u64", "f64", "f32x4", "m32x4", "null", "true", "0", "1", "2", "255", "256", "0x80", "1.5", "300", "T", "A", "size_of", "Some", "None"];
-    let signs = ["*", "[", "]", "<", ">", "(", ")", ",", "+", "-", "/", "=", "&", "|", "!", ":", ";", ".."];
-    let mut all = Vec::new();
-    for _ in 0..4000 {
-        let mut p = parts.clone();
-        for _ in 0..1 + random(3) {
-            let at = words[random(words.len())];
-            match random(12) {
-                0 => p[at] = String::new(),
-                1 => p[at] = format!("{}{}", signs[random(signs.len())], p[at]),
-                2 => p[at] = format!("{}, {}", p[at], parts[words[random(words.len())]]),
-                3..6 => p[at] = more[random(more.len())].to_string(),
-                _ => p[at] = parts[words[random(words.len())]].clone(),
-            }
-        }
-        all.push(p.concat());
-    }
+    let all: Vec<String> = (0..4000).map(|_| changed(&parts, &words, &more, &mut random)).collect();
     let said = compare_texts("check_other_declarations", &all);
-    let kinds: Vec<&str> = DECLARED.iter().filter(|w| said.iter().any(|s| s.lines().last().unwrap().starts_with("error ") && s.contains(**w))).copied().collect();
-    let good = said.iter().filter(|s| s.ends_with("\nfunctions")).count();
+    let kinds = kinds(&said, &DECLARED);
+    let good = said.iter().filter(|s| is_good(s)).count();
     println!("{good} without an error, {} kinds of errors", kinds.len());
     assert!(good > 100 && kinds.len() > 30, "{good} {kinds:?}");
+}
+
+// what the lines of tests/check_bodies.txt use
+const BEFORE: &str = r#"struct P { x: i32, y: f32 }
+struct H;
+struct G<T> { a: T, b: [T; 2] }
+enum E { A, B(i64), C { p: P, q: *E }, D(u8, u8) }
+enum Color { Red, Green = 5, Blue }
+enum U { V(*u8), W([P; 1]) }
+const N = 3;
+const K: i64 = 2;
+const F = 0.5;
+static mut table: [i32; 4];
+static fixed: [i64; 3] = [1, 2, 3];
+static act: fn(i32) -> i32 = twice;
+extern fn puts(s: *u8) -> i32;
+extern fn exit(code: i32) -> !;
+extern fn twice(x: i32) -> i32 { x * 2 }
+fn id<T>(x: T) -> T { x }
+fn or<T>(x: Option<T>, y: T) -> T { match x { Some(z) => z, None => y } }
+fn made<T>() -> i64 { size_of::<T>() }
+fn log(n: i64, text: Format) { print("{}: {}", n, text); }
+fn apply(f: fn([u8]) -> i64, s: [u8]) -> i64 { f(s) }
+fn length(s: [u8]) -> i64 { s.len }
+fn map<T, U>(x: T, f: fn(T) -> U) -> U { f(x) }
+fn same<T>(x: T, y: T) -> bool { x == y }
+fn room(p: *u8, n: i64) -> [u8] { p[0..n] }
+fn risky(x: i64) -> Result<i64, [u8]> { if x < 0 { return Err("less"); } Ok(x) }
+inline fn small(x: i64, f: fn(i64) -> i64) -> i64 { if x > 5 { return 5; } f(x) }
+fn more(x: i64) -> i64 { x + 1 }
+fn stop() -> ! { loop { } }
+"#;
+
+
+// `a; b { c; } d;`: the statements on their own
+fn statements(line: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0, 0);
+    for (k, c) in line.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 0 => {
+                out.push(&line[from..=k]);
+                from = k + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&line[from..]);
+    out
+}
+
+// Each line of tests/check_bodies.txt is a program, a function, or the statements of one, and most have an error. A line is
+// checked as it is, and without each of its statements: so the errors after the first one are found as well.
+#[test]
+fn body_errors() {
+    let mut all = vec![format!("{BEFORE}fn main() {{ }}")];
+    for line in include_str!("check_bodies.txt").lines() {
+        if line.contains("fn main(") {
+            all.push(line.to_string());
+            continue;
+        }
+        if line.starts_with("fn ") || line.starts_with("inline fn ") {
+            all.push(format!("{BEFORE}{line}\nfn main() {{ }}"));
+            continue;
+        }
+        let parts = statements(line);
+        all.push(format!("{BEFORE}fn main() {{\n    {line}\n}}"));
+        // (in a function with types as parameters other rules hold for `()`, and an `inline fn` is only checked)
+        all.push(format!("{BEFORE}fn some<T>(t: T) {{\n    {line}\n}}\ninline fn main_part() {{ {line} }}\nfn main() {{ some(1); some(\"a\"); }}"));
+        for k in 0..parts.len() {
+            let rest: String = parts.iter().enumerate().filter(|p| p.0 != k).map(|p| *p.1).collect();
+            all.push(format!("{BEFORE}fn main() {{\n    {rest}\n}}"));
+        }
+    }
+    let said = compare_texts("check_bodies", &all);
+    assert!(is_good(&said[0]), "{}", said[0]);
+    let missing: Vec<&str> = BODIES.iter().filter(|b| kinds(&said, &[b]).is_empty()).copied().collect();
+    assert!(missing.is_empty(), "nothing gives {missing:#?}");
+}
+
+// All text in tests/run.rs: whole programs, and parts of them, which are put into a function.
+#[test]
+fn programs_of_other_tests() {
+    let source = include_str!("run.rs");
+    let bytes = source.as_bytes();
+    let (mut all, mut k) = (Vec::new(), 0);
+    while k < bytes.len() {
+        let rest = &source[k..];
+        let (text, len) = if rest.starts_with("//") {
+            ("".to_string(), rest.find('\n').unwrap_or(rest.len()))
+        } else if rest.starts_with("'\"'") {
+            ("".to_string(), 3)
+        } else if rest.starts_with("r#\"") {
+            let end = rest.find("\"#").unwrap();
+            (rest[3..end].to_string(), end + 2)
+        } else if rest.starts_with('"') {
+            let mut end = 1;
+            while bytes[k + end] != b'"' {
+                end += if bytes[k + end] == b'\\' { 2 } else { 1 };
+            }
+            (rest[1..end].replace("\\\n", "").replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\"), end + 1)
+        } else {
+            ("".to_string(), rest.chars().next().unwrap().len_utf8())
+        };
+        k += len;
+        if text.len() < 4 {
+            continue;
+        }
+        for text in [text.clone(), text.replace("{{", "{").replace("}}", "}")] {
+            if text.contains("fn main") {
+                all.push(text);
+            } else {
+                all.push(format!("{BEFORE}{text}\nfn main() {{ }}"));
+                all.push(format!("{BEFORE}fn main() {{\n{text}\n}}"));
+            }
+        }
+    }
+    all.sort();
+    all.dedup();
+    let said = compare_texts("check_programs_of_other_tests", &all);
+    let good = said.iter().filter(|s| is_good(s)).count();
+    println!("{} programs, {good} without an error, {} kinds of errors", all.len(), kinds(&said, &BODIES).len());
+    assert!(good > 80, "{good} of {}", all.len());
+}
+
+// All examples, with some words in the place of others.
+#[test]
+fn other_examples() {
+    let d = directory("check_other_examples");
+    let more = ["void", "Vec", "Option", "i8", "i32", "i64", "u8", "u64", "f64", "f32", "bool", "null", "true", "0", "1", "2", "300", "1.5", "None", "Some", "Ok", "Err", "x", "i", "n", "s", "len", "ptr", "mut", "return", "break", "print", "min", "abs", "as i32", "as u8", "as f64", "match", "if", "_"];
+    let mut random = numbers();
+    let (mut paths, mut n) = (Vec::new(), 0);
+    let names = programs_in("examples");
+    for path in &names {
+        let text = std::fs::read_to_string(root().join(path)).unwrap().replace('\r', "");
+        // (they use each other)
+        std::fs::write(d.join(path.strip_prefix("examples/").unwrap()), &text).unwrap();
+        let parts = words_of(&text);
+        let words: Vec<usize> = (0..parts.len()).filter(|&k| is_name(&parts[k])).collect();
+        for _ in 0..4000 / names.len() {
+            let to = d.join(format!("p{n}_.k"));
+            std::fs::write(&to, changed(&parts, &words, &more, &mut random)).unwrap();
+            paths.push(to.to_str().unwrap().to_string());
+            n += 1;
+        }
+    }
+    let exe = exe("check_other_examples", &["--debug", "--verify"]);
+    let said = compare(&|| Command::new(&exe), &paths);
+    let good = said.iter().filter(|s| is_good(s)).count();
+    let kinds = kinds(&said, &BODIES);
+    println!("{good} without an error, {} kinds of errors", kinds.len());
+    assert!(good > 300 && kinds.len() > 50, "{good} {kinds:?}");
 }
 
 // (for programs from elsewhere: KOTO_PROGRAMS is a directory)

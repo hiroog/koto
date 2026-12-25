@@ -1,0 +1,616 @@
+let x = print(1);
+let x: i64 = 1.5;
+let x: [u8] = [1u8, 2];
+let v: Vec<i64> = Vec::new(); let s: [i64] = v;
+let a = [1, 2]; let p = &a[0]; let s: [i64] = p;
+let mut v: Vec<i64> = Vec::new(); let p = &v; let s: [i64] = p[0..1];
+let s = fixed[..]; let p: *i64 = s;
+let x: i64 = Some(1);
+1 + 1 = 2;
+more(1) = 2;
+let x = 1; x = 2;
+let x = 1; let p = &x; x = 2;
+fixed[0] = 1;
+K = 1;
+for x in fixed { x = 1; }
+let mut x = 1; x += 1.5;
+let mut x = 1u8; x <<= 1i32;
+let mut p = P { x: 1, y: 2.0 }; p += p;
+risky(1);
+{ risky(1) };
+if true { risky(1) } else { risky(2) };
+match 1 { _ => risky(1) };
+let _ = risky(1);
+{ 1 } -1;
+while 1 { }
+while K < 3 { break; }
+while return { }
+loop { let x = 1; if x == 1 { continue; } break; } print(1);
+loop { } print(x);
+for i in 0..1.5 { }
+for i in 1.5..2.5 { }
+for i in 0u8..K { }
+for i in 0..K { i = 1; }
+for i in K..5u8 { }
+for i in 0..more(1) { let p = &i; }
+for x in 5 { }
+for x in &fixed { }
+for x in &fixed[0] { }
+for x in "abc" { }
+for x in [1, 2, 3] { print(x); }
+for mut x in [1, 2, 3] { }
+for mut x in fixed { }
+for mut x in table { x = 1; }
+for x in fixed, y in [1, 2] { }
+for x in fixed, i in 0.. { print(i + x); }
+for x in fixed, i in 0u8.. { print(i); let y: i64 = i; }
+for x in fixed, i in 1.5.. { }
+for x in fixed, i in return.. { }
+for x in [1; 3], y in [2.5; 3] { let z: u8 = x; let w: f32 = y; }
+let a = [1, 2, 3]; for mut x in a { }
+let p = null as *H; for x in p { }
+break;
+continue;
+defer { print(1); } return;
+defer { risky(1) }
+defer { let x: u8 = 1.5; }
+loop { defer { print(1); } if K == 2 { break; } if K == 3 { continue; } }
+defer { print(x); } let x = 1;
+defer { print(1); } loop { }
+let x = 1; defer { print(x); } let x = 2.5; if K == 2 { return; } if K == 3 { return; }
+return 1;
+let f = more;
+let f = twice; print(f(1)); f(1.5); f();
+let f = act; f(1); act(1); act::<i32>(1); act(1, 2);
+print(x);
+let v = f32x4(1.0, 2.0, 3.0, 4.0); v[4];
+let v = f32x4(1.0, 2.0, 3.0, 4.0); v[K];
+let v = f32x4(1.0, 2.0, 3.0, 4.0); v.q;
+let v = f32x4(1.0, 2.0, 3.0, 4.0); v.x = 1.0;
+let mut v = f32x4(1.0, 2.0, 3.0, 4.0); v.x = 1.0; v[1] = 2.0; let p = &v.x; p[0] = 1.0;
+let mut v = f32x4(1.0, 2.0, 3.0, 4.0); let v2 = v; let p = &v2;
+f32x4(1.0, 2.0, 3.0, 4.0).x;
+f32x4(1.0, 2.0);
+f32x4(1.0, 2.0, 3.0, true);
+i32x4(1, 2, 3, 4.5);
+m32x4(1, 2, 3, 4);
+let x = 5; x[0];
+let p = null as *void; p[0];
+let p = null as *H; p[0];
+let p = null as *H; p.x;
+fixed[1.5];
+fixed[5];
+fixed[-1];
+fixed[N];
+let N = 1; fixed[N];
+let N = 1; let a = [0; N];
+let K = 1; fixed[0..K];
+let i = 1.5; fixed[i];
+let i = 1; [1, 2, 3][i];
+[1, 2, 3][1];
+[1, 2, 3][..];
+print([1, 2, 3][..].len);
+for i in 0..3 { print([1, 2, 3][i]); }
+length([1u8, 2][..]);
+length([1u8, 2][0..5]);
+length("abc"[0..1]);
+fixed[2..1];
+fixed[0..4];
+fixed[-1..];
+fixed[1.5..];
+fixed[return..];
+fixed[..return];
+let p = &fixed[0]; p[1..];
+let p = &fixed; p[1..];
+let p = &fixed[0]; p[1..2]; p[2..1];
+5[..];
+let p = P { x: 1, y: 2.0 }; p.z;
+let p = P { x: 1, y: 2.0 }; let q = &p; q.x = 1; p.x = 1;
+let p = P { x: 1, y: 2.0 }; p.x = 1;
+E::A.x;
+let e = E::A; e.x;
+let x = 5; x.y;
+let s = "abc"[0..2]; s.len; s.ptr; s.cap;
+let s: [u8] = "abc"; s.len = 1;
+let s: [u8] = "abc"; s.cap;
+let v: Vec<i64> = Vec::new(); v.len = 0;
+let mut v: Vec<i64> = Vec::new(); v.len = 0; v.ptr = null;
+let mut v: Vec<i64> = Vec::new(); v.size;
+let mut v: Vec<i64> = Vec::new(); v.insert(1);
+let mut v: Vec<i64> = Vec::new(); v.push(1, 2);
+let mut v: Vec<i64> = Vec::new(); v.push(1.5);
+let mut v: Vec<i64> = Vec::new(); v.append("a");
+let mut v: Vec<u8> = Vec::new(); v.append("a"); v.append([1, 2][..]); v.append(1);
+let mut v: Vec<i64> = Vec::new(); v.format("a");
+let mut v: Vec<u8> = Vec::new(); v.format("a {}", 1); v.format(1); v.format();
+let v: Vec<u8> = Vec::new(); v.push(1);
+let mut v: Vec<u8> = Vec::new(); let p = &v; p.push(1); p.pop(); p.pop(1);
+let mut v: Vec<u8> = Vec::new(); while let Some(x) = v.pop() { print(x); } let y: u8 = v.pop();
+let mut v: Vec<Vec<u8>> = Vec::new(); v[0].push(1); v[0].pop(); id(v).push(1);
+let v = Vec::new();
+let v: Vec<u8> = Vec::with_capacity(1.5);
+let v: Vec<u8> = Vec::with_capacity(return);
+let v: Vec<u8> = Vec::empty();
+let v: i64 = Vec::new();
+let x = null;
+let x: i64 = null;
+let x = null as *u8; let y = null as i64;
+let f: fn(i32) -> i32 = null;
+&fixed[..];
+&5;
+&K;
+&more;
+&(1 + 1);
+&f32x4(1.0, 2.0, 3.0, 4.0).x;
+let x = &twice;
+let x: [i64; 3] = [1, 2];
+let x: [i64; 3] = [1, 2, 3.5];
+let x = [1, 2.5];
+let x = [1u8, 2, 3u16];
+let x = [1, 2, 3u8]; let y: u8 = x[0];
+let x: [u8; 2] = [1.5; 2];
+let x = [1; K]; let y = [1; 0];
+let x: i8 = -128; let y: i8 = 128;
+let x: u8 = -1;
+let x = 0x1FFu8;
+-true;
+!1.5;
+-"a";
+!f32x4(1.0, 2.0, 3.0, 4.0);
+-(f32x4(1.0, 2.0, 3.0, 4.0) < f32x4(1.0, 2.0, 3.0, 4.0));
+-print(1);
+Q { x: 1 };
+H { };
+P { x: 1 };
+P { x: 1, .. };
+P { x: 1, y: 2.0, z: 1 };
+P { x: 1, x: 2, .. };
+P { x: 1.5, y: 2.0 };
+G { a: 1, b: [1, 2] };
+G { a: 1u8, b: [1, 2u16] };
+G { a: 1, .. }; G { .. };
+G { a: 1, c: 2 };
+G { a: return, b: 1 };
+let g: G<u8> = G { a: 1, b: [2, 300] };
+let g: G<u8> = G { a: 1i64, b: [2, 3] };
+E::B;
+E::B(1.5);
+E::B(1, 2);
+E::D(1, ..);
+E::C { p: P { .. }, q: null };
+E::C { q: null };
+E::C(1);
+E::Z;
+Option::Some(1); Some(1u8); Some(); Some(1, 2);
+None;
+let x: Option<u8> = None; let y: Option<u8> = Some(300);
+Ok(1);
+let x: Result<i64, u8> = Err(1); let y: Result<i64, u8> = Ok(1.5);
+let x: Result<(), u8> = Ok(()); let y = x?;
+let x = Some(1)?;
+let x = 1?;
+let f = 5; f(1);
+let x = 5; x.y(1);
+P { x: 1, y: 2.0 }.x(1);
+if 1 { }
+if true { 1 }
+if true { 1 } else { 2.5 };
+let x = if K == 2 { 1 } else { 2u8 }; let y: u8 = x;
+let x = if K == 2 { return } else { 5 }; print(x);
+let x = if K == 2 { return } else { return }; print(x);
+let x: u8 = if true { 1 } else { 300 };
+if return { }
+true && 1;
+1 || true;
+true && return; print(1);
+return && true; print(x);
+let s: [u8] = "abc"; s == "abc"; "abc" != s; s < "abd"; "a" >= s; s == s; s <= s;
+let p = "abc"; p == "abc";
+let p = "abc"; p < "abd";
+"abc" == "abc";
+"abc" < "abc";
+1 == "abc";
+let s = fixed[..]; s == s; s < s;
+let s = fixed[..]; s < "abc";
+let a = [1.5]; let p = &a; a[..] == a[..];
+same("a", "b");
+same::<[u8]>("a", "b");
+same(["a"][..], ["b"][..]);
+1 + 1u8; 1u8 + 1u16;
+1.5 + 1;
+let x = 1; let y = 2.5; x + y;
+let p = &fixed[0]; p + 1;
+let p = &fixed[0]; p == p; p < p; p == null; null == p; p * p;
+let p = &fixed[0]; let q = p as *void; p == q; q == p; q == null;
+true < false;
+true & false; true + false; true == 1;
+Color::Red == Color::Blue; Color::Red < Color::Blue;
+Color::Red + Color::Blue;
+E::A == E::A; let e = E::B(1); e == E::B(2); E::B(2) != e; e == e;
+let e = E::A; e == E::C { p: P { .. }, q: null };
+let e = U::V("a"); e == e;
+let e = U::V("a"); e == U::V("a");
+let e = E::A; e < e;
+let p = P { x: 1, y: 2.0 }; p == p;
+fixed == fixed;
+print(1) == print(2);
+1.5 % 2.5;
+1.5 & 2.5;
+let v = f32x4(1.0, 2.0, 3.0, 4.0); v + 1.0; v * v; v < v; v % v;
+let v = i32x4(1, 2, 3, 4); v + 1; v / v;
+let v = i32x4(1, 2, 3, 4); v << 1; v & v; -v; !v; v == v; (v < v) < (v < v);
+let v = i32x4(1, 2, 3, 4); let w = f32x4(1.0, 2.0, 3.0, 4.0); v + w;
+1 as bool;
+1.5 as u8; 1 as f32; 1u64 as f64; 1.5f32 as f64; true as i32; 'a' as i64;
+true as f32;
+Color::Red as i64; Color::Red as u8; Color::Red as f32;
+E::A as i64;
+"a" as i64; "a" as i32;
+"a" as *i32 as fn(i32) -> i32 as *u8 as i64 as *P; act as i64; act as i32;
+P { .. } as i64;
+print(1) as i64;
+1 as P;
+1 as Nothing;
+i32x4(1, 2, 3, 4) as f32x4; f32x4(1.0, 2.0, 3.0, 4.0) as i32x4; i32x4(1, 2, 3, 4) as f32x8;
+f32x4(1.0, 2.0, 3.0, 4.0) as i32; i32x4(1, 2, 3, 4) as m32x4;
+(i32x4(1, 2, 3, 4) < 1) as i32x4; (i32x4(1, 2, 3, 4) < 1) as f32x4;
+more();
+more(1.5);
+more::<i64>(1);
+more(return); print(x);
+puts(1); puts("a", 1);
+puts("a"); puts::<u8>("a");
+exit(1); print(x);
+stop(); print(x);
+nothing(1);
+nothing::<i64, i64>(1);
+id::<i64, i64>(1);
+id::<u8>(300);
+id::<Nothing>(1);
+id("a"); id("a"[..1]); id(null); id(1, 2);
+id(id(1)); id(id::<u8>(1)); let x: u8 = id(1);
+or(None, 1); or(Some(1), 2u8); or(None, None); or(Some(1), 2.5);
+or(1, 2);
+made(); made::<i64>(); made::<P, P>();
+log(1);
+log();
+log(1, 2);
+log(1, "{}", 2, 3);
+log(1, "{} {}", 2, 3); log(1.5, "a");
+apply(length, "abc"); apply(more, "abc");
+apply(1, "abc");
+let f = length;
+let f = act; apply(f, "abc");
+map(1, more); map(1, length); map("abc", length);
+map(1, id); map(1, or); map(1.5, more);
+map(1, twice); map(1, act);
+small(1, more); small(1.5, more); small(1, 1);
+small(1, more);
+splat(1.0); let v: f32x4 = splat(1.0); let w: f32x4 = splat(true);
+splat::<f32x4>(1.0, 2.0);
+splat::<i64>(1);
+splat::<m32x4>(1);
+splat::<f32x4, f32x4>(1.0);
+let v = splat::<f32x4>(1.0); select(v < 2.0, v, 1.0); select(v, v, v);
+let v = splat::<f32x4>(1.0); select(v < v, 1.0, 2.0);
+let v = splat::<f32x4>(1.0); select(v < v, v, splat::<i32x4>(1));
+let v = splat::<f32x4>(1.0); let w = splat::<f32x8>(1.0); select(v < v, w, w);
+let v = splat::<f32x4>(1.0); select(v < v, v);
+let v = splat::<f32x4>(1.0); hsum(v); hsum(v < v);
+hsum(1);
+let v = splat::<f32x4>(1.0); any(v < v); all(v < v); any(v);
+all(1);
+let v = splat::<f32x4>(1.0); shuffle(v, 0, 1, 2, 3); shuffle(v, 0, 1, 2, 4);
+shuffle(splat::<f32x8>(1.0), 0, 1, 2, 3);
+let v = splat::<f32x4>(1.0); shuffle(v, 0, 1, 2, K);
+let v = splat::<f32x4>(1.0); sqrt(v); min(v, 1.0); max(v, v); abs(v); floor(v); min(v, 1);
+let v = splat::<i32x4>(1); abs(v); min(v, 1); sqrt(v);
+let v = splat::<i32x4>(1); let m = v < v; min(m, m);
+let v = splat::<i32x4>(1); abs(v < v);
+let v = splat::<i32x4>(1); print(v);
+let v = splat::<i32x4>(1); print("{}", v);
+size_of(); size_of::<P>();
+size_of::<P>(1);
+let x: u8 = size_of::<P>(); size_of::<H>(); size_of::<Nothing>();
+print(); print(1, 2);
+print("{}", 1, 2);
+print("{} {}", 1);
+print("{"); print("}");
+print("}");
+print("{:q}", 1);
+print("{:300}", 1);
+print("{:.}", 1.5);
+print("{:.3}", 1);
+print("{:08.3} {:x} {:c} {:5} {{}}", 1.5, 255, 'a', "abc");
+print("{:c}", 1);
+print("{:x}", 1.5);
+print("{:x} {:x}", "a", "a"[..1]);
+print("{} {} {}", Color::Red, E::A, act); print("{}", P { .. });
+print("{}", print(1));
+print("{}", return); print(x);
+print(P { .. });
+print(fixed);
+print(fixed[..]);
+print("abc"); print("abc"[..2]); print(Color::Red); print(act); print(true); print(1.5f32); print(1u64); print(print(1));
+print::<i64>(1);
+format(1);
+let mut b: [u8; 9] = [0; 9]; format(&b[0], 9, "a {}", 1); format(b[..], "b"); format(b, "b");
+let mut b: [u8; 9] = [0; 9]; format(&b[0], 1.5, "a");
+let mut b: [u8; 9] = [0; 9]; format(b, 9, "a");
+let mut b: [u8; 9] = [0; 9]; format(room, &b[0], "a {}", 1); format(room, 1, "a");
+format(more, 1, "a");
+format(id, 1, "a");
+format(1, return, "a");
+clock(); clock(1);
+args(); args(1);
+args::<i64>();
+alloc(1);
+alloc::<i64>(1.5);
+alloc::<i64>(1); alloc::<Nothing>(1);
+free(1);
+free(null);
+free("a"); free();
+sqrt(1);
+sqrt(2.0); sqrt(true);
+abs(1u8);
+abs(-1); abs(1.5); floor(1);
+min(1, 2.5); min(1, 2u8); min(1u8, 2u16);
+max(true, false);
+max(1.5, 1); let x: u8 = max(1, 300);
+match 1 { 1 => 2 }
+match 1 { 1 => 2, _ => 2.5 };
+match 1 { 1 => 2, _ => { } };
+match 1.5 { _ => 1 };
+match K { 0 | 1 => 1, 2..5 => 2, 5..=9 => 3, _ => 4 };
+match K { 0..=5 => 1, 3 => 2, _ => 3 };
+match K { 5..5 => 1, _ => 2 };
+match K { 5..=4 => 1, _ => 2 };
+match K { x => 1 };
+match K { 1.5 => 1, _ => 2 };
+match K { more => 1, _ => 2 };
+match K { K => 1, N => 2, _ => 3 };
+match 300u8 { _ => 1 }; match 1u8 { 300 => 1, _ => 2 };
+match 1u64 { 0 => 1, 0xFFFFFFFFFFFFFFFF => 2, 5..=0xFFFFFFFFFFFFFFF0 => 3, _ => 4 };
+match 1u64 { 0..=0xFFFFFFFFFFFFFFFF => 1, _ => 2 };
+match -1 { -5..0 => 1, 0..=0x7FFFFFFFFFFFFFFF => 2, _ => 3 };
+match K == 2 { true => 1 };
+match K == 2 { true => 1, false => 2 }; match true { true | false => 1, _ => 2 };
+match true { 1 => 1, _ => 2 };
+match true { true..=true => 1, _ => 2 };
+match "abc"[..2] { "a" => 1, "b" | "a" => 2, _ => 3 };
+match "abc"[..2] { "a" => 1 };
+match "abc"[..2] { 1 => 1, _ => 2 };
+match Color::Red { Color::Red => 1, Color::Green => 2 };
+match Color::Red { Color::Red => 1, Color::Green | Color::Blue => 2, _ => 3 };
+match Color::Red { Color::Red | Color::Red => 1, _ => 3 };
+match Color::Red { E::A => 1, _ => 3 };
+match Color::Red { Color::White => 1, _ => 3 };
+match E::A { E::A => 1 };
+match E::A { E::A => 1, E::B(x) => x, E::C { p, q } => 2, E::D(a, b) => 3 };
+match E::A { E::B(0) => 1, E::D(1, 2) => 2, E::C { p, .. } => 3 };
+match E::A { E::B(1..=5) => 1, E::B(x) => x, E::D(1, _) | E::D(_, 1) => 2, E::D(2, 2) => 3, _ => 4 };
+match E::A { E::B(x) | E::D(x, _) => 1, _ => 2 };
+match E::A { E::D(x, 1) | E::D(1, x) => 1, _ => 2 };
+match E::A { E::D(x, 1) | E::D(1, _) => 1, _ => 2 };
+match E::A { E::D(x, 1) | E::D(1, mut x) => 1, _ => 2 };
+match E::A { E::D(x, x) => 1, _ => 2 };
+match E::A { E::D(x) => 1, _ => 2 };
+match E::A { E::D(1, ..) => 1, E::D { .. } => 2, _ => 3 };
+match E::A { E::C { p } => 1, _ => 2 };
+match E::A { E::C { p, p, .. } => 1, _ => 2 };
+match E::A { E::C { r, .. } => 1, _ => 2 };
+match E::A { E::C { p: 5, .. } => 1, _ => 2 };
+match E::A { E::C { q: E::B(1), .. } => 1, E::C { q: E::C { q: E::A, .. }, .. } => 2, E::A => 3 };
+match E::A { E::B(K) => 1, E::B(F) => 2, _ => 3 };
+match E::A { E::B(N) => 1, _ => 3 };
+match E::B(1) { E::B(mut x) => { x = 2; } _ => { } }
+let e = E::B(1); match e { E::B(mut x) => { x = 2; } _ => { } }
+let mut e = E::B(1); match e { E::B(mut x) => { x = 2; } E::D(mut x, 1) | E::D(1, mut x) => { x = 2; } _ => { } }
+let e = E::B(1); let p = &e; match p { E::B(x) => { x = 2; } _ => { } } match p { E::B(mut x) => { x = 2; } _ => { } }
+let x = match K { 0 => None, 1 => Some(1u8), _ => None }; let y: i64 = x;
+let x = match K { 0 => 1, _ => 2 }; let y: u8 = x;
+let x = match K { 0 => return, _ => return }; print(x);
+let x = match K { 0 => 1, 1 => return, _ => 2.5 };
+match return { _ => 1 }; print(x);
+match Some(Some(1)) { Some(Some(1)) => 1, Some(None) => 2, None => 3 };
+match Some(1) { Some(x) => x, None => "a" };
+if let Some(x) = Some(1) { print(x); }
+if let Some(x) = Some(1) { x } else { 2.5 };
+if let Some(x) = Some(1) { x }
+if let E::B(1) | E::A = E::A { 1 } else { 2 };
+let Some(x) = Some(1) else { return; }; let y: u8 = x;
+let Some(x) = Some(1) else { };
+let Some(mut x) = Some(1) else { return; };
+let Some(x): Option<u8> = Some(300) else { return; };
+let Some(x): Option<u8> = Some(3) else { return; }; let y: i64 = x;
+let E::B(x) | E::D(x, _) = E::A else { return; };
+let 5 = K else { return; }; let 1.5 = 2.5 else { return; };
+let Some(x) = return else { return; }; print(y);
+let x = 1; let y: u8 = x; let z: i32 = x;
+let x = 1; let y: u8 = x; let z = x + 1i64;
+let x = 300; let y: u8 = x;
+let x = 1; let y = [x, 2]; let z: [u16; 2] = y;
+let mut x = 0; for i in 0..3 { x += i; } let y: i32 = x;
+let mut x = 0; x = more(1); let y = x; let z: u8 = y;
+let x = Some(1); let y: Option<u8> = x; let z = or(x, 2);
+let x = None; let y: Option<u8> = x;
+let x = Some(1); match x { Some(y) => { let z: u8 = y; } None => { } }
+let g = G { a: 1, b: [1, 2] }; let y: u8 = g.a; let z: u8 = g.b[0]; let w: u16 = g.a;
+let x = 1.5; let y: f32 = x; let z = x * 2.0; let w: f32 = z;
+let x = 1; let y = &x; let z: *u8 = y;
+let a = [1, 2]; for x in a { let y: u8 = x; }
+let x = 'a'; let y: i64 = x;
+let x = if K == 2 { 1 } else { 2 }; let y: u8 = x;
+let x = N; let y: u8 = x; let z = N + 1.5;
+let x = F * 2.0; let y: f32 = x; let z: i64 = F;
+let x = (1, 2);
+let x = { let y = 1; y }; let z: u8 = x;
+let x = min(1, 2); let y: u8 = x; let z = abs(x);
+let x: Format = 1;
+let more = 5; more(1);
+let more = act; more(1); let puts = 1; puts("a");
+let x: i64 = stop(); print(y);
+let a: [[i64; 2]; 2] = [[1, 2], [3, 4]]; let i = 1; a[i][1]; a[1][i]; a[1][5]; a[0] = [1, 2];
+let mut a = [P { x: 1, y: 2.0 }; 3]; let i = 1; a[i].x = 5; a[i].y = 1; a[i].z;
+let p = &table[0]; p[-1] = 2; p[0].x;
+let p = &table; p[0][1] = 2; p[0][9] = 1;
+let e: *E = null; e.x;
+let v = splat::<f32x4>(1.0); let p = &v; p[0].x; p.x; p.x = 1.0;
+fn f() -> i64 { }
+fn f() -> i64 { 1.5 }
+fn f() -> i64 { return; }
+fn f() -> i64 { return 1.5; }
+fn f() -> i64 { if K == 2 { return 1; } }
+fn f() -> i64 { loop { } }
+fn f() -> i64 { loop { break; } }
+fn f() { 5 }
+fn f() -> ! { }
+fn f() -> ! { stop() }
+fn f() -> ! { return; }
+fn f<T>() -> T { 5 } fn g() -> u8 { f::<u8>() } fn h() -> f32 { f::<f32>() }
+fn f<T>(x: T) -> T { let y: T = 5; x + y } fn g() { f(1u8); f(true); }
+fn f<T>(x: T) { let y: i64 = x; } fn g<T>(x: T) { f(x); } fn h() { g(1); g(1.5); }
+fn f<T>(x: T) { print(nothing); }
+fn f<T>(x: Nothing) { }
+fn f<T>(x: T) { let y: Nothing = x; y::<T>(x); nothing(x); }
+fn f<T>(x: T) { match x { LIMIT => 1, _ => 2 }; }
+fn f<T>(x: T) { let () = x; } fn g<T>(x: T) { let y = f(x); } fn h() { f(()); g(1); }
+fn f<T>(x: Option<T>) { f(Some(x)); } fn g() { f(Some(1)); }
+fn f<T>(n: i64, x: T) { if n > 0 { f(n - 1, x); } } fn g() { f(1, 1); f(1, 1u8); f(1, "a"); }
+fn f<T, U>(x: T, g: fn(T) -> U, y: U) -> bool { g(x) == y } fn g() { f(1, more, 2); f(1, more, 2.5); f("a", length, 1); f(1, id, 1); }
+inline fn f(x: Nothing) { }
+inline fn f(x: i64) -> u8 { x }
+inline fn f(g: fn(i64) -> i64, h: fn([u8]) -> i64) -> i64 { let k = g; h("a") + g(1) + h(1) }
+inline fn f(g: fn([u8]) -> i64) -> i64 { apply(g, "a") + length(g) }
+inline fn f<T>(x: T) -> T { if K == 2 { return x; } defer { print(1); } x } fn g() -> i64 { let y: u8 = f(1); f(2) + f(y) }
+inline fn f<T>(x: T) -> i64 { x } fn g() { f(1); f(1u8); }
+inline fn f(x: i64) -> ! { exit(1) } fn g() -> i64 { f(1) } inline fn h() -> ! { }
+inline fn f(x: i64) { let mut y = x; y += 1; let p = &y; p[0] = 2; } fn g() { f(1); let z = f(2); }
+fn f(g: fn([u8]) -> i64) -> i64 { g("a") + g(1) }
+fn f(g: fn([u8]) -> i64) -> i64 { let h = g; 1 } fn h() { f(length); }
+fn f(g: fn([u8]) -> i64, n: i64) -> i64 { if n == 0 { 0 } else { f(g, n - 1) } } fn h() { f(length, 3); f(more, 3); }
+fn f(x: Format) { let y = x; }
+fn f(x: Format) { print(x); print("{} {}", x, 1); print("{:5}", x); }
+fn f(x: Format) { print(x, 1); }
+fn f(x: Format) { log(1, x); log(1, "{}", x); id(x); }
+fn f(x: Format) { f(x, 1); }
+fn f(mut a: [i64; 3], b: [i64; 3], i: i64) { a[i] = 1; b[i] = 2; }
+fn f(a: P, mut b: P) { b.x = 1; let p = &a; a.x = 1; }
+fn f() -> Option<i64> { let x = None?; let y = risky(1)?; Some(y) }
+fn f() -> Option<i64> { let x: Option<u8> = None; let y = x?; Some(y as i64) }
+fn f() -> Result<u8, i32> { let y = risky(1)?; Ok(1) }
+fn f() -> Result<u8, [u8]> { defer { print(1); } let y = risky(1)?; if y == 2 { return Err("a"); } Ok(1) }
+fn f() -> Result<u8, [u8]> { let y = risky(1)?; Ok(y) }
+fn f() -> (i64) { 1 }
+fn f(x: i64, x: f64) -> i64 { x }
+fn f(s: *H) { let x = s[0]; }
+fn f(s: H) { }
+fn f(v: *Vec<i64>) { v.push(1); v[0].push(1); v[0][0] = 1; let s: [i64] = v[..]; }
+fn f(v: Vec<i64>) { v.push(1); }
+fn f() { let x: i64 = { return; }; } fn g() { { let y = 1; } print(y); }
+fn f(e: *E) { match e { E::C { p, q } => { p.x = 1; } _ => { } } match e { E::C { p: mut p, q } => { p.x = 1; f(&p); f(q); } _ => { } } }
+fn f(e: E) -> i64 { match e { E::B(x) if x > 1 => x, _ => 0 } }
+fn f(e: E) -> i64 { match e { E::B(mut x) => { x += 1; x } _ => 0 } }
+inline fn again(x: i64) -> i64 { again(x) }
+inline fn again(x: i64) -> i64 { other(x) } inline fn other(x: i64) -> i64 { again(x) } fn g() { other(1); }
+enum One { X(i64) } fn main() { let y = if let One::X(a) = One::X(1) { a } else { 2 }; print(y); }
+enum One { X(i64) } fn main() { let One::X(a) = One::X(1) else { return; }; match One::X(1) { One::X(b) => b }; }
+enum Option { A } fn main() { let mut v: Vec<i64> = Vec::new(); v.pop(); }
+enum Vec { A } fn main() { let v = Vec::new(); let w = Vec::A; }
+enum Vec<T> { A(T) } fn main() { let w = Vec::A(1); }
+struct Vec<T> { a: T } fn main() { let w = Vec { a: 1 }; let v: Vec<u8> = Vec::new(); }
+fn main(x: i64) { }
+fn main() -> i32 { 1 }
+fn main() -> i64 { }
+fn main() -> i64 { defer { print(1); } for i in 0..5 { defer { print(i); } if i == 2 { continue; } if i == 3 { return i; } } 1 }
+fn first<T>(x: [T], y: T) -> T { y } fn main() { first("a", 1u8); }
+fn first<T>(x: [T], y: T) -> T { y } fn main() { first::<u8>("a", 1); let n = 5; first([1u8][..], n); let k: i64 = n; }
+type V = f32x4; type T = i64; fn main() { let v = V(1.0, 2.0, 3.0, 4.0); let t = T(1); }
+struct S { f: fn(i64) -> i32, g: fn([u8]) -> i64 } fn main() { let s = S { .. }; s.f(1); let x: i64 = s.f(1.5); }
+struct S { f: fn(i64) -> i32, g: fn([u8]) -> i64 } fn main() { let s = S { .. }; s.g("a"); }
+struct S { a: Vec<i64>, b: *S } fn main() { let mut s = S { .. }; s.a.push(1); s.b.b.a.push(1.5); let t = s; t.a.push(1); }
+struct A { x: [i64; 2] } fn main() { let a = A { x: [1, 2] }; let i = 0; a.x[i]; let p = &a.x; p[0][i] = 5; for x in a.x { } a.x[..]; A { x: [1, 2] }.x[i]; }
+fn f<T>(x: T, n: i64) { f(&x, n - 1); } fn main() { f(1, 1); }
+fn all<T>(x: [T]) -> i64 { x.len } fn main() { all("a"[..1]); all("a"); }
+let f: fn([u8]) -> i64 = null; apply(f, "abc");
+let f: fn([u8]) -> i64 = null; f("abc");
+struct Two<T> { a: Option<T>, b: T, c: [T; 2] } fn main() { let t = Two { a: None, b: 1, c: [2, 3] }; let u = Two { a: Some(1u8), b: 1, .. }; let v = Two { a: None, b: 300, c: [1u8, 2] }; }
+struct Two<T> { a: Option<T>, b: T } fn main() { let t = Two { a: None, b: 1.5 }; let n = 5; let u = Two { b: n, a: Some(1u8) }; let k: i64 = n; }
+struct Two<A, B> { a: A, b: B, c: Option<B> } fn main() { let t = Two { a: 1, c: None, b: 'a' }; let u = Two { a: null, b: 1, c: None }; }
+match E::A { E::A | E::B(_) | E::C { .. } => 1, E::D(0..=255, 1..=255) => 2 };
+match E::A { E::A | E::B(_) | E::C { .. } => 1, E::D(0..=254, _) => 2 };
+match E::A { E::A | E::B(-5..=0x7FFFFFFFFFFFFFFF) | E::C { .. } | E::D(_, _) => 1 };
+match E::A { E::A | E::B(0) | E::D(_, _) => 1, E::C { p, q: E::B(1) } | E::C { p, q: E::D(1, 1) } => 2 };
+match E::A { E::D(1, 2) | E::D(2, 2) | E::D(3, 1) => 1, E::A | E::B(_) | E::C { .. } => 2 };
+match E::A { E::D(1 | 2, 1 | 2) => 1, E::D(3 | 1, 5) => 2, E::A | E::B(_) | E::C { .. } => 3 };
+enum L { A, B, C } enum M { X(L, L, L), Y } fn main() { match M::Y { M::X(L::A, _, L::A) => 1, M::X(L::B, _, L::A) => 2, M::X(_, L::A, L::B) => 3, M::Y => 4 }; }
+enum L { A, B, C } enum M { X(L, L, L), Y } fn main() { match M::Y { M::X(L::A | L::B, L::A | L::B, L::A) => 1, M::X(L::C | L::A, L::B, L::B | L::C) => 2, M::Y => 4 }; }
+enum L { A, B, C } enum M { X(*L, *L), Y(*M, L) } fn f(m: *M) { match m { M::X(L::A, L::B) | M::X(L::B, L::A) => 1, M::X(L::C, _) => 2, M::Y(M::X(L::A, L::A), _) => 3, M::Y(_, L::B) => 4 }; } fn main() { }
+enum L { A, B, C } enum M { X(L, L), Y(i64, L), Z([u8], L) } fn f(m: M) { match m { M::X(L::A, L::B) | M::X(L::B, L::A) | M::Y(1, L::A) | M::Y(2, L::A) => 1, M::Z("a" | "b", L::A | L::B) => 2 }; } fn main() { }
+enum L { A(i8), B(u32), C(i32) } fn f(m: L) { match m { L::A(-128..=0) => 1, L::B(0..=0xFFFFFFFF) => 2, L::C(-5) => 3 }; } fn main() { }
+enum L { A(i8), B(u32), C(u64) } fn f(m: L) { match m { L::A(-128..=-1 | 1..=127) => 1, L::B(0..5 | 7..=9) => 2, L::C(0..=5 | 0xFFFFFFFFFFFFFFFF) => 3 }; } fn main() { }
+enum L { A(u64) } fn f(m: L) { match m { L::A(0..=0xFFFFFFFFFFFFFFFE) => 1 }; } fn main() { }
+enum L { A(bool, bool), B } fn f(m: L) { match m { L::A(true, false) | L::A(false, true) => 1, L::B => 2 }; } fn main() { }
+enum L { A(Option<i64>, u8), B(u8, Option<i64>) } fn f(m: L) -> i64 { match m { L::A(Some(x), 1) | L::B(1, Some(x)) => x, L::A(None, mut y) | L::B(mut y, None) => { y = 2; 1 } _ => 0 } } fn main() { }
+enum L { A(i64, i64), B(i64, i64) } fn f(m: L) -> i64 { match m { L::A(x, 1) | L::A(1, x) | L::B(x, 2) | L::B(2, x) => x, L::A(x, y) | L::B(y, x) => x - y } } fn main() { }
+enum L { A(i64, Option<i64>), B } fn f(m: L) { match m { L::A(x, Some(x) | Some(x)) => 1, _ => 2 }; } fn main() { }
+enum L { A(i64, Option<i64>), B } fn f(m: L) -> i64 { match m { L::A(y, Some(x) | Some(x)) => x + y, _ => 2 } } fn main() { }
+enum L { A(Result<i64, i64>, Result<i64, i64>), B } fn f(m: L) -> i64 { match m { L::A(Ok(x) | Err(x), Ok(y) | Err(y)) => x + y, _ => 2 } } fn main() { }
+let r = if K == 2 { Ok(1) } else { Err(2) }; match r { Ok(x) | Err(x) => { let y: u8 = x; } };
+let r = if K == 2 { Some(1) } else { None }; match r { Some(x) | Some(x) => { let y: u8 = x; } None => { } };
+let r = if K == 2 { Some(Some(1)) } else { None }; match r { Some(Some(x)) | Some(Some(x)) => { let y: u8 = x; } _ => { } };
+match 5u8 { 0..=255 => 1 };
+match 5u8 { 1..=255 => 1 };
+match 5i8 { -128..=127 => 1 };
+match 5i8 { -128..=126 => 1 };
+match 5i32 { -2147483648..=2147483647 => 1 };
+match 5u32 { 0..=0xFFFFFFFF => 1 };
+match 5u64 { 0..=0xFFFFFFFFFFFFFFFF => 1 };
+match 5 { -0x7FFFFFFFFFFFFFFF..=0x7FFFFFFFFFFFFFFF => 1 };
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: 1, b: 2.5 }; }
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: 2.5, b: 1 }; }
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: 1, b: 'a' }; let u = T2 { a: null, b: "a" }; let v = T2 { a: None, b: Some(1u8) }; }
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: None, b: None }; }
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: null, b: null }; }
+struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: [1, 2], b: [1u8, 2] }; }
+struct T2<T> { a: Option<T>, b: Option<T> } fn main() { let t = T2 { a: Some(1), b: Some(2.5) }; let u = T2 { a: None, b: Some("a") }; }
+struct T2<T> { a: Vec<T>, b: T } fn main() { let t = T2 { a: Vec::new(), b: 1 }; let u = T2 { b: 1.5, a: Vec::new() }; let v = T2 { a: Vec::new(), b: null }; }
+struct T2<A, B> { a: Option<A>, b: Option<B>, c: fn(A) -> B } extern fn g(x: i32) -> u8 { 1 } fn main() { let t = T2 { a: Some(1), b: Some(2), c: g }; let u = T2 { a: None, b: None, c: g }; let y: i32 = u.b; }
+enum D { X(i8) } fn main() { match D::X(1) { D::X(-128..=127) => 1 }; }
+enum D { X(u8) } fn main() { match D::X(1) { D::X(0..=255) => 1 }; }
+enum D { X(i32) } fn main() { match D::X(1) { D::X(-2147483648..=2147483647) => 1 }; }
+enum D { X(u32) } fn main() { match D::X(1) { D::X(0..=0xFFFFFFFF) => 1 }; }
+fn mk<T>(x: T, y: T) -> Result<T, T> { if K == 2 { Ok(x) } else { Err(y) } } fn main() { match mk(1, 2) { Ok(x) | Err(x) => { let y: u8 = x; } } let r = mk(3, 4); match r { Ok(x) | Err(x) => { let y: u8 = x; } } } const K = 2;
+fn mk<T, U>(x: T, y: U) -> Result<T, U> { if K == 2 { Ok(x) } else { Err(y) } } fn main() { match mk(1, 2) { Ok(x) | Err(x) => { let y: u8 = x; } } } const K = 2;
+fn mk<T, U>(x: T, y: U) -> Result<T, U> { if K == 2 { Ok(x) } else { Err(y) } } fn main() { let r = mk(1, 2); let Ok(x) | Err(x) = r; let y: i64 = x; match r { Ok(z) | Err(z) => { let y: i64 = z; } } } const K = 2;
+fn mk<T, U>(x: T, y: U) -> Result<T, U> { if K == 2 { Ok(x) } else { Err(y) } } fn main() { let r = mk(1, 2); match r { Ok(z) => { let y: u8 = z; } Err(z) => { let y: u16 = z; } } let q: Result<u8, u8> = r; } const K = 2;
+enum W<T> { A(T), B(T), C(T, T) } fn main() { let r = W::A(1); match r { W::A(x) | W::B(x) => { let y: u8 = x; } _ => { } } }
+enum W<T> { A(T), B(T), C(T, T) } fn main() { match W::A(1) { W::A(x) | W::B(x) | W::C(x, _) => { let y: u8 = x; } } }
+enum W<T> { A(T), B(T), C(T, T) } fn main() { let W::A(x) | W::B(x) | W::C(_, x) = W::A(1) else { return; }; let y: u16 = x; }
+enum W<T, U> { A(T, U), B(U, T) } fn main() { let r = W::A(1, 2); match r { W::A(x, _) | W::B(x, _) => { let y: u8 = x; } } }
+enum W<T, U> { A(T, U), B(U, T) } fn main() { let r = W::A(1, 2); match r { W::A(x, z) | W::B(z, x) => { let y: u8 = x; let w: u16 = z; } } }
+enum W<T, U> { A(T, U), B(U, T) } fn main() { let r = W::A(1, 2); let q: W<u8, u16> = r; let s: W<u8, u8> = r; }
+enum W<T, U> { A(T, U), B(U, T) } fn main() { let r = W::A(1, 2.5); let q: W<u8, f32> = r; let r2 = W::A(1, 'a'); let q2: W<u8, u8> = r2; let q3: W<u8, i64> = r2; }
+enum W<T, U> { A(T, U), B(U, T) } fn main() { let r = W::A(more, 1); let r2 = W::A(1, true); let q: W<u8, i64> = r2; }
+fn id<T>(x: [T; 2]) -> T { x[0] } fn main() { let y: u8 = id([5u8; 2]); id([nothing; 2]); }
+fn id<T>(x: [T; 2], y: T) -> T { x[0] } fn main() { id([5u8; 2], 1); id([1u8, 2], 1); id([1; 2], 1u8); id([[1u8; 2]; 2], [1; 2]); }
+fn id<T>(x: T, y: T) -> T { x } fn main() { let b = 1u8; id(1, [b; 2]); id([1; 2], [b; 2]); id(None, [b; 2]); id({ let c = 1; [c; 2] }, [b; 2]); }
+fn id<T>(x: T, y: T) -> T { x } fn main() { let b = 1u8; id(1, min(b, 2)); id(1, min(2, b)); id(1, max(2, 3)); id(min(1, 2), b); id(1.5, abs(2.5f32)); id(1, abs(-3i32)); }
+inline fn mem(p: *u8, n: i64) -> [u8] { p[0..n] } fn main() { let mut b = [0u8; 9]; format(mem, &b[0], "a {}", 1); let s: i64 = format(mem, &b[0], "a"); }
+inline fn mem(p: *u8, n: i64) -> [u8] { let x: i32 = n; p[0..n] } fn main() { let mut b = [0u8; 9]; format(mem, &b[0], "a {}", 1); }
+fn main() { defer { print(1); } let x = 5; if x == 5 { return; } print(y); } fn g() { defer { print(2); } loop { } }
+fn g() { defer { print(2); } loop { } } fn main() { print(1); return; } fn h() -> i64 { 1 }
+fn g(e: Option<i64>) -> i64 { let Some(x) = e else { loop { } }; let Some(y) = e else { return stop(); }; x + y } fn stop() -> ! { loop { } } fn main() { }
+let K = 5; match K { 1 => 2, _ => 3 };
+let K = 5; let 5 = K else { return; };
+let K = 5; match K { K => 2, _ => 3 };
+fn f<T>(x: Option<T>) { let Some(y) = x else { nothing; return; }; } fn main() { }
+fn f<T>(x: Option<T>) { let Some(y) = nothing else { return; }; } fn main() { }
+fn f<T>(x: Option<T>) { match x { NOTHING => 1, _ => 2 }; } fn main() { }
+fn f<T>(x: Option<T>) { match x { Nothing => 1, _ => 2 }; } fn main() { }
+fn f<T>(x: Option<T>) { match x { Some(NOTHING) => 1, Some(y) => y, z => z }; print(A1); } fn main() { }
+enum L { A([u8]), B } fn f(m: L) { match m { L::A("a" | "b") => 1, L::A(x) => x.len, L::B => 2 }; match m { L::A("a") => 1, L::B => 2 }; } fn main() { }
+fn id<T>(x: T, y: T) -> T { x } fn main() { let mut b = [0u8; 9]; id(1, format(&b[0], 9, "a")); id("a", format(mem, &b[0], "a")); id(1, format(mem, &b[0], "a")); } fn mem(p: *u8, n: i64) -> [u8] { p[0..n] }
+let p = &fixed[0]; null == null; null < p; p != null; null == 1;
+print("{:05}", 1); print("{:0}", 1); print("{:05}", "a"); print("{:05.1}", 1.5); print("{:x5}", 1); print("{:05x}", 1);
+inline fn alike<T>(x: T, y: T) -> bool { x == y } fn outer() { alike("a", "b"); } fn main() { }

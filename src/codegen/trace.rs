@@ -62,3 +62,16 @@ pub(super) fn declared(prog: &Program, types: &Types, fns: &HashMap<String, FnIn
         line(&format!("static {} {} {}", s.name, types.show(&statics[&s.name].ty), statics[&s.name].mutable as u8));
     }
 }
+
+// Before each time that a function is lowered. Then comes the type of each expression in it (see `FnCx::expr`).
+pub(super) fn body(types: &Types, f: &FnInfo, check_only: bool) {
+    let ty = Ty::FnPtr(f.params.clone(), Box::new(f.ret.clone()));
+    line(&format!("body {} {} {}", f.name, types.show(&ty), check_only as u8));
+}
+
+// the functions that were made of others, for types or for functions given to them
+pub(super) fn made(all: &[&FnInfo]) {
+    for f in all {
+        line(&format!("made {} {}{}", f.name, f.by_name as u8, f.used));
+    }
+}

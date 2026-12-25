@@ -3,9 +3,13 @@
 // The functions have the same names and order; the rules are told there. types.k has the types and constants.
 use "lexer.k";
 use "ast.k";
-use "parser.k";
+use "lists.k";
 use "types.k";
 use "walk.k";
+use "later.k";
+use "generic.k";
+use "body.k";
+use "unused.k";
 use "../examples/arena.k";
 use "../examples/names.k" as map;
 
@@ -32,6 +36,24 @@ struct Check {
     fns: map::Map<*Func>,
     statics: map::Map<Static>,
     log: *Vec<u8>,              // what is found, as text (see typed.k), or null
+
+    made: [*Func],              // of functions with types as parameters, or with functions given to them
+
+    // the function that is being checked (body.k)
+    later: Later,
+    used: [u8],                 // `Func.used` of it
+    expanded: [*FnDef],         // the inline fns that are expanded in it
+    inside: [Inlined],          // those being expanded right now
+    def: *FnDef,                // it, or the inline fn being expanded; so are the next ones
+    type_args: [TypeArg],
+    ret: *Ty,
+    uses: [MemUse],             // locals that need memory
+    locals: *Local,             // the last one
+    loops: [Loop],
+    defers: [*Deferred],
+    as_arg: bool,               // the expression that comes now is an argument, a slice of an array that has no name
+    term: bool,                 // the code here does not go on (after return, break, ..)
+    last_id: i64,
 }
 
 fn halt<T>(c: *Check, pos: Pos, why: Format) -> Result<T, Fault> { fail(pos, format(room, c.a, why)) }
@@ -197,7 +219,7 @@ fn define_statics(c: *Check) -> Result<(), Fault> {
     Ok(())
 }
 
-fn elements<T>(c: *Check, pos: Pos, want: u32, got: i64) -> Result<T, Fault> { halt(c, pos, "expected {} elements, found {}", want, got) }
+fn wrong_count<T>(c: *Check, pos: Pos, want: u32, got: i64) -> Result<T, Fault> { halt(c, pos, "expected {} elements, found {}", want, got) }
 
 // the constant `e`, which must have this type
 fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
@@ -224,13 +246,13 @@ fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
     if is_int(ty) || is_float(ty) || ty == t.bool || is_plain(ty) { constant(t, e, ty)?; return Ok(()); }
     if let Kind::Array(elem, n) = ty.kind {
         if let ExprKind::ArrayLit(all) = e.kind {
-            if all.len != n as i64 { return elements(c, e.pos, n, all.len); }
+            if all.len != n as i64 { return wrong_count(c, e.pos, n, all.len); }
             for x in all { static_value(c, x, elem)?; }
             return Ok(());
         }
         if let ExprKind::ArrayRepeat(x, m) = e.kind {
             let m = array_len(t, m, none())?;
-            if m != n { return elements(c, e.pos, n, m as i64); }
+            if m != n { return wrong_count(c, e.pos, n, m as i64); }
             return static_value(c, x, elem);
         }
     }
@@ -312,6 +334,78 @@ fn check(c: *Check) -> Result<(), Fault> {
     for x in c.p.consts { if fn_named(c, x.name) != null { return halt(c, x.pos, "`{}` defined twice", x.name); } }
     define_statics(c)?;
     if c.log != null { log_layouts(c, 0, 0); log_declared(c); c.log.append("functions\n"); }
+    let structs = c.t.structs.len;
+    let enums = c.t.enums.len;
+    check_fns(c)?;
+    if c.log != null {
+        for m in c.made { c.log.format("made {} {}{}\n", m.name, m.by_name, m.used); }
+        log_layouts(c, structs, enums);
+    }
+    Ok(())
+}
+
+// the bodies of all functions
+fn check_fns(c: *Check) -> Result<(), Fault> {
+    let main = fn_named(c, "main");
+    if main == null { return fail(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"); }
+    if main.def == null { return fail(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"); }
+    if main.params.len > 0 || main.ret != c.t.unit && main.ret != c.t.i64 { return fail(main.def.pos, "main must be `fn main()` or `fn main() -> i64`"); }
+
+    // First those that are written, `inline` ones last; they and the ones made for them add to `made`. The last are
+    // those that need functions by name, if nothing was made of them.
+    let mut order: [*Func] = none();
+    for f in c.p.fns { if !f.inlined { add(c.a, &order, fn_named(c, f.name)); } }
+    for f in c.p.fns { if f.inlined { add(c.a, &order, fn_named(c, f.name)); } }
+    let mut by_name: [*Func] = none();
+    let mut first = 0;          // of `order`, `made` and `by_name`: how many are done
+    let mut done = 0;
+    let mut asked = 0;
+    loop {
+        let mut check_only = false;
+        let mut f: *Func = null;
+        if first < order.len { f = order[first]; first += 1; } else if done < c.made.len {
+            f = c.made[done];
+            done += 1;
+            if f.def.inlined { continue; }
+        } else if asked < by_name.len {
+            f = by_name[asked];
+            asked += 1;
+            let mut there = false;
+            for m in c.made { if m.def == f.def && m.given.len > 0 && same_args(m.type_args, f.type_args) { there = true; } }
+            if there { continue; }
+            check_only = true;
+        } else { break; }
+        if f.open { continue; }
+        if f.by_name && !check_only { add(c.a, &by_name, f); continue; }
+        if f.def.inlined && f.expanded { continue; }
+        // once, or again with the types that were found for its numbers (see later.k)
+        c.later = Later { .. };
+        let made_before = c.made.len;
+        loop {
+            if c.log != null { c.log.format("body {} {} {}\n", f.name, show(c, fn_of_ty(c.t, f.params, f.ret)), check_only || f.def.inlined); }
+            let result = function(c, f);
+            if c.later.found.len == 0 {
+                if let Err(e) = result {
+                    let mut e = e;
+                    explain(c, &e);
+                    return fail(e.pos, format(room, c.a, "{}{}", e.why, f.used));
+                }
+                break;
+            }
+            again(c);
+            c.made = c.made[..made_before];
+        }
+        for d in c.expanded { let f = fn_named(c, d.name); f.expanded = true; }
+    }
+
+    // of a function with types as parameters that nothing uses, only the names are checked
+    for mut f in c.p.fns {
+        if f.types.len == 0 { continue; }
+        let mut there = false;
+        for m in c.made { if m.def == &f { there = true; } }
+        if there { continue; }
+        if let Some(x) = unknown_in(c.a, c.p, &f) { return halt(c, x.pos, "unknown name `{}`", x.name); }
+    }
     Ok(())
 }
 

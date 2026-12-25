@@ -1,6 +1,7 @@
 // Reads the files that a program uses, in koto: what `load_uses` in src/main.rs does.
 use "lexer.k";
 use "ast.k";
+use "lists.k";
 use "parser.k";
 use "names.k";
 use "../examples/arena.k";
