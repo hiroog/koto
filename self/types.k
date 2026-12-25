@@ -260,7 +260,7 @@ fn has_inside(x: *Type, p: [u8]) -> bool {
         Type::Named(..) | Type::Never | Type::Unit => false,
     }
 }
-fn is_or_has(x: *Type, p: [u8]) -> bool { if let Type::Named(n, _) = x { if n == p { return true; } } has_inside(x, p) }
+fn is_or_has(x: *Type, p: [u8]) -> bool { if let Type::Named(n, _) = x && n == p { return true; } has_inside(x, p) }
 
 fn check_count(t: *Types, g: *Generic, given: i64, pos: Pos) -> Result<(), Fault> {
     if given == params_of(g).len { return Ok(()); }
@@ -314,9 +314,7 @@ fn add_enum(t: *Types, e: EnumTag) -> *Ty {
 
 // `Option<T>`, which `v.pop()` gives
 fn option_of(t: *Types, x: *Ty, pos: Pos) -> Result<*Ty, Fault> {
-    if let Named::Generic(g) = named(t, "Option") {
-        if g.ours { return instance(t, g, keep(t.a, [x][..]), pos); }
-    }
+    if let Named::Generic(g) = named(t, "Option") && g.ours { return instance(t, g, keep(t.a, [x][..]), pos); }
     fail(pos, "`pop` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that")
 }
 
@@ -404,9 +402,7 @@ fn resolve_ty(t: *Types, x: *Type) -> Result<*Ty, Fault> { resolve_in(t, x, none
 // the same, where these types stand for the parameters
 fn resolve_in(t: *Types, x: *Type, args: [TypeArg]) -> Result<*Ty, Fault> {
     let ty = resolve_any(t, x, args)?;
-    if let Kind::Struct(s) = ty.kind {
-        if s.def.opaque { if let Type::Named(n, pos) = x { return wrong(t, pos, "only the name of `{}` is known (`struct {};`): it can only be used as `*{}`", n, n, n); } }
-    }
+    if let Kind::Struct(s) = ty.kind && s.def.opaque && let Type::Named(n, pos) = x { return wrong(t, pos, "only the name of `{}` is known (`struct {};`): it can only be used as `*{}`", n, n, n); }
     Ok(ty)
 }
 
@@ -558,7 +554,7 @@ fn eval_const(t: *Types, s: *ConstState, all: *map::Map<ConstState>, laid_out: b
     walk_expr(d.value, &found, const_names);
     let mut ready = laid_out || !found.sizes;
     for n in found.names {
-        if let Some(x) = map::get(all, n) { if !eval_const(t, x, all, laid_out)? { ready = false; } }
+        if let Some(x) = map::get(all, n) && !eval_const(t, x, all, laid_out)? { ready = false; }
     }
     s.busy = false;
     if !ready { return Ok(false); }
@@ -589,11 +585,9 @@ fn constant(t: *Types, e: *Expr, want: *Ty) -> Result<Const, Fault> {
 // the N of `[T; N]`: any integer type
 fn array_len(t: *Types, e: *Expr, args: [TypeArg]) -> Result<u32, Fault> {
     let v = const_expr(t, e, null, args)?;
-    if let Const::Int(n) = v.v {
-        if is_int(v.ty) {
-            if n >= 1 && n <= 1 << 24 { return Ok(n as u32); }
-            return wrong(t, e.pos, "array length must be from 1 to 16777216, found {}", n);
-        }
+    if let Const::Int(n) = v.v && is_int(v.ty) {
+        if n >= 1 && n <= 1 << 24 { return Ok(n as u32); }
+        return wrong(t, e.pos, "array length must be from 1 to 16777216, found {}", n);
     }
     wrong(t, e.pos, "array length must be an integer, found `{}`", type_name(t, v.ty))
 }
@@ -648,13 +642,11 @@ fn const_expr(t: *Types, e: *Expr, exp: *Ty, args: [TypeArg]) -> Result<Known, F
             known(ty, Const::Int(wrap(bytes_of(x) as i64, ty)))
         }
         ExprKind::Variant(x) => {
-            if let Which::Known(ty, k) = variant_named(t, x.ty, x.name, null, e.pos)? {
-                if let Kind::Enum(tag) = ty.kind { if tag.plain && x.form == Form::Unit { return known(ty, Const::Int(tag.variants[k].number)); } }
-            }
+            if let Which::Known(ty, k) = variant_named(t, x.ty, x.name, null, e.pos)? && let Kind::Enum(tag) = ty.kind && tag.plain && x.form == Form::Unit { return known(ty, Const::Int(tag.variants[k].number)); }
             fail(e.pos, "a constant can only be an enum without values")
         }
         ExprKind::Unary(op, x) => {
-            if op == UnOp::Neg { if let ExprKind::Int(v, suffix, Digits::Decimal) = x.kind { return known_int(t, -v, suffix, Digits::Decimal, exp, e.pos); } }
+            if op == UnOp::Neg && let ExprKind::Int(v, suffix, Digits::Decimal) = x.kind { return known_int(t, -v, suffix, Digits::Decimal, exp, e.pos); }
             let v = const_expr(t, x, exp, args)?;
             if !is_plain(v.ty) {
                 match v.v {
@@ -669,7 +661,7 @@ fn const_expr(t: *Types, e: *Expr, exp: *Ty, args: [TypeArg]) -> Result<Known, F
             let ty = resolve_in(t, to, args)?;
             let v = const_expr(t, x, null, args)?;
             let mut from = v.ty;
-            if let Kind::Enum(tag) = from.kind { if is_int(ty) { from = tag.tag; } }       // its number
+            if let Kind::Enum(tag) = from.kind && is_int(ty) { from = tag.tag; }       // its number
             if from == ty { return known(ty, v.v); }
             match v.v {
                 Const::Int(n) => {
@@ -1012,7 +1004,7 @@ fn number_variants(t: *Types, d: *EnumDef, e: *EnumTag) -> Result<(), Fault> {
     let mut want: *Ty = null;
     if let Some(x) = d.tag {
         want = resolve_ty(t, x)?;
-        if !is_int(want) { if let Type::Named(_, pos) = x { return wrong(t, pos, "the tag of an enum is an integer, found `{}`", type_name(t, want)); } }
+        if !is_int(want) && let Type::Named(_, pos) = x { return wrong(t, pos, "the tag of an enum is an integer, found `{}`", type_name(t, want)); }
     }
     if d.variants.len == 0 { return wrong(t, d.pos, "enum `{}` has no variants", d.name); }
     let all = room::<Numbered>(t.a, d.variants.len);
@@ -1137,7 +1129,7 @@ fn build_types(t: *Types, p: *Program) -> Result<(), Fault> {
         map::get_or_add(&all, c.name, ConstState { def: &c, busy: false });
     }
     for mut c in all.all { eval_const(t, &c.value, &all, false)?; }
-    for d in p.structs { if d.params.len == 0 { if let Named::Struct(s) = named(t, d.name) { lay_out(t, s.ty)?; } } }
+    for d in p.structs { if d.params.len == 0 && let Named::Struct(s) = named(t, d.name) { lay_out(t, s.ty)?; } }
     for e in plain { lay_out(t, e.ty)?; }
     lay_out_pending(t)?;
     t.laid_out = true;

@@ -223,7 +223,7 @@ fn escape(a: *Arena, s: [u8], i: *i64, pos: Pos) -> Result<u8, Fault> {
             let high = if first == '+' { Some(0) } else { hex_digit(first) };
             let low = hex_digit(byte(s, i[0] + 1));
             i[0] += 2;
-            if let Some(h) = high { if let Some(d) = low { return Ok(h << 4 | d); } }
+            if let Some(h) = high && let Some(d) = low { return Ok(h << 4 | d); }
             return fail(pos, "bad \\x escape (need two hex digits)");
         }
         _ => return fail(pos, format(room, a, "unknown escape `\\{}`", shown(a, c))),

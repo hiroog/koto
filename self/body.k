@@ -71,11 +71,11 @@ fn hint_for(want: *Ty, got: *Ty) -> [u8] {
             Kind::Array(g, _) => if g == w { return " (`x[..]` is a slice of the whole array `x`)"; },
             Kind::Ptr(g) => if g == w { return " (`p[0..n]` is a slice of `n` elements)"; },
             Kind::List(g) => if g == w { return " (`v[..]` is a slice of the elements of a `Vec`)"; },
-            Kind::Slice(g) => if let Kind::List(x) = g.kind { if x == w { return " (of a pointer to a `Vec`, `v[0][a..b]` is a slice of the elements)"; } },
+            Kind::Slice(g) => if let Kind::List(x) = g.kind && x == w { return " (of a pointer to a `Vec`, `v[0][a..b]` is a slice of the elements)"; },
             _ => {}
         }
     }
-    if let Kind::Ptr(w) = want.kind { if let Kind::Slice(g) = got.kind { if g == w { return " (`s.ptr` is the pointer in a slice `s`)"; } } }
+    if let Kind::Ptr(w) = want.kind && let Kind::Slice(g) = got.kind && g == w { return " (`s.ptr` is the pointer in a slice `s`)"; }
     if ours(got) { if of_ty(got).list[0] == want { return " (get the value out with `?`, `let .. else` or `match`)"; } }
     ""
 }
@@ -203,7 +203,7 @@ fn function(c: *Check, f: *Func) -> Result<(), Fault> {
         if i < f.given.len { if f.given[i] != null { add_local(c, known_local(c, p.name, ty, f.given[i])); continue; } }
         let l = bind(c, p.name, ty, p.mutable);
         // only the types are checked here: any function of this type
-        if let Kind::FnPtr(ps, r) = ty.kind { if def.inlined || f.by_name && only_by_name(ty) { l.func = keep_one(c.a, Func { name: p.name, params: ps, ret: r, .. }); } }
+        if let Kind::FnPtr(ps, r) = ty.kind && (def.inlined || f.by_name && only_by_name(ty)) { l.func = keep_one(c.a, Func { name: p.name, params: ps, ret: r, .. }); }
         add_local(c, l);
     }
     let v = block_to(c, def.body, f.ret, Exit::Return)?;
@@ -278,7 +278,7 @@ fn block_to(c: *Check, b: Block, exp: *Ty, then: Exit) -> Result<*Ty, Fault> {
         stmt(c, s)?;
     }
     let mut v = c.t.unit;
-    if !c.term { if let Some(x) = b.tail { v = expr(c, x, exp)?; } }
+    if !c.term && let Some(x) = b.tail { v = expr(c, x, exp)?; }
     if c.term { v = c.t.never; }
     if c.defers.len > defers { end_deferred(c, defers, v, then)?; }
     c.locals = locals;
@@ -430,7 +430,7 @@ fn for_each(c: *Check, items: [ForItem], body: Block) -> Result<(), Fault> {
             return fail(base.pos, "a pointer does not know how many elements there are: go over a slice of it (`p[0..n]`)");
         }
         if let Some(f) = first {
-            if let Some(n) = f.n { if let Some(m) = e.n { if n != m { return halt(c, base.pos, "this `for` goes over {} elements, but here the length is {}", n, m); } } }
+            if let Some(n) = f.n && let Some(m) = e.n && n != m { return halt(c, base.pos, "this `for` goes over {} elements, but here the length is {}", n, m); }
         } else { first = Some(e); }
         let open = opened(c, o.k, [base][..], e.elem);
         add(c.a, &names, keep_one(c.a, Local { name: it.name, ty: e.elem, mutable: it.mutable, mem: true, element: true, open: open, .. }));
@@ -502,7 +502,7 @@ fn place(c: *Check, e: *Expr) -> Result<Place, Fault> {
             let mut elem = p.ty;
             match p.ty.kind {
                 Kind::Vec(_, n) => {
-                    if let ExprKind::Int(k, _, _) = idx.kind { if k >= 0 && k < n as i64 { return Ok(lane_place(c, p)); } }
+                    if let ExprKind::Int(k, _, _) = idx.kind && k >= 0 && k < n as i64 { return Ok(lane_place(c, p)); }
                     return halt(c, idx.pos, "vector lane index must be a constant 0..{}", n - 1);
                 }
                 Kind::Array(x, n) => return array_index(c, p, x, n, idx),
@@ -574,7 +574,7 @@ fn slice_of(c: *Check, base: *Expr, from: Option<*Expr>, to: Option<*Expr>, exp:
     let as_arg = c.as_arg;
     c.as_arg = false;
     let mut want: *Ty = null;
-    if exp != null { if let Kind::Slice(x) = exp.kind { want = x; } }
+    if exp != null && let Kind::Slice(x) = exp.kind { want = x; }
     let e = elements(c, base, as_arg, want, "only arrays, slices and pointers have slices")?;
     if e.elem == null { return Ok(c.t.never); }
     if e.n == None && !e.len && to == None {
@@ -585,12 +585,12 @@ fn slice_of(c: *Check, base: *Expr, from: Option<*Expr>, to: Option<*Expr>, exp:
     if c.term { return Ok(c.t.never); }
     let b = slice_end(c, to, e.n)?;
     if c.term { return Ok(c.t.never); }
-    if let Some(low) = a.known { if let Some(high) = b.known {
+    if let Some(low) = a.known && let Some(high) = b.known {
         let mut bad = low < 0 || low > high;
         let mut of: [u8] = "";
         if let Some(n) = e.n { if high > n { bad = true; } of = format(room, c.a, " for `[{}; {}]`", show(c, e.elem), n); }
         if bad { return halt(c, pos, "range {}..{} is out of bounds{}", low, high, of); }
-    } }
+    }
     Ok(slice_of_ty(c.t, e.elem))
 }
 
@@ -639,7 +639,7 @@ fn no_hidden_const(c: *Check, e: *Expr) -> Result<(), Fault> {
     let ExprKind::Var(n) = h.found.kind else { return Ok(()); };
     halt(c, h.found.pos, "the variable `{}` hides the constant `{}` here: rename it", n, n)
 }
-fn is_hidden(h: *Hidden, e: *Expr) { if let ExprKind::Var(n) = e.kind { if const_named(h.c.t, n) != null && lookup(h.c, n) != null { h.found = e; } } }
+fn is_hidden(h: *Hidden, e: *Expr) { if let ExprKind::Var(n) = e.kind && const_named(h.c.t, n) != null && lookup(h.c, n) != null { h.found = e; } }
 
 // `a[i]` on an array: a variable index needs it in memory
 fn array_index(c: *Check, p: Place, elem: *Ty, n: u32, idx: *Expr) -> Result<Place, Fault> {
@@ -667,7 +667,7 @@ fn lane_place(c: *Check, p: Place) -> Place {
 fn expr(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
     let mut v = expr_as_written(c, e, exp)?;
     if exp != null {
-        if let Kind::Ptr(w) = exp.kind { if let Kind::Ptr(_) = v.kind { if w == c.t.void { v = exp; } } }
+        if let Kind::Ptr(w) = exp.kind && let Kind::Ptr(_) = v.kind && w == c.t.void { v = exp; }
         if exp != v { v = needed(c, e, v, exp); }
     }
     if c.log != null { c.log.format("{}:{}:{} {}\n", e.pos.file, e.pos.line, e.pos.col, show(c, v)); }
@@ -683,13 +683,11 @@ fn is_untyped(c: *Check, name: [u8]) -> bool {
 
 fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
     let t = c.t;
-    if let ExprKind::Var(n) = e.kind {
-        if is_untyped(c, n) {
-            // like a literal: in all lanes where a vector is wanted
-            let lane = if exp != null { lane_ty(t, exp) } else { null };
-            let k = const_expr(t, e, if lane != null { lane } else { exp }, none())?;
-            return Ok(if lane != null && lane == k.ty { exp } else { k.ty });
-        }
+    if let ExprKind::Var(n) = e.kind && is_untyped(c, n) {
+        // like a literal: in all lanes where a vector is wanted
+        let lane = if exp != null { lane_ty(t, exp) } else { null };
+        let k = const_expr(t, e, if lane != null { lane } else { exp }, none())?;
+        return Ok(if lane != null && lane == k.ty { exp } else { k.ty });
     }
     if is_place(e) {
         let p = place(c, e)?;
@@ -700,7 +698,7 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         ExprKind::Float(_, suffix) => {
             if let Some(s) = suffix { return Ok(num_ty(t, s)); }
             if exp == null { return Ok(t.f64); }
-            if let Kind::Vec(l, _) = exp.kind { if l == Lane::F32 { return Ok(exp); } }
+            if let Kind::Vec(l, _) = exp.kind && l == Lane::F32 { return Ok(exp); }
             Ok(if is_float(exp) { exp } else { t.f64 })
         }
         ExprKind::Str(_) => {
@@ -733,10 +731,10 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         }
         ExprKind::ArrayLit(all) => {
             let mut ty: *Ty = null;
-            if exp != null { if let Kind::Array(x, n) = exp.kind {
+            if exp != null && let Kind::Array(x, n) = exp.kind {
                 if n as i64 != all.len { return wrong_count(c, e.pos, n, all.len); }
                 ty = x;
-            } }
+            }
             // no type from outside: the first element that has one of its own gives it
             if ty == null { for x in all[1..] { if !flexible(c, x) { ty = type_from(c, all[0], x); break; } } }
             for x in all {
@@ -748,7 +746,7 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         }
         ExprKind::ArrayRepeat(x, n) => {
             let mut want: *Ty = null;
-            if exp != null { if let Kind::Array(w, _) = exp.kind { want = w; } }
+            if exp != null && let Kind::Array(w, _) = exp.kind { want = w; }
             let v = expr(c, x, want)?;
             if c.term { return Ok(t.never); }
             if want != null { expect_ty(c, x.pos, want, v, "array element")?; }
@@ -757,7 +755,7 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         }
         ExprKind::Unary(op, x) => {
             // `-128` is one literal (so it fits in i8), not the negation of 128
-            if op == UnOp::Neg { if let ExprKind::Int(v, suffix, digits) = x.kind { if digits == Digits::Decimal { return int_lit(c, -v, suffix, digits, exp, e.pos); } } }
+            if op == UnOp::Neg && let ExprKind::Int(v, suffix, digits) = x.kind && digits == Digits::Decimal { return int_lit(c, -v, suffix, digits, exp, e.pos); }
             let v = expr(c, x, exp)?;
             if c.term { return Ok(t.never); }
             let ok = match v.kind {
@@ -778,7 +776,7 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         ExprKind::StructLit { name, fields, rest } => {
             let mut early = Inferred { .. };        // the values, if they had to tell the types
             match struct_named(t, name, exp) {
-                Which::Known(x, _) => { if let Kind::Struct(s) = x.kind { if !s.def.opaque { early.ty = x; } } }
+                Which::Known(x, _) => { if let Kind::Struct(s) = x.kind && !s.def.opaque { early.ty = x; } }
                 Which::Open(g, _) => { early = infer_struct(c, g, fields, rest, e.pos)?; if early.ty == null { return Ok(t.never); } }
                 Which::No => {}
             }
@@ -841,7 +839,7 @@ fn variant_value(c: *Check, x: *VariantLit, exp: *Ty, pos: Pos) -> Result<*Ty, F
 // what `p[i]` and `p + i` step over must have a size
 fn sized(c: *Check, elem: *Ty, pos: Pos) -> Result<(), Fault> {
     if elem == c.t.void { return fail(pos, "a `*void` has no elements: convert it first (`p as *T`)"); }
-    if let Kind::Struct(s) = elem.kind { if s.def.opaque { return halt(c, pos, "the size of `{}` is not known (`struct {};`)", show(c, elem), show(c, elem)); } }
+    if let Kind::Struct(s) = elem.kind && s.def.opaque { return halt(c, pos, "the size of `{}` is not known (`struct {};`)", show(c, elem), show(c, elem)); }
     Ok(())
 }
 
@@ -850,7 +848,7 @@ fn int_lit(c: *Check, v: i64, suffix: Option<Num>, digits: Digits, exp: *Ty, pos
     let mut whole: *Ty = null;                  // in all lanes of this
     if let Some(s) = suffix { ty = num_ty(c.t, s); } else if exp != null {
         if is_int(exp) { ty = exp; }
-        if let Kind::Vec(l, _) = exp.kind { if l == Lane::I32 { ty = c.t.i32; whole = exp; } }
+        if let Kind::Vec(l, _) = exp.kind && l == Lane::I32 { ty = c.t.i32; whole = exp; }
     }
     if int_literal(v, ty, digits) == None { return halt(c, pos, "{} does not fit in {}", v, show(c, ty)); }
     Ok(if whole != null { whole } else { ty })
@@ -861,7 +859,7 @@ fn if_expr(c: *Check, cond: *Expr, then: Block, els: Option<*Expr>, want: *Ty, p
     if c.term { return Ok(c.t.never); }
     expect_ty(c, cond.pos, c.t.bool, v, "if condition")?;
     let mut exp = want;
-    if exp == null { if let Some(x) = then.tail { if let Some(y) = els { exp = type_from(c, x, y); } } }
+    if exp == null && let Some(x) = then.tail && let Some(y) = els { exp = type_from(c, x, y); }
     let got = block(c, then, exp)?;
     or_else(c, got, then.tail, els, exp, pos)
 }
@@ -869,7 +867,7 @@ fn if_expr(c: *Check, cond: *Expr, then: Block, els: Option<*Expr>, want: *Ty, p
 // Conditions with a `let` among them: `x` does the comparing, and has the value if all are met.
 fn chain(c: *Check, x: *Expr, els: Option<*Expr>, want: *Ty, pos: Pos) -> Result<*Ty, Fault> {
     let mut exp = want;
-    if exp == null { if let Some(y) = els { exp = type_from(c, x, y); } }
+    if exp == null && let Some(y) = els { exp = type_from(c, x, y); }
     let outer = c.missed;
     c.missed = false;
     let got = expr(c, x, exp)?;
@@ -887,7 +885,7 @@ fn or_else(c: *Check, got: *Ty, first: Option<*Expr>, els: Option<*Expr>, exp: *
     c.term = false;
     let mut second = c.t.unit;
     if let Some(x) = els { second = expr(c, x, if result != null { result } else { exp })?; }
-    if let Some(x) = first { if result != null && result != second { second = like(c, x, result, second, pos); } }
+    if let Some(x) = first && result != null && result != second { second = like(c, x, result, second, pos); }
     if c.term {
         c.term = then_term;
         return Ok(if then_term { c.t.never } else { result });
@@ -919,7 +917,7 @@ fn elem_of(x: *Ty) -> *Ty { match x.kind { Kind::Ptr(e) | Kind::Array(e, _) | Ki
 // the type that a name stands for as a function that is called
 fn vector_named(c: *Check, name: [u8], pos: Pos) -> *Ty {
     let named = Type::Named(name, pos);
-    if let Ok(x) = resolve_ty(c.t, &named) { if let Kind::Vec(..) = x.kind { return x; } }
+    if let Ok(x) = resolve_ty(c.t, &named) && let Kind::Vec(..) = x.kind { return x; }
     null
 }
 
@@ -968,7 +966,7 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
         ExprKind::Try(x) => {
             let ty = type_of(c, x);
             if ty == null { return null; }
-            if let Kind::Enum(_) = ty.kind { if of_ty(ty).list.len > 0 { return of_ty(ty).list[0]; } }
+            if let Kind::Enum(_) = ty.kind && of_ty(ty).list.len > 0 { return of_ty(ty).list[0]; }
             null
         }
         ExprKind::Unary(_, x) => type_of(c, x),
@@ -1014,7 +1012,7 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
         // the tail of a block may name the block's own variables
         ExprKind::Block(b) => if b.stmts.len == 0 { type_of_some(c, b.tail) } else { null },
         ExprKind::If { then, els, .. } => {
-            if let Some(x) = then.tail { if then.stmts.len == 0 && !flexible(c, x) { return type_of(c, x); } }
+            if let Some(x) = then.tail && then.stmts.len == 0 && !flexible(c, x) { return type_of(c, x); }
             type_of_some(c, els)
         }
         ExprKind::Chain(x, els) => {
@@ -1044,13 +1042,13 @@ fn type_of_named(c: *Check, local: [u8], name: [u8], type_args: [*Type], args: [
         let mut ty: *Ty = null;
         let s = static_named(c, name);
         if l != null { ty = l.ty; } else if s != null { ty = s.ty; }
-        if ty != null { if let Kind::FnPtr(_, r) = ty.kind { return r; } }
+        if ty != null && let Kind::FnPtr(_, r) = ty.kind { return r; }
         let f = fn_named(c, name);
         if f == null { return null; }
         return if f.open { type_of_call(c, f, type_args, args) } else { f.ret };
     }
     let mut to: *Ty = null;
-    if type_args.len > 0 { if let Ok(x) = resolve(c, type_args[0]) { to = x; } }
+    if type_args.len > 0 && let Ok(x) = resolve(c, type_args[0]) { to = x; }
     match name {
         "alloc" => if to != null { ptr_to(t, to) } else { null },
         "splat" => to,

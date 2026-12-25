@@ -72,16 +72,10 @@ fn join_names(a: *Arena, toks: [Token]) -> [Token] {
     if files.len == 0 { return toks; }
     let mut n = 0;
     for t in toks {
-        if let Tok::Ident(name) = t.tok {
-            if n >= 2 && toks[n - 1].tok == Tok::ColonColon {
-                if let Tok::Ident(file) = toks[n - 2].tok {
-                    if holds(files, file) {
-                        n -= 1;
-                        toks[n - 1].tok = Tok::Ident(format(room, a, "{}::{}", file, name));
-                        continue;
-                    }
-                }
-            }
+        if let Tok::Ident(name) = t.tok && n >= 2 && toks[n - 1].tok == Tok::ColonColon && let Tok::Ident(file) = toks[n - 2].tok && holds(files, file) {
+            n -= 1;
+            toks[n - 1].tok = Tok::Ident(format(room, a, "{}::{}", file, name));
+            continue;
         }
         toks[n] = t;
         n += 1;
@@ -555,7 +549,7 @@ fn one_pattern(p: *Parser, inside: bool) -> Result<Pattern, Fault> {
     let long = peek_at(p, 1)[0] == Tok::ColonColon;
     let mut v = VariantPat { ty: word, .. };
     let mut short = false;
-    if !long { if let Some(of) = owner(word) { v.ty = of; short = true; } }
+    if !long && let Some(of) = owner(word) { v.ty = of; short = true; }
     if word.len == 0 || !short && !long {
         if inside && word.len > 0 {
             match peek_at(p, 1) {
@@ -834,10 +828,8 @@ fn loop_body(p: *Parser) -> Result<Block, Fault> {
 
 // A `defer` runs while its block is being left, so it cannot go somewhere else.
 fn may_leave(p: *Parser, word: [u8]) -> Result<(), Fault> {
-    if let Some(loops) = p.deferred {
-        if loops == 0 || word == "return" || word == "?" {
-            return stop(p, here(p), "`{}` cannot leave a `defer`: it runs when its block is already being left", word);
-        }
+    if let Some(loops) = p.deferred && (loops == 0 || word == "return" || word == "?") {
+        return stop(p, here(p), "`{}` cannot leave a `defer`: it runs when its block is already being left", word);
     }
     Ok(())
 }
@@ -1043,11 +1035,9 @@ fn array(p: *Parser, pos: Pos) -> Result<*Expr, Fault> {
 // what a name starts, after it
 fn named(p: *Parser, name: [u8], pos: Pos, ns: bool) -> Result<*Expr, Fault> {
     let path = at(p, Tok::ColonColon);
-    if path {
-        if let Tok::Ident(_) = peek_at(p, 1) {
-            bump(p);
-            return variant(p, name, ident(p)?, pos, ns);
-        }
+    if path && let Tok::Ident(_) = peek_at(p, 1) {
+        bump(p);
+        return variant(p, name, ident(p)?, pos, ns);
     }
     if let Some(of) = owner(name) {
         if path { return stop(p, pos, "`{}` takes no type here: give the variable one, `let x: {}<..> = ..`", name, of); }

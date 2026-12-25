@@ -239,7 +239,7 @@ fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
             if is_bytes(ty) || is_text_ptr(ty) || ty == ptr_to(t, t.void) { return Ok(()); }
         }
         ExprKind::Variant(x) => {
-            if let Kind::List(_) = ty.kind { if x.ty == "Vec" && x.name == "new" && x.fields.len == 0 { return Ok(()); } }
+            if let Kind::List(_) = ty.kind && x.ty == "Vec" && x.name == "new" && x.fields.len == 0 { return Ok(()); }
             return static_variant(c, x, ty, e.pos);
         }
         _ => {}
@@ -257,12 +257,10 @@ fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
             return static_value(c, x, elem);
         }
     }
-    if let Kind::Struct(s) = ty.kind {
-        if let ExprKind::StructLit { name, fields, rest } = e.kind {
-            if struct_named(t, name, ty) != Which::Known(ty, 0) { return halt(c, e.pos, "static initializer: expected `{}`, found `{}`", s.name, name); }
-            for f in match_fields(t, &s.info, fields, rest, e.pos)?, x in fields { static_value(c, x.value, s.info.fields[f].ty)?; }
-            return Ok(());
-        }
+    if let Kind::Struct(s) = ty.kind && let ExprKind::StructLit { name, fields, rest } = e.kind {
+        if struct_named(t, name, ty) != Which::Known(ty, 0) { return halt(c, e.pos, "static initializer: expected `{}`, found `{}`", s.name, name); }
+        for f in match_fields(t, &s.info, fields, rest, e.pos)?, x in fields { static_value(c, x.value, s.info.fields[f].ty)?; }
+        return Ok(());
     }
     not_static(c, e.pos, ty)
 }

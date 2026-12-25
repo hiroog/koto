@@ -67,7 +67,7 @@ fn types_of_call(c: *Check, f: *FnDef, type_args: [*Type], args: [*Expr], exp: *
     for i in 0..n { last[i] = !flexible(c, args[i]) && is_open(c, args[i]); }
     for i in 0..n { if !last[i] && !flexible(c, args[i]) { learn_from(c, f.params[i].ty, args[i], false, known); } }
     let by_result = keep(c.a, known);
-    if exp != null { if let Some(r) = f.ret { learn(r, exp, by_result); } }
+    if exp != null && let Some(r) = f.ret { learn(r, exp, by_result); }
     for i in 0..n { if last[i] { learn_from(c, f.params[i].ty, args[i], false, known); } }
     for mut k in known, r in by_result {
         if r.ty == null { continue; }
@@ -171,8 +171,8 @@ fn koto_fn(c: *Check, e: *Expr) -> *Func {
 // parameter as it is written, or null, and `want` what that is; one of them is known.
 fn function_arg(c: *Check, a: *Expr, t: *Type, known: [TypeArg], want: *Ty) -> Result<Arg, Fault> {
     let mut wanted = false;
-    if t != null { if let Type::Fn(..) = t[0] { wanted = true; } }
-    if want != null { if let Kind::FnPtr(..) = want.kind { wanted = true; } }
+    if t != null && let Type::Fn(..) = t[0] { wanted = true; }
+    if want != null && let Kind::FnPtr(..) = want.kind { wanted = true; }
     if !wanted { return Ok(Arg { .. }); }
     let mut func = koto_fn(c, a);
     if func == null { return Ok(Arg { .. }); }
@@ -183,15 +183,15 @@ fn function_arg(c: *Check, a: *Expr, t: *Type, known: [TypeArg], want: *Ty) -> R
         let mut ps: [*Ty] = none();
         let mut r: *Ty = null;
         let mut found = false;
-        if want != null { if let Kind::FnPtr(all, ret) = want.kind { ps = all; r = ret; found = true; } }
-        if !found { if let Type::Fn(all, ret) = t[0] {
+        if want != null && let Kind::FnPtr(all, ret) = want.kind { ps = all; r = ret; found = true; }
+        if !found && let Type::Fn(all, ret) = t[0] {
             ps = room(c.a, all.len);
             for mut to in ps, p in all { if let Ok(ty) = resolve_in(c.t, p, known) { to = ty; } }
-            if let Some(x) = ret { if let Ok(ty) = resolve_in(c.t, x, known) { r = ty; } }
-        } }
+            if let Some(x) = ret && let Ok(ty) = resolve_in(c.t, x, known) { r = ty; }
+        }
         let args = type_args_of(c.a, def.types, none());
         for i in 0..min(def.params.len, ps.len) { if ps[i] != null { learn(def.params[i].ty, ps[i], args); } }
-        if let Some(x) = def.ret { if r != null { learn(x, r, args); } }
+        if let Some(x) = def.ret && r != null { learn(x, r, args); }
         let p = first_unknown(args);
         if p.len > 0 { return halt(c, a.pos, "the type `{}` in `{}<{}>` is not known here", p, name, joined(c.a, def.types, ", ")); }
         func = make_fn(c, func, args, none(), a.pos)?;
@@ -253,7 +253,7 @@ fn name_of_made(c: *Check, f: *Func) -> [u8] {
     for x in f.type_args { add(c.a, &list, show(c, x.ty)); }
     for i in 0..min(f.def.params.len, f.given.len) {
         if f.given[i] != null { add(c.a, &list, f.given[i].name); continue; }
-        if let Ok(ty) = resolve_in(c.t, f.def.params[i].ty, f.type_args) { if let Kind::FnPtr(..) = ty.kind { add(c.a, &list, "_"); } }
+        if let Ok(ty) = resolve_in(c.t, f.def.params[i].ty, f.type_args) && let Kind::FnPtr(..) = ty.kind { add(c.a, &list, "_"); }
     }
     format(room, c.a, "{}<{}>", f.def.name, joined(c.a, list, ", "))
 }

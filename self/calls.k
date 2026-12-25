@@ -41,13 +41,13 @@ fn binary(c: *Check, op: BinOp, l: *Expr, r: *Expr, exp: *Ty, pos: Pos) -> Resul
                 expr(c, s, null)?;
                 return Ok(if c.term { t.never } else { t.bool });
             }
-            if !equal { if let Kind::Slice(_) = ty.kind {
+            if !equal && let Kind::Slice(_) = ty.kind {
                 let lv = expr(c, l, ty)?;
                 if c.term { return Ok(t.never); }
                 let rv = expr(c, r, ty)?;
                 if c.term { return Ok(t.never); }
                 return binop_values(c, op, lv, rv, pos);
-            } }
+            }
         }
     }
     // literal typing: `x * 2.0` gives the literal x's type, whichever side it is on
@@ -67,7 +67,7 @@ fn binary(c: *Check, op: BinOp, l: *Expr, r: *Expr, exp: *Ty, pos: Pos) -> Resul
     if c.term { return Ok(t.never); }
     if !arith && lv == rv && !is_null(l) && !is_null(r) { not_by_address(c, lv, pos)?; }
     // comparing any pointer with a `*void` compares the addresses
-    if !arith { if let Kind::Ptr(_) = lv.kind { if rv == ptr_to(t, t.void) { lv = rv; } } }
+    if !arith && let Kind::Ptr(_) = lv.kind && rv == ptr_to(t, t.void) { lv = rv; }
     if (op == BinOp::Eq || op == BinOp::Ne) && lv == rv && is_full_enum(lv) {
         // where one side is a variant as it is written, only that one has to be compared
         let a = written_variant(c, l, lv);
@@ -85,7 +85,7 @@ fn written_variant(c: *Check, e: *Expr, ty: *Ty) -> i64 {
 // what a caller that gives `*u8` means instead; empty: another type
 fn text_type(x: *Ty) -> [u8] {
     if is_text_ptr(x) { return "[u8]"; }
-    if let Kind::Slice(e) = x.kind { if text_type(e) == "[u8]" { return "[[u8]]"; } }
+    if let Kind::Slice(e) = x.kind && text_type(e) == "[u8]" { return "[[u8]]"; }
     ""
 }
 // `y == x` where `T` is `*u8`: whoever calls that means the text
@@ -108,7 +108,7 @@ fn not_for<T>(c: *Check, op: BinOp, ty: *Ty, pos: Pos, more: [u8]) -> Result<T, 
 
 fn binop_values(c: *Check, op: BinOp, ty: *Ty, other: *Ty, pos: Pos) -> Result<*Ty, Fault> {
     let t = c.t;
-    if let Kind::Ptr(_) = ty.kind { if (op == BinOp::Add || op == BinOp::Sub) && is_int(other) { return fail(pos, "a pointer is not a number: the address of an element is `&p[i]` (`&p[-i]` for one before it)"); } }
+    if let Kind::Ptr(_) = ty.kind && (op == BinOp::Add || op == BinOp::Sub) && is_int(other) { return fail(pos, "a pointer is not a number: the address of an element is `&p[i]` (`&p[-i]` for one before it)"); }
     if ty != other { return halt(c, pos, "operands of {} differ: `{}` vs `{}` (use `as` to convert)", op, show(c, ty), show(c, other)); }
     if let Kind::Vec(l, n) = ty.kind { return vec_binop(c, op, ty, l, n, pos); }
     let equal = op == BinOp::Eq || op == BinOp::Ne;
@@ -149,13 +149,13 @@ fn vec_binop(c: *Check, op: BinOp, ty: *Ty, l: Lane, n: u32, pos: Pos) -> Result
 fn cast(c: *Check, v: *Ty, to: *Ty, pos: Pos) -> Result<*Ty, Fault> {
     let t = c.t;
     let mut from = v;
-    if let Kind::Enum(e) = v.kind { if e.plain && is_int(to) { from = e.tag; } }       // its number
+    if let Kind::Enum(e) = v.kind && e.plain && is_int(to) { from = e.tag; }       // its number
     if from == to { return Ok(to); }
     if leaf_count(v) == 0 { return halt(c, pos, "cannot cast `{}`", show(c, from)); }
-    if let Kind::Vec(lf, nf) = from.kind { if let Kind::Vec(lt, nt) = to.kind {
+    if let Kind::Vec(lf, nf) = from.kind && let Kind::Vec(lt, nt) = to.kind {
         if nf != nt { return halt(c, pos, "cannot cast `{}` to `{}` (lane counts differ)", show(c, from), show(c, to)); }
         if lt != Lane::Mask && !(lf == Lane::F32 && lt == Lane::F32) { return Ok(to); }
-    } }
+    }
     let mut ok = (is_int(from) || from == t.bool) && is_int(to) || is_int(from) && is_float(to) || is_float(from) && (is_int(to) || is_float(to));
     let address = match to.kind { Kind::Ptr(_) | Kind::FnPtr(..) | Kind::I64 => true, _ => false };
     match from.kind {
@@ -195,12 +195,10 @@ fn call(c: *Check, both_names: [u8], type_args: [*Type], args: [*Expr], exp: *Ty
     let mut f: *Func = null;
     let mut ty: *Ty = null;
     if l != null { f = l.func; ty = l.ty; } else { let s = static_named(c, name); if s != null { ty = s.ty; } }
-    if f == null && ty != null {
-        // through a function pointer held in a variable
-        if let Kind::FnPtr(ps, r) = ty.kind {
-            if type_args.len > 0 { return halt(c, pos, "`{}` takes no type argument", name); }
-            return call_pointer(c, name, ps, r, args, pos);
-        }
+    // through a function pointer held in a variable
+    if f == null && ty != null && let Kind::FnPtr(ps, r) = ty.kind {
+        if type_args.len > 0 { return halt(c, pos, "`{}` takes no type argument", name); }
+        return call_pointer(c, name, ps, r, args, pos);
     }
     if f == null { f = fn_named(c, name); }
     if f == null { return call_builtin(c, name, type_args, args, exp, pos); }
@@ -247,7 +245,7 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
     let to: *Type = if type_args.len > 0 { type_args[0] } else { null };
     // vector constructors: f32x4(a, b, c, d) etc.
     let vt = vector_named(c, name, pos);
-    if vt != null { if let Kind::Vec(l, n) = vt.kind {
+    if vt != null && let Kind::Vec(l, n) = vt.kind {
         if l == Lane::Mask { return fail(pos, "masks come from comparisons; they cannot be constructed"); }
         if args.len != n as i64 { return halt(c, pos, "`{}` takes {} lanes, {} given", name, n, args.len); }
         let lane = lane_ty(t, vt);
@@ -257,7 +255,7 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
             expect_ty(c, a.pos, lane, v, format(room, c.a, "lane of `{}`", name))?;
         }
         return Ok(vt);
-    } }
+    }
     match name {
         "splat" | "select" | "hsum" | "any" | "all" | "shuffle" => return vec_builtin(c, name, to, args, exp, pos),
         "size_of" => {
@@ -456,10 +454,10 @@ fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: P
     match name {
         "splat" => {
             let mut vt: *Ty = null;
-            if to != null { vt = resolve(c, to)?; } else if exp != null { if let Kind::Vec(..) = exp.kind { vt = exp; } }
+            if to != null { vt = resolve(c, to)?; } else if exp != null && let Kind::Vec(..) = exp.kind { vt = exp; }
             if vt == null { return fail(pos, "write `splat::<f32x4>(x)` (vector type unknown here)"); }
             let mut lane = lane_ty(t, vt);
-            if let Kind::Vec(l, _) = vt.kind { if l == Lane::Mask { lane = null; } }
+            if let Kind::Vec(l, _) = vt.kind && l == Lane::Mask { lane = null; }
             if lane == null { return halt(c, pos, "cannot splat into `{}`", show(c, vt)); }
             let x = expr(c, args[0], lane)?;
             if c.term { return Ok(t.never); }
@@ -470,7 +468,7 @@ fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: P
             let m = expr(c, args[0], null)?;
             if c.term { return Ok(t.never); }
             let mut n = 0u32;
-            if let Kind::Vec(l, k) = m.kind { if l == Lane::Mask { n = k; } }
+            if let Kind::Vec(l, k) = m.kind && l == Lane::Mask { n = k; }
             if n == 0 { return halt(c, args[0].pos, "select needs a mask (from a vector comparison), found `{}`", show(c, m)); }
             let from = type_from(c, args[1], args[2]);
             let a = expr(c, args[1], if from != null { from } else { exp })?;
@@ -485,13 +483,13 @@ fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: P
         "hsum" => {
             let v = expr(c, args[0], null)?;
             if c.term { return Ok(t.never); }
-            if let Kind::Vec(l, _) = v.kind { if l != Lane::Mask { return Ok(lane_ty(t, v)); } }
+            if let Kind::Vec(l, _) = v.kind && l != Lane::Mask { return Ok(lane_ty(t, v)); }
             halt(c, args[0].pos, "hsum needs f32xN or i32xN, found `{}`", show(c, v))
         }
         "any" | "all" => {
             let m = expr(c, args[0], null)?;
             if c.term { return Ok(t.never); }
-            if let Kind::Vec(l, _) = m.kind { if l == Lane::Mask { return Ok(t.bool); } }
+            if let Kind::Vec(l, _) = m.kind && l == Lane::Mask { return Ok(t.bool); }
             halt(c, args[0].pos, "`{}` needs a mask, found `{}`", name, show(c, m))
         }
         _ => {
@@ -537,8 +535,8 @@ fn expand_inline(c: *Check, f: *Func, args: [Arg], pos: Pos) -> Result<*Ty, Faul
     let joins = f.has_return && f.ret != c.t.never;
     let mut result = block_to(c, def.body, f.ret, if joins { Exit::Return } else { Exit::Nowhere });
     if let Ok(v) = result {
-        if !c.term { if let Err(e) = ends_with_value(c, f, v) { result = Err(e); } }
-        if joins { if let Ok(_) = result { c.term = false; result = Ok(f.ret); } }
+        if !c.term && let Err(e) = ends_with_value(c, f, v) { result = Err(e); }
+        if joins && let Ok(_) = result { c.term = false; result = Ok(f.ret); }
     }
     c.uses = uses;
     c.def = outer;
@@ -558,7 +556,7 @@ fn new_list(c: *Check, x: *VariantLit, exp: *Ty, pos: Pos) -> Result<*Ty, Fault>
     let n = x.fields.len;
     if x.form != Form::Tuple || !(x.name == "new" && n == 0 || x.name == "with_capacity" && n == 1) { return fail(pos, "a `Vec` is made by `Vec::new()` or `Vec::with_capacity(n)`"); }
     let mut is = false;
-    if exp != null { if let Kind::List(_) = exp.kind { is = true; } }
+    if exp != null && let Kind::List(_) = exp.kind { is = true; }
     if !is { return fail(pos, "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"); }
     if n == 0 { return Ok(exp); }
     let v = expr(c, x.fields[0].value, c.t.i64)?;
@@ -603,7 +601,7 @@ fn list_method(c: *Check, base: *Expr, name: [u8], args: [*Expr], pos: Pos) -> R
     let mut v = t.never;
     if name == "append" {
         // a short text is written without a value of its own
-        if let ExprKind::Str(s) = args[0].kind { if elem == t.u8 && s.len <= 32 { return Ok(t.unit); } }
+        if let ExprKind::Str(s) = args[0].kind && elem == t.u8 && s.len <= 32 { return Ok(t.unit); }
         want = slice_of_ty(t, elem);
         v = arg(c, args[0], want)?;
     } else { v = expr(c, args[0], want)?; }
@@ -625,7 +623,7 @@ fn list_place(c: *Check, base: *Expr, name: [u8], pos: Pos) -> Result<Place, Fau
 // the `v` of `v.pop()`, or null
 fn pop_of(c: *Check, e: *Expr) -> *Expr {
     let ExprKind::CallPtr(f, args) = e.kind else { return null; };
-    if let ExprKind::Field(v, m) = f.kind { if m == "pop" && args.len == 0 && is_list(c, v) { return v; } }
+    if let ExprKind::Field(v, m) = f.kind && m == "pop" && args.len == 0 && is_list(c, v) { return v; }
     null
 }
 

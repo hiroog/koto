@@ -226,7 +226,7 @@ fn match_expr(c: *Check, on: *Expr, arms: [Arm], want: *Ty, pos: Pos) -> Result<
         if got != result { for first in arms[..k] { got = like(c, first.body, result, got, arm.body.pos); } }
         if got == result { continue; }
         if let Pattern::Else = arm.pat {
-            if let ExprKind::Block(b) = arm.body.kind { if b.stmts.len == 0 && b.tail == None { return halt(c, pos, "`if` without `else` must have type `()`, found `{}`", show(c, result)); } }
+            if let ExprKind::Block(b) = arm.body.kind && b.stmts.len == 0 && b.tail == None { return halt(c, pos, "`if` without `else` must have type `()`, found `{}`", show(c, result)); }
             return halt(c, pos, "`if` branches differ: `{}` vs `{}`", show(c, result), show(c, got));
         }
         return halt(c, arm.body.pos, "the arms of this `match` differ: `{}` vs `{}`", show(c, result), show(c, got));
@@ -257,7 +257,7 @@ fn looked_at(c: *Check, on: *Expr) -> Result<Place, Fault> {
 fn matched(c: *Check, on: *Expr, pos: Pos) -> Result<Place, Fault> {
     let mut p = looked_at(c, on)?;
     if p.at == At::Gone { return Ok(p); }
-    if let Kind::Ptr(e) = p.ty.kind { if let Kind::Enum(_) = e.kind { p = follow(p); } }
+    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind { p = follow(p); }
     if is_int(p.ty) || is_bytes(p.ty) || p.ty == c.t.bool { return Ok(p); }
     if let Kind::Enum(_) = p.ty.kind { return Ok(p); }
     halt(c, on.pos, "`match` works on enums, integers, `bool` and text (`[u8]`), found `{}`", show(c, p.ty))
@@ -269,7 +269,7 @@ fn compare(c: *Check, from: Place, arms: [OnePat], other: Option<Pos>, pos: Pos)
     let a = c.a;
     let mut root = from;
     // nothing is compared, but the element is taken
-    if root.at == At::Popped { if let Pattern::Any = arms[0].pat[0] { root.at = At::Val; } }
+    if root.at == At::Popped && let Pattern::Any = arms[0].pat[0] { root.at = At::Val; }
     if root.at != At::Popped { root.ids = new_ids(c, if root.at == At::Mem { 1 } else { leaf_count(root.ty) }); }
     let ty = root.ty;
     let mut names: [[PatName]] = none();
@@ -366,7 +366,7 @@ fn is_any(p: *Pat) -> bool { match p { Pat::Any => true, _ => false } }
 fn new_pat(c: *Check, p: Pat) -> Result<*Pat, Fault> { Ok(keep_one(c.a, p)) }
 
 fn constant_in(c: *Check, e: *Expr, ty: *Ty) -> Result<i64, Fault> {
-    if let ExprKind::Var(n) = e.kind { if const_named(c.t, n) == null { return halt(c, e.pos, "`{}` is not a constant (`_` takes every other value)", n); } }
+    if let ExprKind::Var(n) = e.kind && const_named(c.t, n) == null { return halt(c, e.pos, "`{}` is not a constant (`_` takes every other value)", n); }
     if !(is_int(ty) || ty == c.t.bool || is_plain(ty)) { return halt(c, e.pos, "a pattern cannot compare a `{}`: give it a name, and look at it in the arm", show(c, ty)); }
     no_hidden_const(c, e)?;
     let v = const_expr(c.t, e, ty, c.type_args)?;
@@ -387,8 +387,8 @@ fn pattern(c: *Check, p: *Pattern, ty: *Ty, pos: Pos, path: Path, names: *[PatNa
         }
         Pattern::Value(e) => {
             // `()`
-            if let ExprKind::Block(b) = e.kind { if ty == c.t.unit && b.stmts.len == 0 && b.tail == None { return new_pat(c, Pat::Any); } }
-            if let ExprKind::Str(s) = e.kind { if is_bytes(ty) { return new_pat(c, Pat::Text(s)); } }
+            if let ExprKind::Block(b) = e.kind && ty == c.t.unit && b.stmts.len == 0 && b.tail == None { return new_pat(c, Pat::Any); }
+            if let ExprKind::Str(s) = e.kind && is_bytes(ty) { return new_pat(c, Pat::Text(s)); }
             let x = constant_in(c, e, ty)?;
             if let Kind::Enum(tag) = ty.kind { for v in tag.variants, k in 0.. { if v.number == x { return new_pat(c, Pat::Variant(k, none())); } } }
             new_pat(c, Pat::Range(x, x))
@@ -666,11 +666,11 @@ fn look(c: *Check, known: *[Found], path: Path, here: i64) -> Place {
     for f in known[0] { if f.path == path { return f.place; } }
     let from = look(c, known, path[..path.len - 1], here);
     let mut p = value_in(c, from, path[path.len - 1], here);
-    if let Kind::Ptr(e) = p.ty.kind { if let Kind::Enum(_) = e.kind {
+    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind {
         let ids = if p.at == At::Val { keep(c.a, p.ids[..1]) } else { new_ids(c, 1) };
         p = follow(p);
         p.ids = ids;
-    } }
+    }
     if let Kind::Enum(_) = p.ty.kind { known[0] = with_one(c.a, known[0], Found { path: path, place: p }); }
     p
 }
@@ -764,7 +764,7 @@ fn type_of_arms(c: *Check, arms: [Arm], names: [[PatName]]) -> *Ty {
     if arms.len == 0 { return null; }
     if !flexible(c, arms[0].body) { return null; }          // the first arm gives it
     for arm in arms, all in names {
-        if let ExprKind::Block(b) = arm.body.kind { if b.stmts.len > 0 { continue; } }
+        if let ExprKind::Block(b) = arm.body.kind && b.stmts.len > 0 { continue; }
         let outer = c.locals;
         for n in all { add_local(c, keep_one(c.a, Local { name: n.name, ty: n.ty, open: Open::Firm, .. })); }
         let ty = if flexible(c, arm.body) { null } else { type_of(c, arm.body) };

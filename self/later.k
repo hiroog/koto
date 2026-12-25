@@ -141,9 +141,7 @@ fn again(c: *Check) {
 
 // for an error in the last round: where a type in it comes from
 fn explain(c: *Check, e: *Fault) {
-    if let Some(x) = c.later.clash {
-        if x.pos.file == e.pos.file && x.pos.line == e.pos.line { e.why = format(room, c.a, "{}{}", e.why, reason(c, x.n, e.pos)); }
-    }
+    if let Some(x) = c.later.clash && x.pos.file == e.pos.file && x.pos.line == e.pos.line { e.why = format(room, c.a, "{}{}", e.why, reason(c, x.n, e.pos)); }
 }
 fn reason(c: *Check, n: Number, from: Pos) -> [u8] {
     let g = given_for(c.later.given, n);
@@ -256,14 +254,12 @@ fn name_numbers(c: *Check, k: i64, n: *i64, ty: *Ty, open: *Open) {
         Kind::Ptr(e) | Kind::Slice(e) | Kind::List(e) | Kind::Array(e, _) => { name_numbers(c, k, n, e, open); return; }
         _ => {}
     }
-    if let Open::Free = open[0] {
-        if is_number(ty) {
-            let number = Number { of: k, k: n[0] };
-            n[0] += 1;
-            // (a character is a `u8`)
-            open[0] = if ty == c.t.i64 || ty == c.t.f64 || given_for(c.later.given, number) != null { Open::Number(number) } else { Open::Firm };
-            return;
-        }
+    if let Open::Free = open[0] && is_number(ty) {
+        let number = Number { of: k, k: n[0] };
+        n[0] += 1;
+        // (a character is a `u8`)
+        open[0] = if ty == c.t.i64 || ty == c.t.f64 || given_for(c.later.given, number) != null { Open::Number(number) } else { Open::Firm };
+        return;
     }
     let of = of_ty(ty);
     if of.g == null { open[0] = Open::Firm; return; }
@@ -338,7 +334,7 @@ fn open_with(c: *Check, e: *Expr, names: [OpenName]) -> Open {
         ExprKind::ArrayLit(all) => return open_in(c, all, names),
         ExprKind::Binary(op, l, r) => return if gives_bool(op) { Open::Firm } else { open_in(c, [l, r][..], names) },
         ExprKind::If { then, els, .. } => {
-            if let Some(x) = els { if let Some(y) = only_tail(then) { return open_in(c, [y, x][..], names); } }
+            if let Some(x) = els && let Some(y) = only_tail(then) { return open_in(c, [y, x][..], names); }
         }
         ExprKind::Chain(x, els) => if let Some(y) = els { return open_in(c, [x, y][..], names); },
         ExprKind::Call { name, args, .. } => if is_builtin(c, name) {
@@ -422,18 +418,14 @@ fn open_names(c: *Check, p: *Pattern, x: *Ty, open: Open, out: *[OpenName]) {
             let mut ty = x;
             if let Kind::Ptr(e) = x.kind { ty = e; }
             let of = of_ty(ty);
-            if let Open::Args(all) = open {
-                if let Ok(Which::Known(found, k)) = variant_named(c.t, v.ty, v.name, ty, Pos { line: 1, col: 1, file: 0 }) {
-                    if of.g != null {
-                        let Kind::Enum(e) = found.kind else { return; };
-                        for mut f in v.fields {
-                            let t = field_named(fields_of(of.g, k), f.name);
-                            let i = field_in(&e.info.variants[k], f.name);
-                            if t != null && i >= 0 { open_names(c, &f.pat, e.info.variants[k].fields[i].ty, open_part(c.a, t, params_of(of.g), all), out); }
-                        }
-                        return;
-                    }
+            if let Open::Args(all) = open && let Ok(Which::Known(found, k)) = variant_named(c.t, v.ty, v.name, ty, Pos { line: 1, col: 1, file: 0 }) && of.g != null {
+                let Kind::Enum(e) = found.kind else { return; };
+                for mut f in v.fields {
+                    let t = field_named(fields_of(of.g, k), f.name);
+                    let i = field_in(&e.info.variants[k], f.name);
+                    if t != null && i >= 0 { open_names(c, &f.pat, e.info.variants[k].fields[i].ty, open_part(c.a, t, params_of(of.g), all), out); }
                 }
+                return;
             }
             hide_names(c, p, out);
         }

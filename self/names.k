@@ -283,7 +283,7 @@ fn same_types(c: *Compare, a: *Type, b: *Type) -> bool {
         Type::List(x) => if let Type::List(y) = b { same_types(c, x, y) } else { false },
         Type::Array(x, n) => {
             let Type::Array(y, m) = b else { return false; };
-            if let ExprKind::Int(i, _, _) = n.kind { if let ExprKind::Int(j, _, _) = m.kind { if i != j { return false; } } }
+            if let ExprKind::Int(i, _, _) = n.kind && let ExprKind::Int(j, _, _) = m.kind && i != j { return false; }
             same_types(c, x, y)
         }
         Type::Fn(xs, x) => if let Type::Fn(ys, y) = b { same_lists(c, xs, ys) && same_rets(c, x, y) } else { false },
@@ -368,7 +368,7 @@ fn rename(w: *Walk, t: *Table, name: *[u8], pos: Pos) -> Result<(), Fault> {
     // name (`::name` is not taken for that one)
     for l in links { if l.file == NOT_READ && l.alias == None { change(w, name, format(room, w.a, "::{}", n)); return Ok(()); } }
     for d in list {
-        for l in links { if l.file == d.file { if let Some(file) = l.alias { return halt(w, pos, "unknown name `{}`: write `{}::{}`", n, file, n); } } }
+        for l in links { if l.file == d.file && let Some(file) = l.alias { return halt(w, pos, "unknown name `{}`: write `{}::{}`", n, file, n); } }
     }
     halt(w, pos, "`{}` is in {}, which this file does not `use`", n, w.files[list[0].file].path)
 }
@@ -379,7 +379,7 @@ fn local(w: *Walk, name: *[u8], pos: Pos) {
     let n = name[0];
     let mut hidden = false;
     for d in defs(w.values, n) { if d.constant && d.renamed == None { hidden = true; } }
-    if hidden { if let Ok(Some(f)) = find(w, w.values, n, pos) { if f.name == n { hidden = false; } } }
+    if hidden && let Ok(Some(f)) = find(w, w.values, n, pos) && f.name == n { hidden = false; }
     if !hidden { w.locals.push(Local { name: n, to: None }); return; }
     let to = format(room, w.a, "{}'", n);
     w.locals.push(Local { name: n, to: Some(to) });
@@ -484,9 +484,7 @@ fn call(w: *Walk, name: *[u8], pos: Pos) -> Result<(), Fault> {
     let Some(l) = lookup(w, n) else { return rename(w, w.values, name, pos); };
     let variable = match l.to { Some(to) => to, None => n };
     // (`find`: if no function is seen from here, only the variable can be meant)
-    if let Some(f) = find(w, w.values, n, pos)? {
-        if f.name != variable { change(w, name, format(room, w.a, "{}?{}", variable, f.name)); return Ok(()); }
-    }
+    if let Some(f) = find(w, w.values, n, pos)? && f.name != variable { change(w, name, format(room, w.a, "{}?{}", variable, f.name)); return Ok(()); }
     if variable != n { change(w, name, variable); }
     Ok(())
 }
