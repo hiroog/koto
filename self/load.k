@@ -167,3 +167,12 @@ fn load_uses(a: *Arena, p: *Program, binding: bool) -> Result<(), Fault> {
     done?;
     resolve(a, p)
 }
+
+// a program with all its files
+fn read_program(a: *Arena, path: [u8], text: [u8], p: *Program) -> Result<(), Fault> {
+    add_file(a, p, path, text);
+    let files = p.files;
+    p[0] = read_tree(a, text, 0)?;
+    p.files = files;
+    load_uses(a, p, false)
+}

@@ -15,15 +15,6 @@ use "../examples/names.k" as map;
 
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
 
-// a program with all its files
-fn read(a: *Arena, path: [u8], text: [u8], p: *Program) -> Result<(), Fault> {
-    add_file(a, p, path, text);
-    let files = p.files;
-    p[0] = read_tree(a, text, 0)?;
-    p.files = files;
-    load_uses(a, p, false)
-}
-
 fn main() -> i64 {
     let mut paths = args();
     let mut rounds = 0;
@@ -46,7 +37,7 @@ fn main() -> i64 {
             let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(true, false), .. };
             defer cl_close(c.b);
             if rounds > 0 { c.log = null; }
-            let mut done = read(&a, path, text, &p);
+            let mut done = read_program(&a, path, text, &p);
             let start = clock();
             if let Ok(_) = done {
                 c.t = new_types(&a);

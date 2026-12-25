@@ -2732,7 +2732,7 @@ Cranelift は Rust のライブラリなので、薄い DLL(`clif/lib.rs` → `k
 
 - `self/typed.k`(型だけを書き出す)も同じコードを通るので、`koto_clif.dll` が要るようになった
 - `koto build self\gen.k` には、先に `copy target\release\koto_clif.dll.lib koto_clif.lib` が要り、できた exe の隣に DLL を置く
-- まだ Rust 版だけにあるもの: リンク(`link.exe` を呼ぶ所)、JIT でそのまま動かすこと、`koto bind`
+- この時は、リンク(`link.exe` を呼ぶ所)、JIT でそのまま動かすこと、`koto bind` が Rust 版だけにあった。リンクは今は koto にもある(下記)
 
 **比べ方**(`tests/gen.rs`、`tests/check.rs`): 同じプログラムのオブジェクトファイルを、Rust 版の `compile_object` の結果とバイト単位で比べる。機械語、データ、シンボル、行の表、巻き戻し情報が全部入る。どれも既定、`--debug`、`--opt=none` の3通り。
 
@@ -2760,6 +2760,55 @@ Cranelift は Rust のライブラリなので、薄い DLL(`clif/lib.rs` → `k
 **足りない言語機能**: これがないと書けない、というものはなかった(コンパイラには足していない)。型検査の一覧に加えるのは小さなものだけ:
 - `|=`、`<<=` などがない(`a = a | b` と書く)
 - `[a, b][..]`(名前のない配列のスライス)は引数にしか書けない。構造体の項目に入れるときは、配列に名前を付けた
+
+### koto で書いたリンク(セルフホストの6つ目)
+`.k` から `.exe` までが、koto で書いたコンパイラだけでつながった。使い方は `koto build` と同じで、できる exe は、リンクした時刻のほかは Rust 版と**1バイトも違わない**。言語は変えていない。
+```
+cargo build --release                                              # koto.exe と koto_clif.dll
+koto self\koto.k -- build examples\ffi.k -o ffi.exe --time         # --gui、--linker=lld、--debug、--opt=none、--verify も同じ意味
+
+copy target\release\koto_clif.dll.lib koto_clif.lib                # koto.k 自身を exe にするとき
+koto build self\koto.k -o koto1.exe                                # 隣に koto_clif.dll を置くと、koto1.exe build .. と使える
+```
+
+| ファイル | すること |
+|---|---|
+| `koto.k` | 引数を読み、`gen.k` と同じ順に呼んで、オブジェクトファイルを `%TEMP%` に書き、リンクする。誤りは標準エラーに出す |
+| `link.k` | `link.exe`(か `rust-lld`)に渡す引数、ランタイムのライブラリ、見つけた場所のキャッシュ。`%TEMP%\koto` の中身は Rust 版と共用 |
+| `msvc.k` | Visual Studio と Windows SDK を探す。Rust 版が使うライブラリ find-msvc-tools の、x64 で使う部分。COM とレジストリと環境変数 |
+| `process.k` | ほかのプログラムを動かして、出力を全部受け取る。環境変数、UTF-16 の名前、ディレクトリの中身 |
+
+- ランタイム(`koto_rt.lib`)は、koto にはファイルを exe に埋め込む書き方がないので、`koto_clif.dll` に入れた(`cl_runtime`)
+- `msvc.k` にないもの: Visual Studio 2015、Windows 8.1 の SDK、COM の部品がないときの `vswhere.exe`、ARM64 の Windows。Rust 版はこれらも探す
+- ファイルを読めない・書けないときの理由は、Rust 版では Windows の文、koto 版では C の `strerror` の文(`load.k` と同じ)
+- まだ Rust 版だけにあるもの: JIT でそのまま動かすこと(`koto run`)、`koto bind`
+
+**比べ方**(`tests/link.rs`): Rust 版の `koto build` と、exe にした `koto.k` に同じ引数を渡し、終了コード、出力、できた exe を比べる。exe の中の時刻(ヘッダーとデバッグディレクトリ)だけは 0 にしてから比べる。
+
+| 比べたもの | 数 | 結果 |
+|---|---|---|
+| `examples/` と `self/` の、`main` のあるもの全部の exe。既定、`--debug`、`--opt=none`、`--gui`、`--linker=lld` | 52 × 5 | 同じ |
+| そのうち既定のものを動かした出力と終了コード(ベンチマークの測った時間を除く) | 49 | 同じ |
+| 誤り、ない関数やライブラリ(コードページの違う文字も)、空白や日本語のある名前、書けない場所 | 21 | 同じ(上の `strerror` を除く) |
+| キャッシュのない所からの検索: 普通、開発者用プロンプト(環境変数で再現)、`"` や `;` のある `LIB`、ない版の指定。それぞれ link.exe と lld | 12 | 見つけた場所、書いたキャッシュ、exe とも同じ |
+| `koto.k` が作った `koto.k` が作った `koto.k` | | 3つとも同じ |
+
+- ウィンドウを開く3本(`scene`、`triangle`、`window`)は、exe が同じことだけを見る(閉じる人が要るので動かさない)
+- 比べ方が壊れに気づくか: `/OPT:ICF` を変える、ライブラリを1つしか渡さない、SDK の場所を変える、の3通りはどれも違いとして出た
+
+**速さ**(`--time` の値。exe を交互に 16 回起動した中央値。CPU は固定していない):
+| プログラム | リンク koto 版 / Rust 版 | 合計 koto 版 / Rust 版 |
+|---|---|---|
+| `examples/count_names.k` | 38.2 / 37.9 ms | 49.8 / 49.3 ms |
+| `examples/scene.k` | 39.4 / 39.8 ms | 53.2 / 54.7 ms |
+| `self/koto.k`(自分自身) | 55.7 / 56.6 ms | 422.9 / 425.8 ms |
+
+**足りない言語機能**(どれも回り道で書けた。コンパイラには足していない。上ほど効く):
+1. **ファイルを exe に埋め込めない**(Rust の `include_bytes!`)。DLL に入れて受け取った。DLL をなくすときや、1つの exe で配るときには要る
+2. **標準エラーに出す `print` がない**。`WriteFile` / `WriteConsoleW` を呼ぶ関数を書いた
+3. **UTF-16 の文字列リテラルがない**(v0.5 から)。`..W` の関数に渡すたびに `wide(a, "..")` で変換する
+4. 型の決まっていない文字列が `*u8` になる(型検査から)。`for x in ["a", "b"]` の `x` もそうで、配列に型を書いた
+5. 小さなこと: 関数の中に `const` を書けない
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
@@ -2800,7 +2849,7 @@ Cranelift は Rust のライブラリなので、薄い DLL(`clif/lib.rs` → `k
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
-`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)。Cranelift は `clif/lib.rs` の DLL で呼ぶ
+`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)、リンク(`link.k`、`msvc.k`、`process.k`)、全部をつないだ `koto build`(`koto.k`)。Cranelift は `clif/lib.rs` の DLL で呼ぶ
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)

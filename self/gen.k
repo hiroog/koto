@@ -15,15 +15,6 @@ use "../examples/file.k";
 
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
 
-// a program with all its files
-fn read(a: *Arena, path: [u8], text: [u8], p: *Program) -> Result<(), Fault> {
-    add_file(a, p, path, text);
-    let files = p.files;
-    p[0] = read_tree(a, text, 0)?;
-    p.files = files;
-    load_uses(a, p, false)
-}
-
 fn main() -> i64 {
     let mut rest = args();
     let mut speed = true;
@@ -62,7 +53,7 @@ fn compile(path: [u8], to: [u8], speed: bool, debug: bool, s: Settings, rounds: 
         let mut a = Arena { .. };
         defer release(&a);
         let mut p = Program { .. };
-        let mut done = read(&a, path, text, &p);
+        let mut done = read_program(&a, path, text, &p);
         let start = clock();
         let mut c = Check { a: &a, p: &p, debug: debug, b: cl_open(speed, s.verify), .. };
         defer cl_close(c.b);

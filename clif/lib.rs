@@ -689,3 +689,12 @@ pub extern "C" fn cl_slot_load(c: &mut Clif, m: u8, slot: u32, off: i32) -> u32 
 pub extern "C" fn cl_slot_store(c: &mut Clif, x: u32, slot: u32, off: i32) {
     c.b().ins().stack_store(types::I64, val(x), ir::StackSlot::from_u32(slot), off);
 }
+
+// ---- for link.k: the runtime, koto_rt.lib as build.rs makes it. koto has no way to put a file into an exe, so it is here.
+// Gives the number that its file has in its name.
+#[unsafe(no_mangle)]
+pub extern "C" fn cl_runtime(out: &mut [usize; 2]) -> u64 {
+    static LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koto_rt.lib"));
+    *out = [LIB.as_ptr() as usize, LIB.len()];
+    u64::from_str_radix(env!("KOTO_RT_HASH"), 16).unwrap()
+}

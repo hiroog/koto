@@ -113,3 +113,6 @@ extern "koto_clif" fn cl_grow_slot(c: *Clif, slot: u32, size: u32, shift: u8);
 extern "koto_clif" fn cl_slot_addr(c: *Clif, slot: u32) -> u32;
 extern "koto_clif" fn cl_slot_load(c: *Clif, m: Mach, slot: u32, off: i32) -> u32;
 extern "koto_clif" fn cl_slot_store(c: *Clif, x: u32, slot: u32, off: i32);
+
+// the runtime for an exe, koto_rt.lib; gives the number in the name of its file (link.k)
+extern "koto_clif" fn cl_runtime(out: *[u8]) -> u64;
