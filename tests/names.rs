@@ -214,6 +214,8 @@ fn whole() -> i64 {
     let Shape::Line { from, to: mut z } = shape() else { from; return N; }; from;
     if let Some(1..=5) = pick(from) { from } else if let Ok(count) = z { count; } count;
     while let Some(helper) = helper(1, 2) { helper(helper); }
+    if N > 1 && let Some(from) = pick(from) && from > N && let Some(count) = pick(count) { from + count } else { from + count }; count;
+    while count > N && let Some(count) = pick(count) && helper(count) { let N = count; N; } helper(count);
     match k { LIMIT => LIMIT, N..TWO => { let LIMIT = 1; LIMIT } s::N => 1, _ => LIMIT };
     let q = s::helper::<Number>(1, helper)?; let w: [Item; N] = [Item { b: N, .. }; N]; let e = [N, count][N..LIMIT];
     (f)(N); x.f(count); -N; !count; &zeros[N..]; { let count = N; count } = count;

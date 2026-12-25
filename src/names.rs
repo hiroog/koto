@@ -561,6 +561,11 @@ impl<'a> Walk<'a> {
                 }
                 Ok(())
             }
+            ExprKind::Chain(x, els) => {
+                self.expr(x)?;
+                els.iter_mut().try_for_each(|x| self.expr(x))
+            }
+            ExprKind::Otherwise => Ok(()),
             ExprKind::Block(b) => self.block(b),
             ExprKind::ArrayLit(xs) => xs.iter_mut().try_for_each(|x| self.expr(x)),
         }

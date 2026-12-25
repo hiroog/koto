@@ -27,7 +27,7 @@ fn walk_values<C>(all: [FieldValue], c: C, f: fn(C, *Expr)) { for x in all { wal
 fn walk_expr<C>(e: *Expr, c: C, f: fn(C, *Expr)) {
     f(c, e);
     match e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) | ExprKind::Otherwise => {}
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => { walk_expr(a, c, f); walk_expr(b, c, f); }
         ExprKind::SliceOf(x, a, b) => { walk_expr(x, c, f); walk_some(a, c, f); walk_some(b, c, f); }
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::Try(x) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => walk_expr(x, c, f),
@@ -38,6 +38,7 @@ fn walk_expr<C>(e: *Expr, c: C, f: fn(C, *Expr)) {
         ExprKind::If { cond, then, els } => { walk_expr(cond, c, f); walk_block(then, c, f); walk_some(els, c, f); }
         ExprKind::Variant(v) => walk_values(v.fields, c, f),
         ExprKind::Match(on, arms) => { walk_expr(on, c, f); for a in arms { walk_expr(a.body, c, f); } }
+        ExprKind::Chain(x, els) => { walk_expr(x, c, f); walk_some(els, c, f); }
         ExprKind::Block(b) => walk_block(b, c, f),
     }
 }
@@ -51,7 +52,7 @@ enum Asked { Builtin, Untyped, Generic }
 fn is_flexible<C>(e: *Expr, c: C, is: fn(C, Asked, [u8]) -> bool) -> bool {
     match e.kind {
         ExprKind::Int(_, suffix, _) | ExprKind::Float(_, suffix) => suffix == None,
-        ExprKind::Null => true,
+        ExprKind::Null | ExprKind::Otherwise => true,
         ExprKind::Var(n) => is(c, Asked::Untyped, n),
         ExprKind::Unary(_, x) | ExprKind::ArrayRepeat(x, _) => is_flexible(x, c, is),
         ExprKind::Binary(op, a, b) => !gives_bool(op) && is_flexible(a, c, is) && is_flexible(b, c, is),
@@ -61,6 +62,7 @@ fn is_flexible<C>(e: *Expr, c: C, is: fn(C, Asked, [u8]) -> bool) -> bool {
         ExprKind::Block(b) => some_flexible(b.tail, c, is),
         ExprKind::Match(_, arms) => { for a in arms { if !is_flexible(a.body, c, is) { return false; } } true }
         ExprKind::If { then, els, .. } => some_flexible(then.tail, c, is) && some_flexible(els, c, is),
+        ExprKind::Chain(x, els) => is_flexible(x, c, is) && some_flexible(els, c, is),
         ExprKind::Call { name, type_args, args } => match name {
             "size_of" => is(c, Asked::Builtin, name),
             "sqrt" | "abs" | "floor" | "min" | "max" => all_flexible(args, c, is) && is(c, Asked::Builtin, name),
@@ -99,7 +101,7 @@ fn stmt_returns(s: Stmt) -> bool {
 }
 fn expr_returns(e: *Expr) -> bool {
     match e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => false,
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) | ExprKind::Otherwise => false,
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => expr_returns(a) || expr_returns(b),
         ExprKind::SliceOf(x, a, b) => expr_returns(x) || some_returns(a) || some_returns(b),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_returns(x),
@@ -111,6 +113,7 @@ fn expr_returns(e: *Expr) -> bool {
         ExprKind::If { cond, then, els } => expr_returns(cond) || block_returns(then) || some_returns(els),
         ExprKind::Variant(v) => values_return(v.fields),
         ExprKind::Match(on, arms) => { if expr_returns(on) { return true; } for a in arms { if expr_returns(a.body) { return true; } } false }
+        ExprKind::Chain(x, els) => expr_returns(x) || some_returns(els),
         ExprKind::Block(b) => block_returns(b),
     }
 }

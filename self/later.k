@@ -340,6 +340,7 @@ fn open_with(c: *Check, e: *Expr, names: [OpenName]) -> Open {
         ExprKind::If { then, els, .. } => {
             if let Some(x) = els { if let Some(y) = only_tail(then) { return open_in(c, [y, x][..], names); } }
         }
+        ExprKind::Chain(x, els) => if let Some(y) = els { return open_in(c, [x, y][..], names); },
         ExprKind::Call { name, args, .. } => if is_builtin(c, name) {
             match name {
                 "sqrt" | "abs" | "floor" => if args.len == 1 { return open_with(c, args[0], names); },

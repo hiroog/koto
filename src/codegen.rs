@@ -1604,6 +1604,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
                 scopes: Vec::new(),
                 mem_uses: HashMap::new(),
                 loops: Vec::new(),
+                chains: Vec::new(),
                 defers: Vec::new(),
                 address_only: false,
                 as_arg: false,
@@ -2059,6 +2060,7 @@ struct FnCx<'a, 'f> {
     scopes: Vec<HashMap<String, Local>>,
     mem_uses: MemUses, // locals that need memory, by name (of the function being compiled)
     loops: Vec<LoopCx>,
+    chains: Vec<(ir::Block, u32)>, // where `Otherwise` goes, and how many of them went there
     defers: Vec<Deferred>, // of the function, or of the inline fn being expanded
     ret: Ty,
     ret_to: Option<Value>, // where the function writes what it returns, if that does not fit in registers
@@ -2371,6 +2373,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             match &e.kind {
                 ExprKind::Block(Block { tail: Some(t), .. }) | ExprKind::If { then: Block { tail: Some(t), .. }, .. } => end(t),
                 ExprKind::Match(_, arms) => arms.first().map_or(e.pos, |a| end(&a.body)),
+                ExprKind::Chain(x, _) => end(x),
                 _ => e.pos,
             }
         }
@@ -3439,6 +3442,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
             ExprKind::Try(x) => self.try_expr(x, e.pos),
             ExprKind::Block(b) => self.block(b, exp),
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els.as_deref(), exp, e.pos),
+            ExprKind::Chain(x, els) => self.chain(x, els.as_deref(), exp, e.pos),
+            ExprKind::Otherwise => {
+                let (to, count) = self.chains.last_mut().expect("inside of a chain");
+                *count += 1;
+                self.b.ins().jump(*to, &[]);
+                self.term = true;
+                Ok(V::never())
+            }
             ExprKind::Call { name, type_args, args } => self.call(name, type_args, args, exp, e.pos),
             ExprKind::CallPtr(callee, args) => {
                 if let ExprKind::Field(base, m) = &callee.kind {
@@ -3538,9 +3549,31 @@ impl<'a, 'f> FnCx<'a, 'f> {
             _ => None,
         };
         let exp = from_else.as_ref().or(exp);
-        let mut result: Option<Ty> = None;
         self.enter(then_b);
         let tv = self.block(then, exp)?;
+        self.or_else(tv, then.tail.as_deref(), else_b, merge, els, exp, pos)
+    }
+
+    // Conditions with a `let` among them: `x` does the comparing, and the value if all are met.
+    fn chain(&mut self, x: &Expr, els: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let else_b = self.b.create_block();
+        let merge = self.b.create_block();
+        let from_else = match (exp, els) {
+            (None, Some(e)) => self.type_from(x, e),
+            _ => None,
+        };
+        let exp = from_else.as_ref().or(exp);
+        self.chains.push((else_b, 0));
+        let v = self.expr(x, exp)?;
+        if self.chains.pop().unwrap().1 == 0 {
+            return Ok(v); // the first condition does not go on
+        }
+        self.or_else(v, Some(x), else_b, merge, els, exp, pos)
+    }
+
+    // The rest of an `if`: `tv` is the value of its first block, which comes from `first`.
+    fn or_else(&mut self, tv: V, first: Option<&Expr>, else_b: ir::Block, merge: ir::Block, els: Option<&Expr>, exp: Option<&Ty>, pos: Pos) -> R<V> {
+        let mut result: Option<Ty> = None;
         let then_term = self.term;
         if !then_term {
             for (_, t) in self.types.leaf_list(&tv.ty) {
@@ -3556,7 +3589,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Some(e) => self.expr(e, result.as_ref().or(exp))?,
             None => V::unit(),
         };
-        let ev = match (&result, &then.tail) {
+        let ev = match (&result, first) {
             (Some(t), Some(first)) if *t != ev.ty => self.like(first, t, ev, pos),
             _ => ev,
         };
@@ -3700,6 +3733,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     _ => self.type_of(els.as_ref()?),
                 }
             }
+            ExprKind::Chain(x, els) => {
+                let ty = if self.flexible(x) { None } else { self.type_of(x) };
+                ty.or_else(|| self.type_of(els.as_ref()?))
+            }
+            ExprKind::Otherwise => None,
             ExprKind::CallPtr(f, _) if self.pop_of(e).is_some() => {
                 let ExprKind::Field(v, _) = &f.kind else { unreachable!("see pop_of") };
                 let elem = match self.type_of(v)? {
@@ -5071,7 +5109,7 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
 fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => {}
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) | ExprKind::Otherwise => {}
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
             walk_expr(l, f);
             walk_expr(r, f);
@@ -5098,6 +5136,10 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         ExprKind::Match(on, arms) => {
             walk_expr(on, f);
             arms.iter().for_each(|a| walk_expr(&a.body, f));
+        }
+        ExprKind::Chain(x, els) => {
+            walk_expr(x, f);
+            els.iter().for_each(|x| walk_expr(x, f));
         }
         ExprKind::Block(b) => walk_block(b, f),
     }
@@ -5131,7 +5173,7 @@ fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) 
     let flex = |x: &Expr| is_flexible(x, builtin, untyped, generic);
     match &e.kind {
         ExprKind::Int(_, suf, _) | ExprKind::Float(_, suf) => suf.is_none(),
-        ExprKind::Null => true,
+        ExprKind::Null | ExprKind::Otherwise => true,
         ExprKind::Var(n) => untyped(n),
         ExprKind::Unary(_, x) => flex(x),
         ExprKind::Binary(op, l, r) => {
@@ -5145,6 +5187,7 @@ fn is_flexible(e: &Expr, builtin: &dyn Fn(&str) -> bool, untyped: &dyn Fn(&str) 
         ExprKind::Block(b) => b.tail.as_deref().is_some_and(flex),
         ExprKind::Match(_, arms) => arms.iter().all(|a| flex(&a.body)),
         ExprKind::If { then, els, .. } => then.tail.as_deref().is_some_and(flex) && els.as_deref().is_some_and(flex),
+        ExprKind::Chain(x, els) => flex(x) && els.as_deref().is_some_and(flex),
         ExprKind::Call { name, type_args, args } => match name.as_str() {
             "size_of" => builtin(name),
             "sqrt" | "abs" | "floor" | "min" | "max" => args.iter().all(flex) && builtin(name),
@@ -5177,7 +5220,7 @@ fn stmt_has_return(s: &Stmt) -> bool {
 
 fn expr_has_return(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) => false,
+        ExprKind::Int(..) | ExprKind::Float(..) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::Str(_) | ExprKind::Var(_) | ExprKind::Otherwise => false,
         ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => expr_has_return(l) || expr_has_return(r),
         ExprKind::SliceOf(x, a, b) => expr_has_return(x) || a.iter().chain(b).any(|e| expr_has_return(e)),
         ExprKind::Unary(_, x) | ExprKind::Field(x, _) | ExprKind::Cast(x, _) | ExprKind::AddrOf(x) | ExprKind::ArrayRepeat(x, _) => expr_has_return(x),
@@ -5188,6 +5231,7 @@ fn expr_has_return(e: &Expr) -> bool {
         ExprKind::If { cond, then, els } => expr_has_return(cond) || block_has_return(then) || els.as_deref().is_some_and(expr_has_return),
         ExprKind::Variant(v) => v.fields.iter().any(|(_, x)| expr_has_return(x)),
         ExprKind::Match(on, arms) => expr_has_return(on) || arms.iter().any(|a| expr_has_return(&a.body)),
+        ExprKind::Chain(x, els) => expr_has_return(x) || els.as_deref().is_some_and(expr_has_return),
         ExprKind::Block(b) => block_has_return(b),
     }
 }

@@ -50,6 +50,7 @@ struct Check {
     uses: [MemUse],             // locals that need memory
     locals: *Local,             // the last one
     loops: [Loop],
+    missed: bool,               // does an `Otherwise` of the innermost `Chain` go to its `else`?
     defers: [*Deferred],
     as_arg: bool,               // the expression that comes now is an argument, a slice of an array that has no name
     term: bool,                 // the code here does not go on (after return, break, ..)

@@ -121,6 +121,10 @@ enum ExprKind {
     Cast(*Expr, *Type),
     If { cond: *Expr, then: Block, els: Option<*Expr> },
     Match(*Expr, [Arm]),
+    // if a && let P = x && b { .. } else { .. }: the conditions as `if` and `match` inside of each other, where
+    // `Otherwise` leaves them for the `else` (there is only one, and it sees no names of theirs)
+    Chain(*Expr, Option<*Expr>),
+    Otherwise,
     Block(Block),
     Try(*Expr),                                                 // x?
     AddrOf(*Expr),

@@ -135,6 +135,8 @@ fn names_in(n: *Names, e: *Expr) {
         ExprKind::If { cond, then, els } => { names_in(n, cond); names_in_block(n, then); names_in_some(n, els); }
         ExprKind::Variant(v) => { for f in v.fields { names_in(n, f.value); } }
         ExprKind::Match(on, arms) => { names_in(n, on); for mut a in arms { names_in_pattern(n, &a.pat, a.pos); names_in(n, a.body); } }
+        ExprKind::Chain(x, els) => { names_in(n, x); names_in_some(n, els); }
+        ExprKind::Otherwise => {}
         ExprKind::Block(b) => names_in_block(n, b),
         ExprKind::ArrayLit(all) => names_in_all(n, all),
     }

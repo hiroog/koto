@@ -620,35 +620,105 @@ fn let_else(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     Ok(Stmt::LetElse(keep_one(p.a, l)))
 }
 
-// after the `let` of an `if` or `while`: `pattern = value`
-struct LetCondition { on: *Expr, pat: Pattern, pos: Pos }
-fn let_condition(p: *Parser) -> Result<LetCondition, Fault> {
-    let pos = here(p);
-    let pat = pattern(p, false)?;
-    expect(p, Tok::Eq)?;
-    let on = expr(p, true)?;
-    if let ExprKind::Binary(BinOp::And | BinOp::Or, ..) = on.kind {
-        return fail(on.pos, "a `let` in a condition stands alone: put the other condition in an `if` of its own");
+// One condition of an `if` or a `while`: `pat = on` after a `let`, or only `on`. `start` is where it starts, `at` where
+// the pattern does.
+struct Cond { on: *Expr, pat: Option<Pattern>, start: Pos, at: Pos }
+
+fn no_let<T>(pos: Pos) -> Result<T, Fault> {
+    fail(pos, "a `let` in a condition is only for `if` and `while`, alone or next to others with `&&` between them (no `||`, and no `( )` around it)")
+}
+
+// After `if` or `while`: one condition, or some joined by `&&`. Those without a `let` between them are one expression,
+// so there is more than one only if there is a `let`.
+fn conditions(p: *Parser) -> Result<[Cond], Fault> {
+    let mut all: [Cond] = none();
+    let mut and = here(p);                      // the `&&` before this one
+    loop {
+        let start = here(p);
+        if eat(p, Tok::Let) {
+            let at = here(p);
+            let pat = pattern(p, false)?;
+            expect(p, Tok::Eq)?;
+            add(p.a, &all, Cond { on: binary(p, AND, true)?, pat: Some(pat), start: start, at: at });
+        } else {
+            let e = binary(p, AND, true)?;
+            let joined = all.len > 0 && is_plain(all[all.len - 1]);
+            if joined {
+                let last = &all[all.len - 1];
+                last.on = node(p, ExprKind::Binary(BinOp::And, last.on, e), and);
+            } else { add(p.a, &all, Cond { on: e, pat: None, start: start, at: start }); }
+        }
+        and = here(p);
+        if !eat(p, Tok::AndAnd) { break; }
     }
-    Ok(LetCondition { on: on, pat: pat, pos: pos })
+    if at(p, Tok::OrOr) {
+        if all.len > 1 || !is_plain(all[0]) { return no_let(here(p)); }
+        all[0].on = operators(p, all[0].on, 0, true)?;
+    }
+    Ok(all)
+}
+fn is_plain(c: Cond) -> bool { match c.pat { Some(_) => false, None => true } }
+
+// More than one condition, and what follows if all of them are met.
+// `a && let P = x && b { then }` is `if a { match x { P => if b { then } else otherwise, _ => otherwise } } else otherwise`
+fn chain(p: *Parser, all: [Cond], then: Block, start: Pos) -> *Expr {
+    let mut e = node(p, ExprKind::Block(then), start);
+    for i in 0..all.len {
+        let c = all[all.len - 1 - i];
+        let otherwise = node(p, ExprKind::Otherwise, c.start);
+        let kind = if let Some(pat) = c.pat {
+            let arms = [Arm { pat: pat, pos: c.at, body: e }, Arm { pat: Pattern::Else, pos: c.start, body: otherwise }];
+            ExprKind::Match(c.on, keep(p.a, arms[..]))
+        } else {
+            let inner = match e.kind { ExprKind::Block(b) => b, _ => Block { tail: Some(e), .. } };
+            ExprKind::If { cond: c.on, then: inner, els: Some(otherwise) }
+        };
+        e = node(p, kind, c.start);
+    }
+    e
+}
+
+// after `if`
+fn if_expr(p: *Parser, pos: Pos, ns: bool) -> Result<*Expr, Fault> {
+    let all = conditions(p)?;
+    if all.len > 1 {
+        let start = here(p);
+        let inner = chain(p, all, block(p)?, start);
+        return Ok(node(p, ExprKind::Chain(inner, else_part(p, ns)?), pos));
+    }
+    if let Some(pat) = all[0].pat { return if_let(p, all[0], pat, pos, ns); }
+    let then = block(p)?;
+    Ok(node(p, ExprKind::If { cond: all[0].on, then: then, els: else_part(p, ns)? }, pos))
+}
+
+// after `while`
+fn while_loop(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
+    let all = conditions(p)?;
+    if all.len > 1 {
+        // `loop { if .. && .. { a } else { break } }`
+        let start = here(p);
+        let inner = chain(p, all, loop_body(p)?, start);
+        let round = node(p, ExprKind::Chain(inner, Some(only(p, Stmt::Break(pos), pos))), pos);
+        return Ok(Stmt::Loop { body: Block { stmts: one_stmt(p, Stmt::Expr(round)), tail: None } });
+    }
+    if let Some(pat) = all[0].pat { return while_let(p, all[0], pat, pos); }
+    Ok(Stmt::While { cond: all[0].on, body: loop_body(p)? })
 }
 
 // `if let pattern = value { a } else { b }` is `match value { pattern => a, _ => b }`
-fn if_let(p: *Parser, pos: Pos, ns: bool) -> Result<*Expr, Fault> {
-    let c = let_condition(p)?;
+fn if_let(p: *Parser, c: Cond, pat: Pattern, pos: Pos, ns: bool) -> Result<*Expr, Fault> {
     let then = block_expr(p)?;
     let after = here(p);
     let els = if let Some(e) = else_part(p, ns)? { e } else { node(p, ExprKind::Block(Block { .. }), after) };
-    let arms = [Arm { pat: c.pat, pos: c.pos, body: then }, Arm { pat: Pattern::Else, pos: els.pos, body: els }];
+    let arms = [Arm { pat: pat, pos: c.at, body: then }, Arm { pat: Pattern::Else, pos: els.pos, body: els }];
     Ok(node(p, ExprKind::Match(c.on, keep(p.a, arms[..])), pos))
 }
 
 // `while let pattern = value { a }` is `loop { match value { pattern => a, _ => break } }`
-fn while_let(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
-    let c = let_condition(p)?;
+fn while_let(p: *Parser, c: Cond, pat: Pattern, pos: Pos) -> Result<Stmt, Fault> {
     let start = here(p);
     let body = node(p, ExprKind::Block(loop_body(p)?), start);
-    let arms = [Arm { pat: c.pat, pos: c.pos, body: body }, Arm { pat: Pattern::Else, pos: pos, body: only(p, Stmt::Break(pos), pos) }];
+    let arms = [Arm { pat: pat, pos: c.at, body: body }, Arm { pat: Pattern::Else, pos: pos, body: only(p, Stmt::Break(pos), pos) }];
     let round = node(p, ExprKind::Match(c.on, keep(p.a, arms[..])), pos);
     Ok(Stmt::Loop { body: Block { stmts: one_stmt(p, Stmt::Expr(round)), tail: None } })
 }
@@ -710,12 +780,7 @@ fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<Stmt>, Fault> {
             expect(p, Tok::Semi)?;
             return Ok(Some(Stmt::Let { name: name, mutable: mutable, ty: t, init: init, pos: pos }));
         }
-        Tok::While => {
-            bump(p);
-            if eat(p, Tok::Let) { return Ok(Some(while_let(p, pos)?)); }
-            let cond = expr(p, true)?;
-            return Ok(Some(Stmt::While { cond: cond, body: loop_body(p)? }));
-        }
+        Tok::While => { bump(p); return Ok(Some(while_loop(p, pos)?)); }
         Tok::Loop => { bump(p); return Ok(Some(Stmt::Loop { body: loop_body(p)? })); }
         Tok::For => { bump(p); return Ok(Some(for_loop(p, pos)?)); }
         Tok::Break => { may_leave(p, "break")?; bump(p); expect(p, Tok::Semi)?; return Ok(Some(Stmt::Break(pos))); }
@@ -756,7 +821,7 @@ fn stmt(p: *Parser, tail: *Option<*Expr>) -> Result<Option<Stmt>, Fault> {
 }
 
 fn has_block(e: *Expr) -> bool {
-    match e.kind { ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_) => true, _ => false }
+    match e.kind { ExprKind::If { .. } | ExprKind::Chain(..) | ExprKind::Match(..) | ExprKind::Block(_) => true, _ => false }
 }
 
 fn loop_body(p: *Parser) -> Result<Block, Fault> {
@@ -798,7 +863,7 @@ fn defer_stmt(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
         let s = if let Some(op) = assign_op(p) {
             Stmt::Assign { target: e, op: op, value: expr(p, false)?, pos: start }
         } else {
-            ended = match e.kind { ExprKind::If { .. } | ExprKind::Match(..) => true, _ => false };
+            ended = match e.kind { ExprKind::If { .. } | ExprKind::Chain(..) | ExprKind::Match(..) => true, _ => false };
             Stmt::Expr(e)
         };
         if !eat(p, Tok::Semi) && !ended { expect(p, Tok::Semi)?; }
@@ -812,12 +877,13 @@ fn defer_stmt(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
 fn expr(p: *Parser, no_struct: bool) -> Result<*Expr, Fault> { binary(p, 0, no_struct) }
 
 struct OpInfo { op: BinOp, prec: i32 }
+const AND: i32 = 2;              // how tightly `&&` binds
 fn info(op: BinOp, prec: i32) -> Option<OpInfo> { Some(OpInfo { op: op, prec: prec }) }
 
 fn binop_info(t: *Tok) -> Option<OpInfo> {
     match t {
         Tok::OrOr => info(BinOp::Or, 1),
-        Tok::AndAnd => info(BinOp::And, 2),
+        Tok::AndAnd => info(BinOp::And, AND),
         Tok::EqEq => info(BinOp::Eq, 3),
         Tok::Ne => info(BinOp::Ne, 3),
         Tok::Lt => info(BinOp::Lt, 3),
@@ -1023,15 +1089,10 @@ fn primary(p: *Parser, ns: bool) -> Result<*Expr, Fault> {
             return Ok(e);
         }
         Tok::LBracket => return array(p, pos),
-        Tok::If => {
-            if eat(p, Tok::Let) { return if_let(p, pos, ns); }
-            let cond = expr(p, true)?;
-            let then = block(p)?;
-            ExprKind::If { cond: cond, then: then, els: else_part(p, ns)? }
-        }
+        Tok::If => return if_expr(p, pos, ns),
         Tok::Match => return match_arms(p, pos),
         Tok::Ident(name) => return named(p, name, pos, ns),
-        Tok::Let => return fail(pos, "a `let` in a condition stands alone, right after `if` or `while`"),
+        Tok::Let => return no_let(pos),
         _ => return stop(p, pos, "expected expression, found {}", shown_tok(p.a, t[0])),
     };
     Ok(node(p, kind, pos))

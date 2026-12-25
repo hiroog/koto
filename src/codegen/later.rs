@@ -308,6 +308,7 @@ impl FnCx<'_, '_> {
             },
             ExprKind::Block(b) if only_tail(b).is_some() => self.open_with(only_tail(b).unwrap(), names),
             ExprKind::If { then, els: Some(els), .. } if only_tail(then).is_some() => self.open_in(&[only_tail(then).unwrap(), els], names),
+            ExprKind::Chain(x, Some(els)) => self.open_in(&[x, els], names),
             ExprKind::Call { name, args, .. } if self.is_builtin(name) => match (name.as_str(), args.as_slice()) {
                 ("sqrt" | "abs" | "floor", [x]) => self.open_with(x, names),
                 ("min" | "max", [x, y]) => self.open_in(&[x, y], names),

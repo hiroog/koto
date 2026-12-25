@@ -45,7 +45,7 @@ pub fn short(debug: &str) -> String {
                 if numbers[2] != "0" {
                     out += &format!("@{}", numbers[2]);
                 }
-            } else if word == "Some" && ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"].iter().any(|t| rest.starts_with(&format!("(\"{t}\")"))) {
+            } else if word == "Some" && out.rfind('(').is_some_and(|k| out[..k].ends_with("Int") || out[..k].ends_with("Float")) && ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"].iter().any(|t| rest.starts_with(&format!("(\"{t}\")"))) {
                 n += rest.find(')').unwrap() + 1;
                 out += &s[..n].replace('"', "").replace('i', "I").replace('u', "U").replace('f', "F"); // as the variants of Num
             } else {

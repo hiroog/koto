@@ -2935,6 +2935,98 @@ fn main() -> i64 {
     }
 }
 
+// `if let P = a && x > 0 { .. }`, `while i < n && let P = f(i) { .. }`: the conditions from left to right, up to the first
+// that is not met; then the `else`, which is there once
+#[test]
+fn conditions_with_let() {
+    let code = r#"
+enum One { A(i64) }
+enum Shape { Dot, Pair(i64, i64), Rect { w: i64, h: i64 } }
+fn get(n: i64) -> Option<i64> { print("get {}", n); if n > 0 { Some(n) } else { None } }
+fn yes(n: i64, b: bool) -> bool { print("yes {}", n); b }
+fn pick(n: i64, m: i64) -> i64 {
+    if let Some(x) = get(n) && x > 2 && let Some(y) = get(m) && y > x { x * 100 + y } else if n == 1 { -1 } else { -2 }
+}
+fn only(n: i64) -> i64 { if yes(n, n > 4) && let One::A(x) = One::A(n) { x } else { 7 } }
+fn both(a: bool, b: bool, o: Option<i64>) -> i64 { if yes(1, a) && yes(2, b) && let Some(x) = o && yes(3, x > 1) && yes(4, x > 2) { return x; } 0 }
+fn first(all: [i64]) -> i64 {
+    let mut i = 0;
+    while i < all.len && let Some(x) = get(all[i]) && x != 9 { i += 1; defer print("-"); if x == 4 { continue; } if x == 5 { break; } print("+"); }
+    i
+}
+fn nest(a: Option<i64>, b: Option<i64>) -> i64 {
+    let x = 1000;
+    if let Some(x) = a && x > 1 { if let Some(y) = b && y > x { y } else { x } } else { x }
+}
+fn risky(o: Option<i64>, p: Option<Option<i64>>) -> Option<i64> { if let Some(x) = o && let Some(y) = p? && y > x { return Some(y); } Some(0) }
+fn area(s: Shape) -> i64 { if let Shape::Rect { w, h } | Shape::Pair(h, w) = s && w > h { w * h } else { 0 } }
+inline fn bigger(o: Option<i64>, n: i64) -> bool { if let Some(x) = o && x > n { return true; } false }
+fn last(v: *Vec<i64>) -> i64 { let mut t = 0; while t < 10 && let Some(x) = v.pop() { t += x; } t }
+fn text(s: [u8], o: Option<[u8]>) -> [u8] { if let "a" | "b" = s && let Some(t) = o && t.len > 1 { t } else { "none" } }
+fn main() {
+    print(pick(3, 4)); print(pick(3, 2)); print(pick(1, 4)); print(pick(0, 4));
+    print(only(5)); print(only(4));
+    print(both(true, true, Some(3))); print(both(true, false, Some(3))); print(both(true, true, Some(2))); print(both(true, true, None));
+    print(first([1, 4, 2, 9, 3][..])); print(first([1, 5, 2][..])); print(first([1][..]));
+    print("{} {} {}", nest(Some(3), Some(4)), nest(Some(3), None), nest(Some(1), None));
+    print("{} {} {}", risky(Some(1), Some(Some(2))) == Some(2), risky(Some(1), None) == None, risky(None, None) == Some(0));
+    print("{} {} {}", area(Shape::Rect { w: 4, h: 3 }), area(Shape::Pair(2, 3)), area(Shape::Dot));
+    if bigger(Some(3), 2) && !bigger(Some(3), 3) && let None = get(0) { print("bigger"); }
+    let mut v: Vec<i64> = Vec::new(); v.push(1); v.push(7); v.push(4); print(last(&v)); print(v.len);
+    print("{} {} {}", text("b", Some("xy")), text("b", Some("x")), text("c", Some("xy")));
+    let mut o = Some(5);
+    if let Some(mut n) = o && n > 4 { n += 10; }
+    if o == Some(15) && let Some(n) = o { print(n); }
+    let small: i32 = 3;
+    let mut a = if small > 2 && let Some(_) = o { 1 } else { small };           // the type comes from the `else`
+    let two = Some(2); let mut b = if let Some(n) = two && n > 1 { n } else { 0 }; b = small;   // or from a later use
+    print("{} {}", a, b);
+    if let true = small == 3 && let Some(1..=20) = o { print("range"); } else { print("no"); }
+    let c = (if small > 2 && let Some(n) = o { n } else { 0 }) + 1; print(c);
+    if small > 2 && let Some(n) = o { }
+    -c;
+}
+"#;
+    let want = "get 3\nget 4\n304\nget 3\nget 2\n-2\nget 1\n-1\nget 0\n-2\nyes 5\n5\nyes 4\n7\n\
+        yes 1\nyes 2\nyes 3\nyes 4\n3\nyes 1\nyes 2\n0\nyes 1\nyes 2\nyes 3\nyes 4\n0\nyes 1\nyes 2\n0\n\
+        get 1\n+\n-\nget 4\n-\nget 2\n+\n-\nget 9\n3\nget 1\n+\n-\nget 5\n-\n2\nget 1\n+\n-\n1\n\
+        4 3 1000\n1 1 1\n12 6 0\nget 0\nbigger\n11\n1\nxy none none\n15\n1 3\nrange\n16\n";
+    let d = dir("conditions_with_let");
+    let src = source(&d, "conditions.k", code);
+    for flags in [&["--verify"][..], &["--debug", "--verify"], &["--opt=none", "--verify"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!((text(&o.stdout), text(&o.stderr), o.status.code()), (want.to_string(), String::new(), Some(0)));
+        }
+    }
+    let only = "a `let` in a condition is only for `if` and `while`";
+    for (code, want) in [
+        ("if let Some(x) = o() || true { }", only),
+        ("if true || let Some(x) = o() { }", only),
+        ("if true || true && let Some(x) = o() { }", only),
+        ("if true && let Some(x) = o() || true { }", only),
+        ("if (let Some(x) = o()) { }", only),
+        ("if true && (let Some(x) = o() && x > 1) { }", only),
+        ("if !let Some(x) = o() { }", only),
+        ("while true || let Some(x) = o() { }", only),
+        ("let b = true && let Some(x) = o();", only),
+        ("if x > 1 && let Some(x) = o() { }", "unknown variable `x`"),
+        ("if let Some(x) = o() && x > 1 { } else { print(x); }", "unknown variable `x`"),
+        ("if let Some(x) = o() && x > 1 { } print(x);", "unknown variable `x`"),
+        ("if let Some(x) = o() && x { }", "if condition: expected `bool`, found `i32`"),
+        ("while let Some(x) = o() && x { }", "if condition: expected `bool`, found `i32`"),
+        ("if true && let Some(x) = o() { x }", "`if` without `else` must have type `()`, found `i32`"),
+        ("let y = if true && let Some(x) = o() { x } else { true };", "`if` branches differ: `i32` vs `bool`"),
+        ("if true && let 1 = o() { }", "a pattern cannot compare a `Option<i32>`"),
+        ("if true && let Some(x) = o() { r() } else { r() } o();", "nothing looks at it"),
+        ("while true && let Some(x) = o() { r() }", "nothing looks at it"),
+        ("if true && let Some(x) = o() { 1 } else { 2 } - 1;", "would be lost"),
+        ("if true && let Some(x) = o() { 1 } else { 2 } + 1;", "ends after its `}`"),
+    ] {
+        let e = compile_error(&d, &format!("fn o() -> Option<i32> {{ None }} fn r() -> Result<i32, i32> {{ Ok(1) }}\nfn main() {{ {code} }}"));
+        assert!(e.contains(want), "{code}\n{e}");
+    }
+}
+
 #[test]
 fn result_errors() {
     let d = dir("result_errors");
@@ -2951,8 +3043,6 @@ fn result_errors() {
         ("fn f(x: ()) { }", "expected identifier"),
         ("enum L<T> { E, I(T, *T) } fn f(x: L<()>) { }", "`T` in `L<T>` cannot be `()`"),
         ("fn f() { let p: fn(i32) = exit; }", "expected `fn(i32)`, found `fn(i32) -> !`"),
-        ("fn f() { if let Some(x) = o() && true { } }", "a `let` in a condition stands alone"),
-        ("fn f() { if true && let Some(x) = o() { } }", "a `let` in a condition stands alone"),
         ("fn f() { if let Some(x) = o() { x } }", "`if` without `else` must have type `()`, found `i32`"),
         ("fn f() -> i32 { if let Some(x) = o() { x } else { true } }", "`if` branches differ: `i32` vs `bool`"),
         ("fn f() { if let x = o() { } }", "`x` is not a constant"),

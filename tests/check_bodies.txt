@@ -614,3 +614,29 @@ fn id<T>(x: T, y: T) -> T { x } fn main() { let mut b = [0u8; 9]; id(1, format(&
 let p = &fixed[0]; null == null; null < p; p != null; null == 1;
 print("{:05}", 1); print("{:0}", 1); print("{:05}", "a"); print("{:05.1}", 1.5); print("{:x5}", 1); print("{:05x}", 1);
 inline fn alike<T>(x: T, y: T) -> bool { x == y } fn outer() { alike("a", "b"); } fn main() { }
+if true && let Some(x) = Some(1) { print(x); }
+if true && let Some(x) = Some(1) { x } else { 2.5 };
+if let Some(x) = Some(1) && x > 0 { x }
+if let Some(x) = Some(1) && x { }
+if let Some(x) = Some(1) && x > 0 { print(x); } else { print(x); } print(x);
+let n: i32 = 3; let x = if n > 2 && let Some(_) = Some(1) { 1 } else { n }; let y: i64 = x;
+let mut a = if let Some(n) = Some(2) && n > 1 { n } else { 0 }; let b: i32 = 4; a = b; let c: i64 = a;
+let mut a = if more(1) > 0 && let Some(n) = Some(2) { n } else { 5 }; let b: u8 = 4; a = b; a = 1.5;
+let mut o = Some(5); if let Some(mut n) = o && n > 1 { n += 1; } let p = Some(5); if let Some(mut n) = p && n > 1 { n += 1; }
+if more(1) > 0 && let Some(x) = Some(1) { risky(x) } else { risky(2) } more(1);
+while more(1) > 0 && let Ok(x) = risky(1) { risky(x) }
+while let Ok(x) = risky(1) && x > 0 { if x == 2 { break; } if x == 3 { continue; } return; } let x: i64 = 1.5;
+if stop() && let Some(x) = Some(1) { let y: i64 = 1.5; }
+if let Some(x) = Some(stop()) && x { let y: i64 = 1.5; }
+if more(1) > 0 && let Some(x) = Some(1) && stop() { let y: i64 = 1.5; } else { let z: i64 = 2.5; }
+let x = if more(1) > 0 && let Some(x) = Some(1) { return; } else { 3 }; let y: i32 = x;
+let x = if more(1) > 0 && let Some(x) = Some(1) { x } else { return; }; let y: i32 = x;
+if more(1) > 0 && let Some(x) = Some(1) { return; } else { return; } let y: i64 = 1.5;
+let x = if more(1) > 0 && let Some(x) = Some(1) && let Ok(y) = risky(x) { [x, y] } else { [0; 3] };
+let x = 1.5; if more(1) > 0 && let Some(x) = Some(x) && x > 1.0 { let y: i64 = x; } else { let y: i64 = x; }
+let x: Option<u8> = if more(1) > 0 && let Some(_) = Some(1) { Some(3) } else { None }; let y: Option<i64> = if true && let Some(_) = Some(1) { Some(300) } else { Some(1.5) };
+let mut p: [u8] = "a"; p = if let "a" = p && let Some(q) = Some("b") { q } else { "c" }; let q: i64 = if true && let "a" = p { "b" } else { "c" };
+enum One { X(i64) } fn main() { let y = if let One::X(a) = One::X(1) && a > 0 { a } else { 2 }; let z = if y > 0 && let One::X(a) = One::X(1) { a } else { 2.5 }; }
+enum One { X(i64) } fn main() { let y = if let One::X(a) = One::X(1) && let One::X(b) = One::X(2) { a + b } else { 2.5 }; print(y); }
+fn f(o: Option<i64>) -> Option<i64> { if more(1) > 0 && let Some(x) = o? { return Some(x); } None }
+fn f(o: Option<Option<i64>>) -> Option<i64> { if more(1) > 0 && let Some(x) = o? { return Some(x); } let y: i32 = 1.5; None }

@@ -295,6 +295,10 @@ pub enum ExprKind {
     Cast(Box<Expr>, TypeAst),
     If { cond: Box<Expr>, then: Block, els: Option<Box<Expr>> },
     Match(Box<Expr>, Vec<Arm>),
+    // `if a && let P = x && b { .. } else { .. }`: the conditions as `if` and `match` inside of each
+    // other, where `Otherwise` leaves them for the `else` (there is only one, and it sees no names of theirs)
+    Chain(Box<Expr>, Option<Box<Expr>>),
+    Otherwise,
     Block(Block),
     Try(Box<Expr>),                // `x?`: the value in an `Option` or `Result`; without one, return
     AddrOf(Box<Expr>),             // &place

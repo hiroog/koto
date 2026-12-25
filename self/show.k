@@ -171,6 +171,8 @@ fn tree(o: Out, e: *Expr) {
         ExprKind::Cast(a, t) => { o.append("Cast("); tree(o, a); sep(o); ty_of(o, t); o.push(')'); }
         ExprKind::If { cond, then, els } => { o.append("If("); tree(o, cond); sep(o); block_of(o, then); sep(o); option(o, els, tree); o.push(')'); }
         ExprKind::Match(on, arms) => { o.append("Match("); tree(o, on); sep(o); list(o, arms, arm); o.push(')'); }
+        ExprKind::Chain(x, els) => { o.append("Chain("); tree(o, x); sep(o); option(o, els, tree); o.push(')'); }
+        ExprKind::Otherwise => o.append("Otherwise"),
         ExprKind::Block(b) => { o.append("Block("); block_of(o, b); o.push(')'); }
         ExprKind::Try(a) => trees(o, "Try", [a][..]),
         ExprKind::AddrOf(a) => trees(o, "AddrOf", [a][..]),

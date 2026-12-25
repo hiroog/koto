@@ -13,6 +13,15 @@ pub struct Parser {
 
 type R<T> = Result<T, CompileError>;
 
+// One condition of an `if` or a `while`, and where it starts.
+enum Cond {
+    Is(Expr, Pos),
+    Let { on: Expr, pat: Pattern, at: Pos, pos: Pos }, // `let pat = on`; at: that of the pattern
+}
+
+const AND: u8 = 2; // how tightly `&&` binds
+const LET_IN_CONDITION: &str = "a `let` in a condition is only for `if` and `while`, alone or next to others with `&&` between them (no `||`, and no `( )` around it)";
+
 // With `use "arena.k" as arena;` in the file, `arena::release` is one name from here on, and can
 // be wherever `release` can. Everywhere else `a::b` is a variant of the enum `a`.
 fn join_names(toks: Vec<(Tok, Pos)>) -> Vec<(Tok, Pos)> {
@@ -651,21 +660,102 @@ impl Parser {
         Ok(Stmt::LetElse(Box::new(LetElse { pat, pat_pos, ty, init, els, els_pos, pos })))
     }
 
-    // after the `let` of an `if` or `while`: `pattern = value`
-    fn let_condition(&mut self) -> R<(Expr, Pattern, Pos)> {
-        let at = self.pos();
-        let pat = self.pattern(false)?;
-        self.expect(Tok::Eq)?;
-        let on = self.expr(true)?;
-        if let ExprKind::Binary(BinOp::And | BinOp::Or, ..) = on.kind {
-            return err(on.pos, "a `let` in a condition stands alone: put the other condition in an `if` of its own");
+    // After `if` or `while`: one condition, or some joined by `&&`. Those without a `let` between them
+    // are one expression, so there is more than one only if there is a `let`.
+    fn conditions(&mut self) -> R<Vec<Cond>> {
+        let mut all: Vec<Cond> = Vec::new();
+        let mut and = self.pos(); // the `&&` before this one
+        loop {
+            let pos = self.pos();
+            if self.eat(&Tok::Let) {
+                let at = self.pos();
+                let pat = self.pattern(false)?;
+                self.expect(Tok::Eq)?;
+                let on = self.binary(AND, true)?;
+                all.push(Cond::Let { on, pat, at, pos });
+            } else {
+                let e = self.binary(AND, true)?;
+                match all.last_mut() {
+                    Some(Cond::Is(before, _)) => {
+                        let l = std::mem::replace(before, Expr { kind: ExprKind::Null, pos });
+                        *before = Expr { kind: ExprKind::Binary(BinOp::And, Box::new(l), Box::new(e)), pos: and };
+                    }
+                    _ => all.push(Cond::Is(e, pos)),
+                }
+            }
+            and = self.pos();
+            if !self.eat(&Tok::AndAnd) {
+                break;
+            }
         }
-        Ok((on, pat, at))
+        if self.peek() == &Tok::OrOr {
+            let [Cond::Is(..)] = all.as_slice() else { return err(self.pos(), LET_IN_CONDITION) };
+            let Some(Cond::Is(e, pos)) = all.pop() else { unreachable!("seen above") };
+            all.push(Cond::Is(self.operators(e, 0, true)?, pos));
+        }
+        Ok(all)
+    }
+
+    // More than one condition, and what follows if all of them are met.
+    // `a && let P = x && b { then }` is `if a { match x { P => if b { then } else otherwise, _ => otherwise } } else otherwise`
+    fn chain(all: Vec<Cond>, then: Block, start: Pos) -> Box<Expr> {
+        let mut then = Expr { kind: ExprKind::Block(then), pos: start };
+        for c in all.into_iter().rev() {
+            let otherwise = |pos| Expr { kind: ExprKind::Otherwise, pos };
+            then = match c {
+                Cond::Let { on, pat, at, pos } => {
+                    let arms = vec![Arm { pat, pos: at, body: then }, Arm { pat: Pattern::Else, pos, body: otherwise(pos) }];
+                    Expr { kind: ExprKind::Match(Box::new(on), arms), pos }
+                }
+                Cond::Is(cond, pos) => {
+                    let then = match then.kind {
+                        ExprKind::Block(b) => b,
+                        _ => Block { stmts: Vec::new(), tail: Some(Box::new(then)) },
+                    };
+                    Expr { kind: ExprKind::If { cond: Box::new(cond), then, els: Some(Box::new(otherwise(pos))) }, pos }
+                }
+            };
+        }
+        Box::new(then)
+    }
+
+    // after `if`
+    fn if_expr(&mut self, ns: bool) -> R<ExprKind> {
+        let mut all = self.conditions()?;
+        if all.len() > 1 {
+            let start = self.pos();
+            let inner = Self::chain(all, self.block()?, start);
+            return Ok(ExprKind::Chain(inner, self.else_part(ns)?.map(Box::new)));
+        }
+        match all.remove(0) {
+            Cond::Is(cond, _) => {
+                let then = self.block()?;
+                let els = self.else_part(ns)?.map(Box::new);
+                Ok(ExprKind::If { cond: Box::new(cond), then, els })
+            }
+            Cond::Let { on, pat, at, .. } => self.if_let(on, pat, at, ns),
+        }
+    }
+
+    // after `while`
+    fn while_loop(&mut self, pos: Pos) -> R<Stmt> {
+        let mut all = self.conditions()?;
+        if all.len() > 1 {
+            // `loop { if .. && .. { a } else { break } }`
+            let start = self.pos();
+            let inner = Self::chain(all, self.loop_body()?, start);
+            let done = Expr { kind: ExprKind::Block(Block { stmts: vec![Stmt::Break(pos)], tail: None }), pos };
+            let round = Expr { kind: ExprKind::Chain(inner, Some(Box::new(done))), pos };
+            return Ok(Stmt::Loop { body: Block { stmts: vec![Stmt::Expr(round)], tail: None } });
+        }
+        match all.remove(0) {
+            Cond::Is(cond, _) => Ok(Stmt::While { cond, body: self.loop_body()? }),
+            Cond::Let { on, pat, at, .. } => self.while_let(on, pat, at, pos),
+        }
     }
 
     // `if let pattern = value { a } else { b }` is `match value { pattern => a, _ => b }`
-    fn if_let(&mut self, ns: bool) -> R<ExprKind> {
-        let (on, pat, at) = self.let_condition()?;
+    fn if_let(&mut self, on: Expr, pat: Pattern, at: Pos, ns: bool) -> R<ExprKind> {
         let pos = self.pos();
         let then = Expr { kind: ExprKind::Block(self.block()?), pos };
         let pos = self.pos();
@@ -675,8 +765,7 @@ impl Parser {
     }
 
     // `while let pattern = value { a }` is `loop { match value { pattern => a, _ => break } }`
-    fn while_let(&mut self, pos: Pos) -> R<Stmt> {
-        let (on, pat, at) = self.let_condition()?;
+    fn while_let(&mut self, on: Expr, pat: Pattern, at: Pos, pos: Pos) -> R<Stmt> {
         let start = self.pos();
         let body = Expr { kind: ExprKind::Block(self.loop_body()?), pos: start };
         let done = Expr { kind: ExprKind::Block(Block { stmts: vec![Stmt::Break(pos)], tail: None }), pos };
@@ -735,13 +824,7 @@ impl Parser {
                 }
                 Tok::While => {
                     self.bump();
-                    if self.eat(&Tok::Let) {
-                        stmts.push(self.while_let(pos)?);
-                        continue;
-                    }
-                    let cond = self.expr(true)?;
-                    let body = self.loop_body()?;
-                    stmts.push(Stmt::While { cond, body });
+                    stmts.push(self.while_loop(pos)?);
                 }
                 Tok::Loop => {
                     self.bump();
@@ -804,7 +887,7 @@ impl Parser {
                     } else if self.peek() == &Tok::RBrace {
                         tail = Some(Box::new(e));
                         break;
-                    } else if matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_)) {
+                    } else if matches!(e.kind, ExprKind::If { .. } | ExprKind::Chain(..) | ExprKind::Match(..) | ExprKind::Block(_)) {
                         stmts.push(Stmt::Expr(e));
                     } else {
                         return err(self.pos(), format!("expected `;`, found {:?}", self.peek()));
@@ -855,7 +938,7 @@ impl Parser {
                 Some(op) => Stmt::Assign { target: e, op, value: self.expr(false)?, pos: at },
                 None => Stmt::Expr(e),
             };
-            if !self.eat(&Tok::Semi) && !matches!(&s, Stmt::Expr(e) if matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..))) {
+            if !self.eat(&Tok::Semi) && !matches!(&s, Stmt::Expr(e) if matches!(e.kind, ExprKind::If { .. } | ExprKind::Chain(..) | ExprKind::Match(..))) {
                 self.expect(Tok::Semi)?;
             }
             Block { stmts: vec![s], tail: None }
@@ -872,7 +955,7 @@ impl Parser {
     fn binop_info(t: &Tok) -> Option<(BinOp, u8)> {
         Some(match t {
             Tok::OrOr => (BinOp::Or, 1),
-            Tok::AndAnd => (BinOp::And, 2),
+            Tok::AndAnd => (BinOp::And, AND),
             Tok::EqEq => (BinOp::Eq, 3),
             Tok::Ne => (BinOp::Ne, 3),
             Tok::Lt => (BinOp::Lt, 3),
@@ -971,7 +1054,7 @@ impl Parser {
                 }
                 // `obj.v.Method(..)`, `table[i](..)`, `get()(..)`; not after `if {}` / `{}`,
                 // where `(` starts the next statement
-                Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Match(..) | ExprKind::Block(_)) => {
+                Tok::LParen if !matches!(e.kind, ExprKind::If { .. } | ExprKind::Chain(..) | ExprKind::Match(..) | ExprKind::Block(_)) => {
                     self.bump();
                     let args = self.call_args()?;
                     let kind = match e.kind {
@@ -1080,13 +1163,7 @@ impl Parser {
                     ExprKind::ArrayLit(elems)
                 }
             }
-            Tok::If if self.eat(&Tok::Let) => self.if_let(ns)?,
-            Tok::If => {
-                let cond = self.expr(true)?;
-                let then = self.block()?;
-                let els = self.else_part(ns)?.map(Box::new);
-                ExprKind::If { cond: Box::new(cond), then, els }
-            }
+            Tok::If => self.if_expr(ns)?,
             Tok::Match => self.match_arms()?,
             Tok::Ident(name) if self.peek() == &Tok::ColonColon && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 self.bump();
@@ -1125,7 +1202,7 @@ impl Parser {
                     ExprKind::Var(name)
                 }
             }
-            Tok::Let => return err(pos, "a `let` in a condition stands alone, right after `if` or `while`"),
+            Tok::Let => return err(pos, LET_IN_CONDITION),
             t => return err(pos, format!("expected expression, found {:?}", t)),
         };
         Ok(Expr { kind, pos })

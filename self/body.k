@@ -308,6 +308,7 @@ fn end_of(e: *Expr) -> Pos {
         ExprKind::Block(b) => if let Some(x) = b.tail { return end_of(x); },
         ExprKind::If { then, .. } => if let Some(x) = then.tail { return end_of(x); },
         ExprKind::Match(_, arms) => if arms.len > 0 { return end_of(arms[0].body); },
+        ExprKind::Chain(x, _) => return end_of(x),
         _ => {}
     }
     e.pos
@@ -799,6 +800,8 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<*Ty, Fault> {
         ExprKind::Try(x) => try_expr(c, x, e.pos),
         ExprKind::Block(b) => block(c, b, exp),
         ExprKind::If { cond, then, els } => if_expr(c, cond, then, els, exp, e.pos),
+        ExprKind::Chain(x, els) => chain(c, x, els, exp, e.pos),
+        ExprKind::Otherwise => { c.missed = true; c.term = true; Ok(t.never) }
         ExprKind::Call { name, type_args, args } => call(c, name, type_args, args, exp, e.pos),
         ExprKind::CallPtr(callee, args) => {
             let mut name: [u8] = "function pointer";
@@ -859,14 +862,32 @@ fn if_expr(c: *Check, cond: *Expr, then: Block, els: Option<*Expr>, want: *Ty, p
     expect_ty(c, cond.pos, c.t.bool, v, "if condition")?;
     let mut exp = want;
     if exp == null { if let Some(x) = then.tail { if let Some(y) = els { exp = type_from(c, x, y); } } }
+    let got = block(c, then, exp)?;
+    or_else(c, got, then.tail, els, exp, pos)
+}
+
+// Conditions with a `let` among them: `x` does the comparing, and has the value if all are met.
+fn chain(c: *Check, x: *Expr, els: Option<*Expr>, want: *Ty, pos: Pos) -> Result<*Ty, Fault> {
+    let mut exp = want;
+    if exp == null { if let Some(y) = els { exp = type_from(c, x, y); } }
+    let outer = c.missed;
+    c.missed = false;
+    let got = expr(c, x, exp)?;
+    let missed = c.missed;
+    c.missed = outer;
+    if !missed { return Ok(got); }              // the first condition does not go on
+    or_else(c, got, Some(x), els, exp, pos)
+}
+
+// The rest of an `if`: its first block has the type `got`, and that comes from `first`.
+fn or_else(c: *Check, got: *Ty, first: Option<*Expr>, els: Option<*Expr>, exp: *Ty, pos: Pos) -> Result<*Ty, Fault> {
     let mut result: *Ty = null;
-    let first = block(c, then, exp)?;
     let then_term = c.term;
-    if !then_term { result = first; }
+    if !then_term { result = got; }
     c.term = false;
     let mut second = c.t.unit;
     if let Some(x) = els { second = expr(c, x, if result != null { result } else { exp })?; }
-    if let Some(x) = then.tail { if result != null && result != second { second = like(c, x, result, second, pos); } }
+    if let Some(x) = first { if result != null && result != second { second = like(c, x, result, second, pos); } }
     if c.term {
         c.term = then_term;
         return Ok(if then_term { c.t.never } else { result });
@@ -996,6 +1017,11 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
             if let Some(x) = then.tail { if then.stmts.len == 0 && !flexible(c, x) { return type_of(c, x); } }
             type_of_some(c, els)
         }
+        ExprKind::Chain(x, els) => {
+            let ty = if flexible(c, x) { null } else { type_of(c, x) };
+            if ty != null { ty } else { type_of_some(c, els) }
+        }
+        ExprKind::Otherwise => null,
         ExprKind::CallPtr(f, _) => {
             let v = pop_of(c, e);
             if v != null {

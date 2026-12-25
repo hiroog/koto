@@ -236,6 +236,11 @@ impl Names {
                     self.expr(&a.body);
                 }
             }
+            ExprKind::Chain(x, els) => {
+                self.expr(x);
+                els.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::Otherwise => {}
             ExprKind::Block(b) => self.block(b),
             ExprKind::ArrayLit(xs) => xs.iter().for_each(|x| self.expr(x)),
         }

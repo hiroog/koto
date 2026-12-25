@@ -511,6 +511,8 @@ fn expr(w: *Walk, e: *Expr) -> Result<(), Fault> {
         ExprKind::Variant(v) => { rename(w, w.types, &v.ty, pos)?; for f in v.fields { expr(w, f.value)?; } }
         ExprKind::Cast(x, t) => { expr(w, x)?; ty(w, t)?; }
         ExprKind::If { cond, mut then, els } => { expr(w, cond)?; block(w, &then)?; some_expr(w, els)?; }
+        ExprKind::Chain(x, els) => { expr(w, x)?; some_expr(w, els)?; }
+        ExprKind::Otherwise => {}
         ExprKind::Match(on, arms) => {
             expr(w, on)?;
             let outer = w.locals.len;
