@@ -15,7 +15,7 @@ target\release\koto.exe examples\nbody.k --asm                 # 生成された
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
 target\release\koto.exe examples\basics.k --debug              # デバッグビルド: 添字の範囲を検査する(build でも同じ)
 target\release\koto.exe examples\count_names.k -- examples\scene.k   # `--` の後ろはプログラムの引数(v0.22)
-cargo test --release                                           # tests\run.rs(JIT と exe の両方で動かして確かめる)
+cargo test --release                                           # tests\run.rs(JIT と exe の両方で動かして確かめる)、ほかは self\ と Rust 版の比較
 ```
 オプション: `--opt=none|speed`(既定 speed)、`--debug`(添字を検査する。v0.15)、`--verify`(Cranelift IR 検証を有効化)、`--linker=msvc|lld`(exe 出力時。既定は msvc)、
 `--gui`(exe 出力時。Windows サブシステムで、コンソールウィンドウを出さない。開始点は同じ `main`)
@@ -2657,7 +2657,7 @@ koto self\typed.k -- --time 200 examples\enums.k  # 200 回のうちの、一番
 | `unused.k`、`format.k`、`lists.k` | 使われない総称関数の中の名前、書式の文字列、並びの小さな関数 |
 
 - 型は1つにつき1つの `*Ty` だけを作るので、同じ型かはポインタを比べれば分かる
-- 機械語は作らないので、値の置き場所(レジスタかメモリか)は持たない。`match` の比べる順番は、誤りの文に要るので Rust 版と同じに作る
+- この時は機械語を作らなかった。今は同じコードが機械語の元も作る(下の「コード生成」)
 
 **比べ方**(`tests/check.rs`): テストのときだけ、Rust 版が見つけたことを `src/codegen/trace.rs` が書き出す(`#[cfg(test)]`。普通のコンパイラには入らない)。
 比べるのは、struct と enum の並べ方、定数の値、関数の型、**調べた順に、すべての式の位置と型**、型から作られた関数。誤りがあれば、その文と位置。
@@ -2676,7 +2676,7 @@ koto self\typed.k -- --time 200 examples\enums.k  # 200 回のうちの、一番
 **テストが壊れに気づくか**: koto 側の `==` や `true` などを乱数で選び、1か所ずつ壊した。始めは 400 通りのうち 42 が見つからなかったので、例を足した。その後の別の 130 通りでは 122 が見つかった。
 残りの8つを読むと、1つは例が足りなかった(足した)。ほかは、機械語の作り方にだけ効く所か、結果の変わらない壊し方に見える。関数の中を調べる所には壊せる場所が 1445 あり、全部は試していない。
 
-**速さ**: `self/typed.k`(自分自身と、使うファイル全部)の検査が 10.0 ms(exe。3回とも 10.0〜10.1 ms)。`--debug` では 29 ms。Rust 版は機械語の元を作りながら調べるので、検査だけの時間は比べられない。
+**速さ**: `self/typed.k`(自分自身と、使うファイル全部)の検査が 10.0 ms(exe。3回とも 10.0〜10.1 ms)。`--debug` では 29 ms。Rust 版は機械語の元を作りながら調べるので、検査だけの時間は比べられない(機械語の元も作るようになる前の測定)。
 
 **足りない言語機能**(どれも回り道で書けた。コンパイラには足していない。上ほど効く):
 1. (v0.48 で入った。下記)**条件の中で `let` と `&&` を並べられない**(構文解析から)。型を見る所のほとんどで `if let .. { if .. { } }` と重なる
@@ -2710,6 +2710,56 @@ while i < all.len && let Some(x) = get(all[i]) && x != 9 { .. }
 - 乱数で作った、条件を2〜5個並べて入れ子にした関数 700 個の、結果と条件を調べた順番を、Python の計算と3通りで比べた(16748 回の呼び出し)。食い違いなし
 - `self/` の構文解析、名前の解決、型検査にも同じ決まりを入れ、Rust 版と同じ答えになることをテストが確かめる
 - コード生成までの時間は、8本の合計で 270.1 ms(前のコンパイラ)、269.1 ms(その写し)、270.1 ms(今)。差は測定の揺れの中
+
+### koto で書いたコード生成(セルフホストの5つ目)
+koto のソースから Windows のオブジェクトファイルまでを、koto で書いたコンパイラが作れるようになった。できるファイルは Rust 版と**1バイトも違わない**。言語は変えていない。
+```
+cargo build --release                                              # koto_clif.dll もできる
+koto self\gen.k -- examples\count_names.k count_names.obj          # オブジェクトファイルを作る。または誤り
+koto self\gen.k -- --debug --asm examples\enums.k enums.obj        # --opt=none、--verify、--clif、--asm も Rust 版と同じ意味
+koto self\gen.k -- --time 20 examples\count_names.k                # 20 回のうちの、一番速い時間
+```
+Cranelift は Rust のライブラリなので、薄い DLL(`clif/lib.rs` → `koto_clif.dll`)を C の呼び出し規約で呼ぶ。DLL の関数1つが Cranelift の1手(ブロックを作る、足し算を置く、など)で、何をどの順に置くかは koto 側が決める。
+
+| ファイル | すること |
+|---|---|
+| `clif/lib.rs`、`clif.k` | DLL と、その宣言。値、ブロック、変数は番号で渡す |
+| `emit.k` | 値(型と、Cranelift の値の並び)、置き場所、読み書き、呼び出し、`--debug` の検査。C と koto の関数の形 |
+| `body.k`、`calls.k`、`matching.k`、`generic.k`、`later.k` | 型を調べながら、機械語の元を置く(Rust 版と同じく1回で両方)。型検査だけだったものを書き換えた |
+| `check.k` | 宣言、`static` の中身、関数ごとのやり直し |
+| `object.k` | 使われる関数だけを機械語にする。落ちたときの報告の表、C の `main` |
+| `gen.k` | 上を順に呼ぶプログラム |
+
+- `self/typed.k`(型だけを書き出す)も同じコードを通るので、`koto_clif.dll` が要るようになった
+- `koto build self\gen.k` には、先に `copy target\release\koto_clif.dll.lib koto_clif.lib` が要り、できた exe の隣に DLL を置く
+- まだ Rust 版だけにあるもの: リンク(`link.exe` を呼ぶ所)、JIT でそのまま動かすこと、`koto bind`
+
+**比べ方**(`tests/gen.rs`、`tests/check.rs`): 同じプログラムのオブジェクトファイルを、Rust 版の `compile_object` の結果とバイト単位で比べる。機械語、データ、シンボル、行の表、巻き戻し情報が全部入る。どれも既定、`--debug`、`--opt=none` の3通り。
+
+| 比べたもの | プログラム | ファイル | 結果 |
+|---|---|---|---|
+| `examples/` と `self/` の、`main` のあるもの全部 | 52 | 156 | 同じ |
+| `tests/check_bodies.txt` の、誤りのないもの | 727 | 2181 | 同じ |
+| 宣言の言葉を乱数で入れ替えて、誤りのないもの | 221 | 663 | 同じ |
+| `tests/run.rs` の中のプログラムと、手書きの宣言 | 143 | 429 | 同じ |
+| サンプルにない書き方(手書き) | 6 | 18 | 同じ |
+
+リンカに渡すファイルが同じなので、exe の動きは Rust 版と同じになる(サンプルを1本ずつリンクして動かしてはいない)。
+リンクして動かすのは `gen.k` 自身で、`gen.k` でコンパイルした `gen.k` が、また同じファイルを作ることをテストが確かめる(3本 × 3通り)。
+
+**テストが壊れに気づくか**: koto 側の `==` や `true`、`I64` などを乱数で選んで1か所ずつ壊した。コンパイルの通った 149 通りのうち 106 が見つかった。
+見つからなかった 43 を読み、機械語に効きそうなものには例を足した(上の「サンプルにない書き方」)。残りは、誤りの文にだけ効く所(この試し方では見ていない。`tests/check.rs` の受け持ち)か、結果の変わらない壊し方に見える。壊せる場所は 1824 あり、全部は試していない。
+
+**速さ**(型検査から機械語まで。読む時間は入らない。どちらも exe を交互に 12 回起動した中央値):
+| プログラム | 機械語 | koto 版 | Rust 版 |
+|---|---|---|---|
+| `examples/count_names.k` | 8,623 バイト | 9.7 ms | 9.6 ms |
+| `examples/scene.k` | 21,231 バイト | 12.3 ms | 11.9 ms |
+| `self/gen.k`(自分自身) | 585,674 バイト | 333 ms | 324 ms |
+
+**足りない言語機能**: これがないと書けない、というものはなかった(コンパイラには足していない)。型検査の一覧に加えるのは小さなものだけ:
+- `|=`、`<<=` などがない(`a = a | b` と書く)
+- `[a, b][..]`(名前のない配列のスライス)は引数にしか書けない。構造体の項目に入れるときは、配列に名前を付けた
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない
@@ -2750,7 +2800,7 @@ while i < all.len && let Some(x) = get(all[i]) && x != 9 { .. }
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
-`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)
+`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)。Cranelift は `clif/lib.rs` の DLL で呼ぶ
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)

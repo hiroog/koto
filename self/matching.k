@@ -1,8 +1,5 @@
 // `match`, `let .. else`, `?` and `==` of enums, in koto: the second half of src/codegen/matching.rs, with the same
 // names and order. The rules are told there. For body.k.
-//
-// No code is made here, but which patterns are never reached, what is missing, and in how many places an arm starts
-// come from the order in which the values are compared: so the comparisons are gone through in the same way.
 use "lexer.k";
 use "ast.k";
 use "lists.k";
@@ -12,6 +9,8 @@ use "check.k";
 use "later.k";
 use "body.k";
 use "calls.k";
+use "clif.k";
+use "emit.k";
 use "../examples/arena.k";
 
 // Where a value is inside the matched one, from the outside in: for each step the variant and the number of the value
@@ -58,17 +57,19 @@ struct Found { path: Path, place: Place }
 enum Fact { Variant(*EnumTag, i64), Value([u8]) }
 struct Told { path: Path, fact: Fact }
 
-// comparisons that go on with these rows
-struct Node { rows: [Row], known: [Found], facts: [Told] }
+// a block that goes on with these rows. known: on every way to it
+struct Node { block: u32, rows: [Row], known: [Found], facts: [Told] }
 
 // Where an arm starts: the names that have a value here. An arm has several of these if patterns joined by `|` find the
 // values of its names in different places.
-struct Entry { names: [i64] }
+struct Entry { block: u32, names: [i64], known: [Found] }
 
+// a `match` while its comparisons are made
 struct Tree {
     nodes: [*Node],
-    done: i64,                  // the first nodes: they have been gone through
+    done: i64,                  // the first nodes: their code is there
     pos: Pos,
+    blocks: [u32],              // of the arms
     names: [[PatName]],
     entries: [[Entry]],         // of the arms
     used: [Pos],                // the patterns that some value reaches
@@ -88,7 +89,7 @@ fn with_one<T>(a: *Arena, list: [T], x: T) -> [T] {
     to
 }
 
-fn same_place(x: Place, y: Place) -> bool { x.at == y.at && x.ty == y.ty && x.mutable == y.mutable && x.name == y.name && x.off == y.off && x.ids == y.ids }
+fn same_place(x: Place, y: Place) -> bool { x.at == y.at && x.ty == y.ty && x.mutable == y.mutable && x.name == y.name && x.addr == y.addr && x.off == y.off && x.lane == y.lane && x.ids == y.ids && x.popped == y.popped }
 fn has_found(all: [Found], x: Found) -> bool { for y in all { if y.path == x.path && same_place(y.place, x.place) { return true; } } false }
 fn found_in_both(a: *Arena, x: [Found], y: [Found]) -> [Found] {
     let mut out: [Found] = none();
@@ -97,7 +98,7 @@ fn found_in_both(a: *Arena, x: [Found], y: [Found]) -> [Found] {
 }
 
 // a way into the arm of `row`
-fn arrive(c: *Check, tree: *Tree, row: Row) {
+fn arrive(c: *Check, tree: *Tree, row: Row, known: [Found]) -> u32 {
     let a = c.a;
     for p in row.used { if !has_pos(tree.used, p) { add(a, &tree.used, p); } }
     let all = tree.names[row.arm];
@@ -115,16 +116,19 @@ fn arrive(c: *Check, tree: *Tree, row: Row) {
             names[k] = x;
         }
     }
-    for e in tree.entries[row.arm] {
+    for mut e in tree.entries[row.arm] {
         let mut same = true;
         for i in 0..min(e.names.len, names.len) {
             let x = e.names[i];
             let y = names[i];
             if x != y && !same_spots(all[x].spot, all[y].spot) { same = false; }
         }
-        if same { return; }
+        // the same address on both ways was found before they parted
+        if same { e.known = found_in_both(a, e.known, known); return e.block; }
     }
-    add(a, &tree.entries[row.arm], Entry { names: names });
+    let b = if tree.entries[row.arm].len == 0 { tree.blocks[row.arm] } else { cl_block(c.b) };
+    add(a, &tree.entries[row.arm], Entry { block: b, names: names, known: known });
+    b
 }
 fn first_named(all: [PatName], n: i64) -> i64 { for x in all, i in 0.. { if x.name == all[n].name { return i; } } n }
 fn same_spots(x: [Spot], y: [Spot]) -> bool {
@@ -147,20 +151,100 @@ fn same_rows(x: [Row], y: [Row]) -> bool {
     true
 }
 
-// is there a node with the same rows that can be used when this is known as well?
-fn shared(c: *Check, tree: *Tree, rows: [Row], known: [Found]) -> bool {
+// a node with the same rows that can be used when this is known as well
+fn shared(c: *Check, tree: *Tree, rows: [Row], known: [Found]) -> Option<u32> {
     for n in tree.nodes, k in 0.. {
         if !same_rows(n.rows, rows) { continue; }
         if k >= tree.done { n.known = found_in_both(c.a, n.known, known); }
         let mut all = true;
         for x in n.known { if !has_found(known, x) { all = false; } }
-        if all { return true; }
+        if all { return Some(n.block); }
     }
-    false
+    None
 }
 
 // ---- what the comparisons lead to, for each pattern, and the names in it
-struct Ways { root: Place, names: [[PatName]], entries: [[Entry]] }
+struct Ways { names: [[PatName]], entries: [[Entry]] }
+
+// ---- the values of a variant, in and out of the slots
+
+fn int_mach(m: Mach) -> Mach { match m { Mach::F32 => Mach::I32, Mach::F64 => Mach::I64, _ => m } }
+// bits as an integer of the same size
+fn to_int(c: *Check, m: Mach, x: u32) -> u32 { if in_float_register(m) { cl_convert(c.b, Conv::Bitcast, int_mach(m), x) } else { x } }
+
+// The value of variant `k` of the enum `ty`, whose values have these leaves: the tag and the slots.
+fn pack(c: *Check, ty: *Ty, k: i64, vals: [u32]) -> V {
+    let Kind::Enum(e) = ty.kind else { return unit_value(c); };
+    let mut out = list1(c, int_of(c, mach(e.tag), e.variants[k].number));
+    if e.plain { return V { ty: ty, vals: out }; }
+    let mut all: [Leaf] = none();
+    for f in e.info.variants[k].fields { leaves(c.a, f.ty, f.at, &all); }
+    for s in e.info.slots {
+        let size = mach_bytes(s.m);
+        let mut acc: Option<u32> = None;
+        for l in all, v in vals {
+            let bytes = mach_bytes(l.m);
+            if l.at >= s.at + size || l.at + bytes <= s.at { continue; }
+            if l.m == s.m { acc = Some(v); break; }
+            let mut x = v;
+            if bytes == 16 {
+                x = cl_convert(c.b, Conv::BitcastLittle, Mach::I64X2, x);
+                x = cl_lane(c.b, x, ((s.at - l.at) / 8) as u8);
+            } else {
+                x = to_int(c, l.m, x);
+                if bytes < size { x = cl_convert(c.b, Conv::Uextend, s.m, x); }
+                if l.at > s.at { x = cl_imm(c.b, Imm::Ishl, x, (l.at - s.at) as i64 * 8); }
+            }
+            acc = Some(if let Some(y) = acc { bin(c, Bin::Bor, y, x) } else { x });
+        }
+        add(c.a, &out, if let Some(x) = acc { x } else { zero(c, s.m) });       // (or this variant does not use it)
+    }
+    V { ty: ty, vals: out }
+}
+
+// one value of a variant out of the slots; `vals` has the tag before them
+fn unpack(c: *Check, e: *EnumTag, vals: [u32], l: Leaf) -> u32 {
+    let mut k = e.info.slots.len - 1;
+    while k > 0 && e.info.slots[k].at > l.at { k -= 1; }
+    let s = e.info.slots[k];
+    let mut x = vals[k + 1];
+    if s.m == l.m { return x; }
+    let bytes = mach_bytes(l.m);
+    if bytes == 16 {
+        x = cl_convert(c.b, Conv::ToVector, Mach::I64X2, x);
+        x = cl_set_lane(c.b, x, vals[k + 2], 1);
+        return cl_convert(c.b, Conv::BitcastLittle, l.m, x);
+    }
+    if l.at > s.at { x = cl_imm(c.b, Imm::Ushr, x, (l.at - s.at) as i64 * 8); }
+    if bytes < mach_bytes(s.m) { x = cl_convert(c.b, Conv::Ireduce, match bytes { 1 => Mach::I8, 2 => Mach::I16, 4 => Mach::I32, _ => Mach::I64 }, x); }
+    if in_float_register(l.m) { cl_convert(c.b, Conv::Bitcast, l.m, x) } else { x }
+}
+
+fn add_number(c: *Check, out: *[u8], x: i64) { for k in 0..8 { add(c.a, out, (x >> 8 * k & 255) as u8); } }
+
+// The address of the name of the variant with this tag, for `{}`: `Semi`, and `Int(..)` or `Rect { .. }` where it has
+// values (see koto_variant_name in rt/koto_rt.rs for how the names are laid out).
+fn name_of_variant(c: *Check, ty: *Ty, tag: u32) -> u32 {
+    let Kind::Enum(e) = ty.kind else { return tag; };
+    let mut data: [u8] = none();
+    let mut names: [u8] = none();
+    add_number(c, &data, e.variants.len);
+    for v in e.variants, k in 0.. {
+        add_number(c, &data, v.number);
+        add_number(c, &data, (1 + 2 * e.variants.len) * 8 + names.len);
+        for x in v.name { add(c.a, &names, x); }
+        if !e.plain { for x in how_written(&e.info.variants[k]) { add(c.a, &names, x); } }
+        add(c.a, &names, 0);
+    }
+    for x in names { add(c.a, &data, x); }
+    let mut all = 0u32;
+    let mut there = false;
+    for x in c.texts { if x.bytes == data { all = cl_data_addr(c.b, cl_data_ref(c.b, x.id)); there = true; break; } }
+    if !there { all = text_data(c, data); }
+    let t = widen(c, e.tag, tag);
+    call_runtime(c, "koto_variant_name", [all, t][..], true)
+}
+fn how_written(v: *StructInfo) -> [u8] { if v.fields.len == 0 { "" } else if v.fields[0].name == "0" { "(..)" } else { " { .. }" } }
 
 // ---- `==`
 
@@ -195,18 +279,72 @@ fn variants_not_compared(c: *Check, x: *Ty, k: i64) -> [u8] {
     ""
 }
 
-// `a == b` for enums with values. `k`: that of `b`, if it is written there; then no other one is looked at.
-fn same_enums(c: *Check, x: *Ty, k: i64, pos: Pos) -> Result<(), Fault> {
-    let why = variants_not_compared(c, x, k);
+// `a == b` for enums with values: the same variant, and the values in it are the same. `k`: that of `b`, if it is written
+// there; then no other one is looked at.
+fn same_enums(c: *Check, a: V, b: V, k: i64, pos: Pos) -> Result<u32, Fault> {
+    let why = variants_not_compared(c, a.ty, k);
     if why.len > 0 { return halt(c, pos, "{} (use `match`)", why); }
-    Ok(())
+    let Kind::Enum(e) = a.ty.kind else { return Ok(0); };
+    let unit = c.t.unit;
+    let same = cl_icmp(c.b, Cmp::Eq, a.vals[0], b.vals[0]);
+    let mut with_values: [i64] = none();
+    for v in e.info.variants, i in 0.. {
+        if k >= 0 && k != i { continue; }
+        for f in v.fields { if f.ty != unit { add(c.a, &with_values, i); break; } }
+    }
+    if with_values.len == 0 { return Ok(same); }
+    let done = cl_block(c.b);
+    cl_param(c.b, done, Mach::I8);
+    let blocks = room::<u32>(c.a, with_values.len);
+    for mut x in blocks { x = cl_block(c.b); }
+    if k >= 0 { branch_with(c, same, blocks[0], none(), done, [same][..]); } else {
+        let which = cl_block(c.b);
+        let others = cl_block(c.b);
+        branch_with(c, same, which, none(), done, [same][..]);
+        cl_switch(c.b, which);
+        let mut cases: [Case] = none();
+        for v in with_values, to in blocks { let n = tag_number(e, v); add(c.a, &cases, Case { low: n, high: n, to: to }); }
+        dispatch(c, a.vals[0], e.tag, cases, others);
+        cl_switch(c.b, others);
+        let yes = cl_int(c.b, Mach::I8, 1);
+        jump(c, done, [yes][..]);
+    }
+    for v in with_values, to in blocks {
+        cl_switch(c.b, to);
+        // first those that take one comparison, all of them; then each of the others only if all before it are the same
+        let mut so_far: Option<u32> = None;
+        for later in 0..2 {
+            for f in e.info.variants[v].fields, i in 0.. {
+                let mut long = is_full_enum(f.ty);
+                if let Kind::Slice(_) = f.ty.kind { long = true; }
+                if f.ty == unit || long != (later == 1) { continue; }
+                if long && let Some(x) = so_far {
+                    let next = cl_block(c.b);
+                    branch_with(c, x, next, none(), done, [x][..]);
+                    cl_switch(c.b, next);
+                    so_far = None;
+                }
+                let px = value_in(c, value(a), step(v, i));
+                let py = value_in(c, value(b), step(v, i));
+                let x = read(c, px);
+                let y = read(c, py);
+                let mut r = 0u32;
+                if let Kind::Slice(_) = f.ty.kind { r = same_slices(c, x, y, pos)?; } else if long { r = same_enums(c, x, y, -1, pos)?; } else if is_float(f.ty) { r = cl_fcmp(c.b, Fcmp::Eq, x.vals[0], y.vals[0]); } else { r = cl_icmp(c.b, Cmp::Eq, x.vals[0], y.vals[0]); }
+                so_far = Some(if let Some(z) = so_far { bin(c, Bin::Band, z, r) } else { r });
+            }
+        }
+        if let Some(x) = so_far { jump(c, done, [x][..]); }
+    }
+    cl_switch(c.b, done);
+    Ok(cl_block_param(c.b, done, 0))
 }
 
 // ---- match
 
-fn match_expr(c: *Check, on: *Expr, arms: [Arm], want: *Ty, pos: Pos) -> Result<*Ty, Fault> {
+// The arms are written once each: the values are compared first (see `decide`), then the names of the arm get their values.
+fn match_expr(c: *Check, on: *Expr, arms: [Arm], want: *Ty, pos: Pos) -> Result<V, Fault> {
     let place = matched(c, on, pos)?;
-    if place.at == At::Gone { return Ok(c.t.never); }
+    if place.at == At::Gone { return Ok(never(c)); }
     let open = open_value(c, on, place);
     let pats = room::<OnePat>(c.a, arms.len);
     for mut to in pats, mut a in arms { to = OnePat { pat: &a.pat, pos: a.pos }; }
@@ -214,25 +352,27 @@ fn match_expr(c: *Check, on: *Expr, arms: [Arm], want: *Ty, pos: Pos) -> Result<
 
     let exp = if want != null { want } else { type_of_arms(c, arms, ways.names) };
     let mut result: *Ty = null;
+    let merge = cl_block(c.b);
     for mut arm in arms, names in ways.names, entries in ways.entries, k in 0.. {
-        let new = enter_arm(c, ways.root, names, entries, false)?;
+        let new = enter_arm(c, names, entries, arm.pos, false)?;
         open_locals(c, &arm.pat, open.ty, open.open, new);
         let outer = c.locals;
         for l in new { add_local(c, l); }
         let mut got = expr(c, arm.body, if result != null { result } else { exp })?;
         c.locals = outer;
         if c.term { continue; }
-        if result == null { result = got; continue; }
-        if got != result { for first in arms[..k] { got = like(c, first.body, result, got, arm.body.pos); } }
-        if got == result { continue; }
+        if result == null { result = got.ty; block_takes(c, merge, result); }
+        if got.ty != result { for first in arms[..k] { got = like(c, first.body, result, got, arm.body.pos); } }
+        if got.ty == result { jump(c, merge, got.vals); continue; }
         if let Pattern::Else = arm.pat {
             if let ExprKind::Block(b) = arm.body.kind && b.stmts.len == 0 && b.tail == None { return halt(c, pos, "`if` without `else` must have type `()`, found `{}`", show(c, result)); }
-            return halt(c, pos, "`if` branches differ: `{}` vs `{}`", show(c, result), show(c, got));
+            return halt(c, pos, "`if` branches differ: `{}` vs `{}`", show(c, result), show(c, got.ty));
         }
-        return halt(c, arm.body.pos, "the arms of this `match` differ: `{}` vs `{}`", show(c, result), show(c, got));
+        return halt(c, arm.body.pos, "the arms of this `match` differ: `{}` vs `{}`", show(c, result), show(c, got.ty));
     }
-    c.term = result == null;
-    Ok(if result == null { c.t.never } else { result })
+    if result == null { c.term = true; return Ok(never(c)); }
+    enter(c, merge);
+    Ok(V { ty: result, vals: block_values(c, merge) })
 }
 
 // what is open in the value `e` that patterns are compared with, which is at `place`, and its type
@@ -247,7 +387,7 @@ fn looked_at(c: *Check, on: *Expr) -> Result<Place, Fault> {
     let mut p = Place { .. };
     if is_place(on) { p = place(c, on)?; } else {
         let v = pop_of(c, on);
-        if v != null { p = popped(c, v, on.pos)?; } else { p = value(expr(c, on, null)?); }
+        if v != null { let outer = at_line(c, on.pos); p = popped(c, v, on.pos)?; cl_line(c.b, outer); } else { p = value(expr(c, on, null)?); }
     }
     if c.term { return Ok(Place { .. }); }
     Ok(p)
@@ -257,20 +397,19 @@ fn looked_at(c: *Check, on: *Expr) -> Result<Place, Fault> {
 fn matched(c: *Check, on: *Expr, pos: Pos) -> Result<Place, Fault> {
     let mut p = looked_at(c, on)?;
     if p.at == At::Gone { return Ok(p); }
-    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind { p = follow(p); }
+    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind { p = follow(c, p, pos); }
     if is_int(p.ty) || is_bytes(p.ty) || p.ty == c.t.bool { return Ok(p); }
     if let Kind::Enum(_) = p.ty.kind { return Ok(p); }
     halt(c, on.pos, "`match` works on enums, integers, `bool` and text (`[u8]`), found `{}`", show(c, p.ty))
 }
 
-// Go through the comparisons that lead to the first pattern that takes the value. `other`: the place of an `else`, one
+// Make the comparisons that lead to the block of the first pattern that takes the value. `other`: the place of an `else`, one
 // more way, for what no pattern takes.
 fn compare(c: *Check, from: Place, arms: [OnePat], other: Option<Pos>, pos: Pos) -> Result<Ways, Fault> {
     let a = c.a;
     let mut root = from;
     // nothing is compared, but the element is taken
-    if root.at == At::Popped && let Pattern::Any = arms[0].pat[0] { root.at = At::Val; }
-    if root.at != At::Popped { root.ids = new_ids(c, if root.at == At::Mem { 1 } else { leaf_count(root.ty) }); }
+    if root.at == At::Popped && let Pattern::Any = arms[0].pat[0] { root = value(take_popped(c, root.popped)); }
     let ty = root.ty;
     let mut names: [[PatName]] = none();
     let mut marks: [Pos] = none();
@@ -291,11 +430,15 @@ fn compare(c: *Check, from: Place, arms: [OnePat], other: Option<Pos>, pos: Pos)
         add(a, &names, none());
         add(a, &rows, Row { tests: none(), arm: arms.len, used: with_one(a, none(), at) });
     }
-    let mut tree = Tree { pos: pos, names: names, entries: room(a, names.len), .. };
+    let blocks = room::<u32>(a, names.len);
+    for mut b in blocks { b = cl_block(c.b); }
+    let mut tree = Tree { pos: pos, blocks: blocks, names: names, entries: room(a, names.len), .. };
     decide(c, &tree, rows, with_one(a, none(), Found { path: none(), place: root }), none())?;
     while tree.done < tree.nodes.len {
         let n = tree.nodes[tree.done][0];
         tree.done += 1;
+        cl_switch(c.b, n.block);
+        at_line(c, pos);
         decide(c, &tree, n.rows, n.known, n.facts)?;
     }
     for p in marks { if !has_pos(tree.used, p) { return fail(p, "never reached: the patterns above take all of its values"); } }
@@ -304,7 +447,7 @@ fn compare(c: *Check, from: Place, arms: [OnePat], other: Option<Pos>, pos: Pos)
         for mut m in list { m = format(room, a, "`{}`", m); }
         return halt(c, pos, "this `match` does not handle {}{} (`_ => ..` takes all others)", joined(a, list, ", "), if tree.missing.len > 12 { ", .." } else { "" });
     }
-    Ok(Ways { root: root, names: names, entries: tree.entries })
+    Ok(Ways { names: names, entries: tree.entries })
 }
 
 // `let pattern = init else { .. };`: compared like a `match` with one arm and `_`. What follows the `let` is the arm.
@@ -314,7 +457,7 @@ fn let_else(c: *Check, l: *LetElse) -> Result<(), Fault> {
     if let Some(t) = l.ty {
         let want = resolve(c, t)?;
         let got = expr(c, l.init, want)?;
-        expect_ty(c, l.init.pos, want, got, "initializer")?;
+        expect_ty(c, l.init.pos, want, got.ty, "initializer")?;
         if c.term { return Ok(()); }
         p = value(got);
     } else {
@@ -325,19 +468,19 @@ fn let_else(c: *Check, l: *LetElse) -> Result<(), Fault> {
     let pats = room::<OnePat>(c.a, 1);
     pats[0] = OnePat { pat: &l.pat, pos: l.pat_pos };
     let ways = compare(c, p, pats, Some(l.els_pos), l.pos)?;
-    c.term = false;
+    enter(c, ways.entries[1][0].block);
     block(c, l.els, null)?;
     if !c.term { return fail(l.els_pos, "this `else` must leave: end it with `return`, `break` or `continue`"); }
-    let new = enter_arm(c, ways.root, ways.names[0], ways.entries[0], true)?;
+    let new = enter_arm(c, ways.names[0], ways.entries[0], l.pos, true)?;
     open_locals(c, &l.pat, open.ty, open.open, new);
     for x in new { add_local(c, x); }
     Ok(())
 }
 
 // `x?`: the value of `Some` or `Ok`; `None` and `Err` are returned, in the type of this function.
-fn try_expr(c: *Check, on: *Expr, pos: Pos) -> Result<*Ty, Fault> {
+fn try_expr(c: *Check, on: *Expr, pos: Pos) -> Result<V, Fault> {
     let p = looked_at(c, on)?;
-    if p.at == At::Gone { return Ok(c.t.never); }
+    if p.at == At::Gone { return Ok(never(c)); }
     if !ours(p.ty) { return halt(c, pos, "`?` works on `Option<T>` and `Result<T, E>`, found `{}`", show(c, p.ty)); }
     let of = of_ty(p.ty);
     let name = of.g.e.name;
@@ -346,14 +489,47 @@ fn try_expr(c: *Check, on: *Expr, pos: Pos) -> Result<*Ty, Fault> {
         let what: [u8] = if to == c.t.unit { "nothing" } else { format(room, c.a, "`{}`", show(c, to)) };
         return halt(c, pos, "`?` on `{}` needs a function that returns `{}`, this one returns {}", name, name, what);
     }
-    if name == "Result" {
+    let result = name == "Result";
+    if result {
         let wanted = of_ty(to).list[1];
         if wanted != of.list[1] { return halt(c, pos, "`?` returns the error as it is: it is `{}`, and the function returns `{}`", show(c, of.list[1]), show(c, wanted)); }
     }
-    go(c, Exit::Return);
-    c.term = false;
-    Ok(of.list[0])
+    let good = if result { 0 } else { 1 };
+    let bad = 1 - good;
+    let on_way = cl_block(c.b);
+    let out = cl_block(c.b);
+    if p.at == At::Popped { branch_popped(c, p.popped, on_way, out); } else {
+        let tag = read_tag(c, p);
+        branch(c, cl_icmp_imm(c.b, Cmp::Eq, tag, good), on_way, out);
+    }
+    enter(c, out);
+    let mut vals: [u32] = none();
+    if result && same_slots(p.ty, to) { vals = read(c, p).vals; } else {        // the registers of an `Err` are the same in both types
+        if result { vals = read(c, value_in(c, p, step(bad, 0))).vals; }
+        vals = pack(c, to, bad, vals).vals;
+    }
+    go(c, Exit::Return, vals);
+    enter(c, on_way);
+    Ok(read(c, value_in(c, p, step(good, 0))))
 }
+fn same_slots(x: *Ty, y: *Ty) -> bool {
+    let Kind::Enum(d) = x.kind else { return false; };
+    let Kind::Enum(e) = y.kind else { return false; };
+    if d.info.slots.len != e.info.slots.len { return false; }
+    for s in d.info.slots, t in e.info.slots { if s.at != t.at || s.m != t.m { return false; } }
+    true
+}
+
+fn read_tag(c: *Check, p: Place) -> u32 {
+    let Kind::Enum(e) = p.ty.kind else { return 0; };
+    match p.at {
+        At::Mem => cl_load(c.b, mach(e.tag), p.addr, p.off as i32, false),
+        At::Vars => cl_get(c.b, p.ids[0]),
+        _ => read(c, p).vals[0],
+    }
+}
+// the number of a variant, in the order of the type of the tag
+fn tag_number(e: *EnumTag, k: i64) -> i64 { ordered(e.tag, e.variants[k].number) }
 
 // the numbers of a type in their order, which for a `u64` is not that of the i64 in which they are kept
 fn ordered(ty: *Ty, x: i64) -> i64 { if ty.kind == Kind::U64 { x ^ 1i64 << 63 } else { x } }
@@ -521,17 +697,18 @@ fn left(a: *Arena, rows: [Row], looks: [[Alternative]], path: Path, v: Value) ->
     out
 }
 
-struct Way { rows: [Row], facts: [Told], key: [i64] }       // key: of numbers, which rows take it
+struct Way { ranges: [Part], rows: [Row], facts: [Told], key: [i64] }       // key: of numbers, which rows take it
 struct Part { range: i64, low: i64, high: i64 }
 
-// Go through the comparisons that find the first row whose tests all hold. What the first row looks at first is
+// Make the comparisons that find the first row whose tests all hold. What the first row looks at first is
 // compared once, for all rows; then each outcome goes on with the rows that are left.
 fn decide(c: *Check, tree: *Tree, rows: [Row], before: [Found], facts: [Told]) -> Result<(), Fault> {
     let a = c.a;
-    if rows[0].tests.len == 0 { arrive(c, tree, rows[0]); return Ok(()); }
+    if rows[0].tests.len == 0 { jump(c, arrive(c, tree, rows[0], before), none()); return Ok(()); }
     let path = rows[0].tests[0].path;
     let mut known = before;
-    let ty = look(c, &known, path, tree.done).ty;
+    let place = look(c, &known, path, Some(tree.pos));
+    let ty = place.ty;
     let looks = room::<[Alternative]>(a, rows.len);
     for mut to in looks, r in rows { for t in r.tests { if t.path == path { alternatives(a, t.pat, None, &to); } } }
     // `x | y`: nothing to compare, and the second is never reached
@@ -540,6 +717,7 @@ fn decide(c: *Check, tree: *Tree, rows: [Row], before: [Found], facts: [Told]) -
     // the outcomes, in the order in which they are written, and one of the values of no outcome
     let mut ways: [Way] = none();
     let mut others: [[Told]] = none();
+    let mut texts: [[u8]] = none();
     let mut whole = false;              // an enum or a `bool`: all values can be listed
     if let Kind::Enum(e) = ty.kind {
         whole = true;
@@ -547,11 +725,11 @@ fn decide(c: *Check, tree: *Tree, rows: [Row], before: [Found], facts: [Told]) -
         for all in looks { for x in all { if let Pat::Variant(k, _) = x.pat {
             if seen[k] { continue; }
             seen[k] = true;
-            add(a, &ways, Way { rows: left(a, rows, looks, path, Value::Variant(k)), facts: with_one(a, facts, Told { path: path, fact: Fact::Variant(e, k) }), .. });
+            let n = tag_number(e, k);
+            add(a, &ways, Way { ranges: with_one(a, none(), Part { range: 0, low: n, high: n }), rows: left(a, rows, looks, path, Value::Variant(k)), facts: with_one(a, facts, Told { path: path, fact: Fact::Variant(e, k) }), .. });
         } } }
         for is in seen, k in 0.. { if !is { add(a, &others, with_one(a, facts, Told { path: path, fact: Fact::Variant(e, k) })); } }
     } else if is_bytes(ty) {
-        let mut texts: [[u8]] = none();
         for all in looks { for x in all { if let Pat::Text(s) = x.pat {
             if holds(texts, s) { continue; }
             add(a, &texts, s);
@@ -563,22 +741,121 @@ fn decide(c: *Check, tree: *Tree, rows: [Row], before: [Found], facts: [Told]) -
         numbers(c, rows, looks, path, ty, facts, &ways, &others);
     }
 
-    for w in ways { way(c, tree, w.rows, known, w.facts); }
+    // where each outcome leads
+    let mut cases: [Case] = none();
+    let blocks = room::<u32>(a, ways.len);      // of the texts
+    for w in ways, mut to in blocks {
+        to = way(c, tree, w.rows, known, w.facts);
+        for r in w.ranges { add(a, &cases, Case { low: r.low, high: r.high, to: to }); }
+    }
     let rest = left(a, rows, looks, path, Value::Other);
-    if rest.len > 0 {
-        // a last `_` also takes what is no variant
-        if others.len > 0 || rest[0].tests.len == 0 {
-            // `A | B`: all that is left for these rows
-            let list = room::<[u8]>(a, others.len);
-            for mut to in list, f in others { to = missing(a, path, f); }
-            way(c, tree, rest, known, with_one(a, facts, Told { path: path, fact: Fact::Value(joined(a, list, " | ")) }));
-            return Ok(());
+    let mut any: Option<u32> = None;
+    let mut last = false;               // a last `_` also takes what is no variant
+    if rest.len > 0 { last = others.len > 0 || rest[0].tests.len == 0; }
+    if last {
+        // `A | B`: all that is left for these rows
+        let list = room::<[u8]>(a, others.len);
+        for mut to in list, f in others { to = missing(a, path, f); }
+        any = Some(way(c, tree, rest, known, with_one(a, facts, Told { path: path, fact: Fact::Value(joined(a, list, " | ")) })));
+    } else if others.len > 0 {
+        if path.len == 0 && !whole { return halt(c, tree.pos, "a `match` on `{}` needs an arm `_ => ..` for all other values", show(c, ty)); }
+        for f in others { add(a, &tree.missing, missing(a, none(), f)); }
+    }
+    let otherwise = if let Some(b) = any { b } else { tree.blocks[0] };        // (or there is an error)
+    if place.at == At::Popped {
+        let mut some = otherwise;
+        let mut nothing = otherwise;
+        for x in cases { if x.low == 1 { some = x.to; } else { nothing = x.to; } }
+        branch_popped(c, place.popped, some, nothing);
+        return Ok(());
+    }
+    if is_bytes(ty) {
+        dispatch_text(c, read(c, place), texts, blocks, otherwise);
+        return Ok(());
+    }
+    // Without `_` all values are handled, so what is not any of the others is the last. With --debug the tag of an enum is
+    // checked: memory may hold anything.
+    let mut to = if any == None { cases[cases.len - 1].to } else { otherwise };
+    let checked = any == None && c.debug && ty != c.t.bool;
+    if checked { to = cl_block(c.b); }
+    let mut tag = ty;
+    let mut x = 0u32;
+    let mut some: [Case] = none();
+    for k in cases { if k.to != to { add(a, &some, k); } }
+    if let Kind::Enum(e) = ty.kind { x = read_tag(c, place); tag = e.tag; } else { x = read_one(c, place); }
+    dispatch(c, x, tag, some, to);
+    if checked {
+        cl_cold(c.b, to);
+        cl_switch(c.b, to);
+        let y = widen(c, tag, x);
+        call_host(c, c.host.match_failed, [y][..]);
+        cl_trap(c.b);
+    }
+    Ok(())
+}
+
+// Go to the block of the case that x is in. Four or more targets whose values lie close together: a table of jumps.
+// Otherwise: comparisons, in the order in which they are written. (low, high: as `ordered` gives them)
+struct Case { low: i64, high: i64, to: u32 }
+struct Run { first: i64, low: i64, high: i64, to: u32 }
+fn dispatch(c: *Check, x: u32, ty: *Ty, cases: [Case], other: u32) {
+    // neighbours that go to the same block are one range
+    let order = room::<i64>(c.a, cases.len);
+    for i in 0..cases.len {
+        let mut k = i;
+        while k > 0 && cases[order[k - 1]].low > cases[i].low { order[k] = order[k - 1]; k -= 1; }
+        order[k] = i;
+    }
+    let mut runs: [Run] = none();
+    for k in order {
+        let x = cases[k];
+        if runs.len > 0 {
+            let r = &runs[runs.len - 1];
+            if r.to == x.to && r.high + 1 == x.low { r.high = x.high; r.first = min(k, r.first); continue; }
+        }
+        add(c.a, &runs, Run { first: k, low: x.low, high: x.high, to: x.to });
+    }
+    let m = mach(ty);
+    if runs.len >= 4 {
+        let low = runs[0].low;
+        let n = (runs[runs.len - 1].high - low) as u64;
+        if n < 16 * runs.len as u64 {
+            let n = n as i64 + 1;
+            let from = ordered(ty, low);
+            let mut i = if from == 0 { x } else { plus(c, x, -from) };
+            if m == Mach::I64 {
+                let table = cl_block(c.b);
+                branch(c, cl_icmp_imm_u(c.b, Cmp::Ult, i, n), table, other);
+                cl_switch(c.b, table);
+                i = cl_convert(c.b, Conv::Ireduce, Mach::I32, i);
+            } else if m != Mach::I32 { i = cl_convert(c.b, Conv::Uextend, Mach::I32, i); }
+            let to = room::<u32>(c.a, n);
+            for mut b in to { b = other; }
+            for r in runs { for mut b in to[r.low - low..r.high - low + 1] { b = r.to; } }
+            cl_table_jump(c.b, i, other, to.ptr, to.len);
+            return;
         }
     }
-    if others.len == 0 { return Ok(()); }
-    if path.len == 0 && !whole { return halt(c, tree.pos, "a `match` on `{}` needs an arm `_ => ..` for all other values", show(c, ty)); }
-    for f in others { add(a, &tree.missing, missing(a, none(), f)); }
-    Ok(())
+    for i in 1..runs.len {
+        let r = runs[i];
+        let mut k = i;
+        while k > 0 && runs[k - 1].first > r.first { runs[k] = runs[k - 1]; k -= 1; }
+        runs[k] = r;
+    }
+    for r in runs, k in 0.. {
+        let from = ordered(ty, r.low);
+        let mut is = 0u32;
+        if r.low == r.high { is = cl_icmp_imm(c.b, Cmp::Eq, x, from); } else {
+            // low <= x <= high in one comparison
+            let i = if from == 0 { x } else { plus(c, x, -from) };
+            is = cl_icmp_imm(c.b, Cmp::Ule, i, r.high - r.low);
+        }
+        let next = if k + 1 == runs.len { other } else { cl_block(c.b) };
+        branch(c, is, r.to, next);
+        if next == other { return; }
+        cl_switch(c.b, next);
+    }
+    jump(c, other, none());
 }
 
 // the outcomes for an integer or a `bool`: cut the numbers where a pattern starts or ends
@@ -598,7 +875,7 @@ fn numbers(c: *Check, rows: [Row], looks: [[Alternative]], path: Path, ty: *Ty, 
         let r = range_of(ranges, low);
         if r < 0 { continue; }
         // in the order of the ranges
-        let new = Part { range: r, low: low, high: low };        // (`high` is not needed from here)
+        let new = Part { range: r, low: low, high: if i + 1 < cuts.len { cuts[i + 1] - 1 } else { 0x7FFF_FFFF_FFFF_FFFF } };
         add(a, &parts, new);
         let mut k = parts.len - 1;
         while k > 0 && parts[k - 1].range > r { parts[k] = parts[k - 1]; k -= 1; }
@@ -611,9 +888,10 @@ fn numbers(c: *Check, rows: [Row], looks: [[Alternative]], path: Path, ty: *Ty, 
         let mut old: *Way = null;
         for mut w in ways[0] { if w.key == key { old = &w; break; } }
         if old == null {
-            add(a, ways, Way { rows: rest, facts: with_one(a, facts, Told { path: path, fact: Fact::Value(number(c, ty, p.low)) }), key: key });
+            add(a, ways, Way { ranges: with_one(a, none(), p), rows: rest, facts: with_one(a, facts, Told { path: path, fact: Fact::Value(number(c, ty, p.low)) }), key: key });
             continue;
         }
+        old.ranges = with_one(a, old.ranges, p);
         for i in 0..min(old.rows.len, rest.len) {
             let mut used = old.rows[i].used;
             for u in rest[i].used { used = with_one(a, used, u); }
@@ -649,52 +927,39 @@ fn add_cut(a: *Arena, cuts: *[i64], x: i64) {
 }
 fn range_of(ranges: [Part], x: i64) -> i64 { for r in ranges, i in 0.. { if r.low <= x && x <= r.high { return i; } } -1 }
 
-// Where to go with these rows: into the arm of the first if it has no tests left, otherwise to a node that goes on
+// Where to go with these rows: into the arm of the first if it has no tests left, otherwise to a block that goes on
 // with them.
-fn way(c: *Check, tree: *Tree, rows: [Row], known: [Found], facts: [Told]) {
-    if rows[0].tests.len == 0 { arrive(c, tree, rows[0]); return; }
-    if !shared(c, tree, rows, known) { add(c.a, &tree.nodes, keep_one(c.a, Node { rows: rows, known: known, facts: facts })); }
+fn way(c: *Check, tree: *Tree, rows: [Row], known: [Found], facts: [Told]) -> u32 {
+    if rows[0].tests.len == 0 { return arrive(c, tree, rows[0], known); }
+    if let Some(b) = shared(c, tree, rows, known) { return b; }
+    let b = cl_block(c.b);
+    add(c.a, &tree.nodes, keep_one(c.a, Node { block: b, rows: rows, known: known, facts: facts }));
+    b
 }
 
-// A new value gets a number. Two places are the same if their numbers are: only then can two ways go on together
-// (`shared`), as in Rust, where these are values of Cranelift.
-fn new_id(c: *Check) -> i64 { c.last_id += 1; -c.last_id }
-fn new_ids(c: *Check, n: i64) -> [i64] { let all = room::<i64>(c.a, n); for mut x in all { x = new_id(c); } all }
-
-// The value at `path`; of a pointer to an enum: the enum. `here`: the node.
-fn look(c: *Check, known: *[Found], path: Path, here: i64) -> Place {
+// The value at `path`; of a pointer to an enum: the enum. `check`: with --debug, check the pointers on the way (not needed
+// again once they were followed).
+fn look(c: *Check, known: *[Found], path: Path, check: Option<Pos>) -> Place {
     for f in known[0] { if f.path == path { return f.place; } }
-    let from = look(c, known, path[..path.len - 1], here);
-    let mut p = value_in(c, from, path[path.len - 1], here);
-    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind {
-        let ids = if p.at == At::Val { keep(c.a, p.ids[..1]) } else { new_ids(c, 1) };
-        p = follow(p);
-        p.ids = ids;
-    }
+    let from = look(c, known, path[..path.len - 1], check);
+    let mut p = value_in(c, from, path[path.len - 1]);
+    if let Kind::Ptr(e) = p.ty.kind && let Kind::Enum(_) = e.kind { p = if let Some(pos) = check { follow(c, p, pos) } else { in_memory(e, read_one(c, p)) }; }
     if let Kind::Enum(_) = p.ty.kind { known[0] = with_one(c.a, known[0], Found { path: path, place: p }); }
     p
 }
 
 // one value of a variant
-fn value_in(c: *Check, from: Place, at: i64, here: i64) -> Place {
+fn value_in(c: *Check, from: Place, at: i64) -> Place {
     let Kind::Enum(e) = from.ty.kind else { return from; };
     let f = &e.info.variants[step_variant(at)].fields[step_field(at)];
-    let mut p = from;
-    p.ty = f.ty;
-    if from.at == At::Mem { p.off += f.at; return p; }
-    p = value(f.ty);
-    if from.at == At::Popped { p.ids = new_ids(c, leaf_count(f.ty)); return p; }
-    // out of the slots: a value that has one for itself is that one, others are put together anew
+    if from.at == At::Popped { return value(popped_value(c, from.popped)); }
+    if from.at == At::Mem { let mut p = from; p.ty = f.ty; p.off += f.at; return p; }
+    let slots = read(c, from).vals;
     let mut all: [Leaf] = none();
     leaves(c.a, f.ty, f.at, &all);
-    p.ids = room(c.a, all.len);
-    for mut to in p.ids, l in all {
-        let mut k = e.info.slots.len - 1;
-        while k > 0 && e.info.slots[k].at > l.at { k -= 1; }
-        // (what is in registers is read again in each node)
-        to = if e.info.slots[k].m != l.m { new_id(c) } else if from.at == At::Val { from.ids[k + 1] } else { here << 32 | k };
-    }
-    p
+    let vals = room::<u32>(c.a, all.len);
+    for mut to in vals, l in all { to = unpack(c, e, slots, l); }
+    value(V { ty: f.ty, vals: vals })
 }
 
 // a pattern for what no arm handles
@@ -723,40 +988,63 @@ fn missing(a: *Arena, path: Path, facts: [Told]) -> [u8] {
     format(room, a, "{} {{ {}{} }}", v.name, list, if parts.len < v.fields.len { ", .." } else { "" })
 }
 
-// Start an arm: its names. A plain name gets the value that is there when the arm starts; `mut name` is the place
+// Start an arm, with its names. A plain name gets the value that is there when the arm starts; `mut name` is the place
 // itself. With `copies` (`let .. else`) all are variables of their own, and `mut` is an error.
-fn enter_arm(c: *Check, root: Place, names: [PatName], entries: [Entry], copies: bool) -> Result<[*Local], Fault> {
+fn enter_arm(c: *Check, names: [PatName], entries: [Entry], pos: Pos, copies: bool) -> Result<[*Local], Fault> {
     let mut out: [*Local] = none();
-    let several = entries.len > 1;
-    for e in entries, i in 0.. {
+    if entries.len == 1 {
+        let mut e = entries[0];
+        enter(c, e.block);
+        at_line(c, pos);
         for k in e.names {
-            let n = &names[k];
-            let is_address = name_value(c, root, n, copies, several)?;
-            if !several { add(c.a, &out, name_local(c, n, is_address)); }
+            let v = name_value(c, &names[k], &e.known, copies, false)?;
+            add(c.a, &out, name_local(c, &names[k], v.is_address, v.vals));
         }
+        return Ok(out);
     }
     // each entry hands the values to the arm (of a `mut` name: the address)
-    if several { for k in entries[0].names { add(c.a, &out, name_local(c, &names[k], names[k].mutable)); } }
-    c.term = false;
+    let arm = cl_block(c.b);
+    for k in entries[0].names { if names[k].mutable { cl_param(c.b, arm, Mach::I64); } else { block_takes(c, arm, names[k].ty); } }
+    for mut e in entries {
+        enter(c, e.block);
+        at_line(c, pos);
+        let mut vals: [u32] = none();
+        for k in e.names { add_all(c, &vals, name_value(c, &names[k], &e.known, copies, true)?.vals); }
+        jump(c, arm, vals);
+    }
+    enter(c, arm);
+    let vals = block_values(c, arm);
+    let mut at = 0;
+    for k in entries[0].names {
+        let n = if names[k].mutable { 1 } else { leaf_count(names[k].ty) };
+        add(c.a, &out, name_local(c, &names[k], names[k].mutable, vals[at..at + n]));
+        at += n;
+    }
     Ok(out)
 }
 
-// Is it the address of its place that the name gets? That is so if it is `mut` and the value is in memory.
-// `in_memory`: if it is not, it is put there.
-fn name_value(c: *Check, root: Place, n: *PatName, copies: bool, in_memory: bool) -> Result<bool, Fault> {
-    let mut known = with_one(c.a, none(), Found { path: none(), place: root });
-    let from = look(c, &known, n.path[..n.path.len - 1], 0);
-    let p = value_in(c, from, n.path[n.path.len - 1], 0);
-    if !n.mutable { return Ok(false); }
-    if copies { return halt(c, n.pos, "no `mut` in the pattern of a `let .. else`: `{}` is a copy, so write `let mut {} = {};` after it", n.name, n.name, n.name); }
-    if p.at != At::Mem { return Ok(in_memory); }
-    if !p.mutable { return halt(c, n.pos, "`{}` cannot be `mut`: declare `{}` with `{}`", n.name, p.name, how_mutable(c, p.name)); }
-    Ok(true)
+// The value for a name, or the address of its place, if it is `mut` and the value is in memory. `memory`: if it is not,
+// it is put there.
+struct NameValue { is_address: bool, vals: [u32] }
+fn name_value(c: *Check, n: *PatName, known: *[Found], copies: bool, memory: bool) -> Result<NameValue, Fault> {
+    let from = look(c, known, n.path[..n.path.len - 1], None);
+    let p = value_in(c, from, n.path[n.path.len - 1]);
+    if n.mutable {
+        if copies { return halt(c, n.pos, "no `mut` in the pattern of a `let .. else`: `{}` is a copy, so write `let mut {} = {};` after it", n.name, n.name, n.name); }
+        if p.at == At::Mem {
+            if !p.mutable { return halt(c, n.pos, "`{}` cannot be `mut`: declare `{}` with `{}`", n.name, p.name, how_mutable(c, p.name)); }
+            return Ok(NameValue { is_address: true, vals: list1(c, plus(c, p.addr, p.off as i64)) });
+        }
+    }
+    // (`mut` in a value that is in no variable: a variable of its own as well)
+    let v = read(c, p);
+    if n.mutable && memory { return Ok(NameValue { is_address: true, vals: list1(c, put_in_slot(c, v)) }); }
+    Ok(NameValue { is_address: false, vals: v.vals })
 }
 
-fn name_local(c: *Check, n: *PatName, is_address: bool) -> *Local {
-    if is_address { return keep_one(c.a, Local { name: n.name, ty: n.ty, mutable: true, mem: true, element: true, open: Open::Firm, .. }); }
-    bind(c, n.name, n.ty, n.mutable)
+fn name_local(c: *Check, n: *PatName, is_address: bool, vals: [u32]) -> *Local {
+    if is_address { return keep_one(c.a, Local { name: n.name, ty: n.ty, mutable: true, mem: true, addr: vals[0], element: true, open: Open::Firm, .. }); }
+    bind(c, n.name, n.ty, vals, n.mutable)
 }
 
 // The type of the first arm that has one of its own, when nothing is expected.

@@ -9,10 +9,12 @@ use "check.k";
 use "later.k";
 use "body.k";
 use "calls.k";
+use "clif.k";
+use "emit.k";
 use "../examples/arena.k";
 
 // an argument: the type of a value, or a koto function
-struct Arg { ty: *Ty, func: *Func }
+struct Arg { v: V, func: *Func }
 
 // the types in it, if all are known
 fn all_known(c: *Check, args: [TypeArg]) -> Option<[*Ty]> {
@@ -97,29 +99,30 @@ fn instance_of_fn(c: *Check, f: *Func, type_args: [*Type], args: [*Expr], exp: *
     let mut values: [Arg] = none();
     for p in def.params, k in 0.. {
         if text && k + 1 == def.params.len {
-            if !format_arg(c, name, args[k..], pos)? { return Ok(Meant { .. }); }
-            add(c.a, &values, Arg { ty: c.t.text, func: null });
+            let v = format_arg(c, name, args[k..], pos)?;
+            if c.term { return Ok(Meant { .. }); }
+            add(c.a, &values, Arg { v: v, func: null });
             break;
         }
         let a = args[k];
         let mut want: *Ty = null;
         if let Ok(ty) = resolve_in(c.t, p.ty, known) { want = ty; }
         let mut got = function_arg(c, a, p.ty, known, want)?;
-        if got.func == null { got.ty = arg(c, a, want)?; }
+        if got.func == null { got.v = arg(c, a, want)?; }
         if c.term { return Ok(Meant { .. }); }
         if want == null {
-            learn(p.ty, got.ty, known);
+            learn(p.ty, got.v.ty, known);
             match resolve_in(c.t, p.ty, known) {
                 Ok(ty) => want = ty,
                 Err(e) => {
                     if first_unknown(known).len == 0 { return Err(e); }
                     let mut hint: [u8] = "";
                     if let ExprKind::Str(_) = a.kind { hint = format(room, c.a, " (a string literal is a `[u8]` only where that type is known: write the types, `{}::<..>(..)`)", name); }
-                    return halt(c, a.pos, "{}: expected `{}`, found `{}`{}", what, written(c.a, p.ty), show(c, got.ty), hint);
+                    return halt(c, a.pos, "{}: expected `{}`, found `{}`{}", what, written(c.a, p.ty), show(c, got.v.ty), hint);
                 }
             }
         }
-        expect_ty(c, a.pos, want, got.ty, what)?;
+        expect_ty(c, a.pos, want, got.v.ty, what)?;
         add(c.a, &values, got);
     }
     let p = first_unknown(known);
@@ -147,7 +150,7 @@ fn functions_in(c: *Check, args: [Arg]) -> [*Func] {
 fn made_for(c: *Check, f: *Func, args: [Arg], pos: Pos) -> Result<*Func, Fault> {
     let given = functions_in(c, args);
     if given.len == 0 { return Ok(f); }
-    if is_unknown(f) { return Ok(keep_one(c.a, Func { name: f.name, given: given, params: f.params, ret: f.ret, .. })); }
+    if is_unknown(f) { return Ok(keep_one(c.a, Func { name: f.name, id: NO_CODE, given: given, params: f.params, ret: f.ret, .. })); }
     make_fn(c, f, f.type_args, given, pos)
 }
 
@@ -196,7 +199,7 @@ fn function_arg(c: *Check, a: *Expr, t: *Type, known: [TypeArg], want: *Ty) -> R
         if p.len > 0 { return halt(c, a.pos, "the type `{}` in `{}<{}>` is not known here", p, name, joined(c.a, def.types, ", ")); }
         func = make_fn(c, func, args, none(), a.pos)?;
     }
-    Ok(Arg { ty: fn_of_ty(c.t, func.params, func.ret), func: func })
+    Ok(Arg { v: V { ty: fn_of_ty(c.t, func.params, func.ret), vals: none() }, func: func })
 }
 
 fn same_args(x: [TypeArg], y: [TypeArg]) -> bool {
@@ -215,7 +218,7 @@ fn make_fn(c: *Check, f: *Func, type_args: [TypeArg], given: [*Func], pos: Pos) 
     let def = f.def;
     for m in c.made { if m.def == def && same_args(m.type_args, type_args) && m.given == given { return Ok(m); } }
     for x in type_args { if depth(x.ty) > DEEPEST { return halt(c, pos, "`{}<{}>` leads to types inside types without end", def.name, joined(c.a, def.types, ", ")); } }
-    let new = keep_one(c.a, Func { def: def, type_args: type_args, given: given, has_return: block_returns(def.body), .. });
+    let new = keep_one(c.a, Func { def: def, id: NO_CODE, code: -1, type_args: type_args, given: given, has_return: block_returns(def.body), .. });
     new.name = name_of_made(c, new);
     let at = used_at(c, new, pos);
     new.params = with_more(params_ty(c.t, def, type_args), c.a, at)?;
@@ -224,6 +227,7 @@ fn make_fn(c: *Check, f: *Func, type_args: [TypeArg], given: [*Func], pos: Pos) 
     for g in given { if g != null { if is_unknown(g) { return Ok(new); } } }
     if !def.inlined {
         new.by_name = missing_fn(new) >= 0;
+        if !new.by_name { new.id = declare_fn(c, new); }
         // the way to the first use, up to a few steps
         let mut s: Vec<u8> = Vec::new();
         defer free(s.ptr);
@@ -262,7 +266,7 @@ fn name_of_made(c: *Check, f: *Func) -> [u8] {
 
 // A struct or an enum whose types were found from its values, and the types of these; ty is null if the code there
 // does not go on.
-struct Inferred { ty: *Ty, values: [*Ty] }
+struct Inferred { ty: *Ty, values: [V] }
 
 fn infer_variant(c: *Check, g: *Generic, k: i64, x: *VariantLit, pos: Pos) -> Result<Inferred, Fault> {
     let v = &g.e.variants[k];
@@ -299,13 +303,13 @@ fn infer_value(c: *Check, g: *Generic, k: i64, name: [u8], given: [FieldValue], 
         for t in types, f in given, late in last { if late { learn_from(c, t, f.value, false, args); } }
         for t in types, f in given { if flexible(c, f.value) { learn_from(c, t, f.value, true, args); } }
     }
-    let values = room::<*Ty>(c.a, given.len);
+    let values = room::<V>(c.a, given.len);
     for t in types, f in given, mut to in values {
         let mut want: *Ty = null;
         if let Ok(ty) = resolve_in(c.t, t, args) { want = ty; }
         to = expr(c, f.value, want)?;
         if c.term { return Ok(Inferred { .. }); }
-        if want == null { learn(t, to, args); }
+        if want == null { learn(t, to.ty, args); }
     }
     let Some(list) = all_known(c, args) else {
         let of = written_generic(c.t, g);

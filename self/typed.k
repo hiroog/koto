@@ -8,6 +8,7 @@ use "ast.k";
 use "load.k";
 use "types.k";
 use "check.k";
+use "clif.k";
 use "../examples/arena.k";
 use "../examples/file.k";
 use "../examples/names.k" as map;
@@ -42,7 +43,8 @@ fn main() -> i64 {
             let mut a = Arena { .. };
             defer release(&a);
             let mut p = Program { .. };
-            let mut c = Check { a: &a, p: &p, log: &out, .. };
+            let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(true, false), .. };
+            defer cl_close(c.b);
             if rounds > 0 { c.log = null; }
             let mut done = read(&a, path, text, &p);
             let start = clock();

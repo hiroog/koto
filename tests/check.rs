@@ -4,6 +4,7 @@
 // what it finds is written down on the way (src/codegen/trace.rs, which is only there in a test).
 #![allow(dead_code)]
 include!("../src/main.rs");
+include!("shared/clif.rs");
 
 use codegen::trace;
 use std::process::Command;
@@ -37,12 +38,7 @@ fn typed(path: &str) -> String {
 }
 
 fn exe(test: &str, flags: &[&str]) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    std::fs::create_dir_all(&d).unwrap();
-    let exe = d.join("typed.exe");
-    let o = Command::new(KOTO).arg("build").arg(root().join("self/typed.k")).arg("-o").arg(&exe).args(flags).output().unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    exe
+    build_with_clif(test, "self/typed.k", flags)
 }
 
 // what is compared: line ends do not count, nor in which words the system says why it cannot read a file
@@ -253,7 +249,12 @@ fn compare_texts(test: &str, all: &[String]) -> Vec<String> {
         }
     });
     let exe = exe(test, &["--debug", "--verify"]);
-    compare(&|| Command::new(&exe), &paths)
+    let said = compare(&|| Command::new(&exe), &paths);
+    // those without an error have the same machine code too (tests/gen.rs has the examples)
+    let good: Vec<String> = paths.into_iter().zip(&said).filter(|(_, s)| is_good(s)).map(|p| p.0).collect();
+    let count = compare_objects(&build_with_clif(test, "self/gen.k", &["--verify"]), &good);
+    println!("{test}: {count} object files are the same");
+    said
 }
 
 #[test]

@@ -28,7 +28,7 @@ enum Kind {
     Enum(*EnumTag),
 }
 // the types that are made of this one, once something needs them
-struct Ty { kind: Kind, ptr: *Ty, slice: *Ty, list: *Ty }
+struct Ty { kind: Kind, ptr: *Ty, slice: *Ty, list: *Ty, flat: [Leaf] }        // flat: see `leaf_list` in emit.k
 
 // a type for a parameter of a type or a function
 struct TypeArg { name: [u8], ty: *Ty }
@@ -47,7 +47,7 @@ struct EnumInfo { variants: [StructInfo], slots: [Leaf], size: u32, align: u32 }
 struct EnumTag { name: [u8], def: *EnumDef, of: Of, ty: *Ty, tag: *Ty, variants: [Numbered], plain: bool, busy: bool, done: bool, info: EnumInfo }
 
 // a value of the machine: values of a type are some of these, one after another
-enum Mach { I8, I16, I32, I64, F32, F64, F32X4, I32X4 }
+enum Mach { I8, I16, I32, I64, F32, F64, F32X4, I32X4, I64X2, I8X16 }     // (the last two only for conversions)
 struct Leaf { at: u32, m: Mach }
 
 // An integer is kept as the i64 that its type extends to, an f32 as the f64 of the same value.
@@ -795,7 +795,7 @@ fn align_of(x: *Ty) -> u32 {
 fn round_up(n: u32, to: u32) -> u32 { if to == 0 { n } else { (n + to - 1) / to * to } }
 
 fn mach_bytes(m: Mach) -> u32 {
-    match m { Mach::I8 => 1, Mach::I16 => 2, Mach::I32 | Mach::F32 => 4, Mach::I64 | Mach::F64 => 8, Mach::F32X4 | Mach::I32X4 => 16 }
+    match m { Mach::I8 => 1, Mach::I16 => 2, Mach::I32 | Mach::F32 => 4, Mach::I64 | Mach::F64 => 8, Mach::F32X4 | Mach::I32X4 | Mach::I64X2 | Mach::I8X16 => 16 }
 }
 
 // for a type whose values are one value of the machine

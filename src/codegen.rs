@@ -1664,7 +1664,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     {
         trace::made(&made.borrow());
         trace::layouts(&types, structs, enums);
-        return err(Pos { line: 1, col: 1, file: 0 }, trace::DONE);
+        if !trace::GO_ON.get() {
+            return err(Pos { line: 1, col: 1, file: 0 }, trace::DONE);
+        }
     }
     let mut ctx = module.make_context();
     let mut code_bytes = 0;

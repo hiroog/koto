@@ -8,6 +8,7 @@ use "walk.k";
 use "check.k";
 use "body.k";
 use "calls.k";
+use "emit.k";
 use "../examples/arena.k";
 
 // a number whose type is open: the variable, and which number in its type
@@ -479,18 +480,25 @@ fn need(c: *Check, e: *Expr, have: *Ty, want: *Ty, at: Pos) -> bool {
     true
 }
 
-// `have` is the type of the value of `e`, and `want` is needed
-fn needed(c: *Check, e: *Expr, have: *Ty, want: *Ty) -> *Ty { if need(c, e, have, want, e.pos) { want } else { have } }
+// a value for code that is only there to be checked, and then dropped
+fn stand_in(c: *Check, ty: *Ty) -> V {
+    let mut vals: [u32] = none();
+    zeros(c, ty, &vals);
+    V { ty: ty, vals: vals }
+}
 
-// the value of type `got` must have the type `want` that `first` has
-fn like(c: *Check, first: *Expr, want: *Ty, got: *Ty, at: Pos) -> *Ty { if got != want && need(c, first, want, got, at) { want } else { got } }
+// `v` is the value of `e`, and `want` is needed
+fn needed(c: *Check, e: *Expr, v: V, want: *Ty) -> V { if need(c, e, v.ty, want, e.pos) { stand_in(c, want) } else { v } }
+
+// `v` must have the type `want` that `first` has
+fn like(c: *Check, first: *Expr, want: *Ty, v: V, at: Pos) -> V { if v.ty != want && need(c, first, want, v.ty, at) { stand_in(c, want) } else { v } }
 
 // The value of `e`, which must have the type `want` that `first` has. If it has another one, that may tell what
 // `first` is.
-fn expr_like(c: *Check, e: *Expr, want: *Ty, first: *Expr) -> Result<*Ty, Fault> {
+fn expr_like(c: *Check, e: *Expr, want: *Ty, first: *Expr) -> Result<V, Fault> {
     let locals = c.locals;
     match expr(c, e, want) {
-        Ok(got) => Ok(if c.term { got } else { like(c, first, want, got, e.pos) }),
+        Ok(v) => Ok(if c.term { v } else { like(c, first, want, v, e.pos) }),
         Err(x) => {
             // `n = if c { 1 } else { x }`: `want` was already wrong inside of `e`
             c.locals = locals;

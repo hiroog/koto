@@ -3,6 +3,14 @@ name = "koto"
 version = "0.1.0"
 edition = "2024"
 
+# Cranelift for self/, the compiler written in koto: koto_clif.dll (clif/lib.rs)
+[lib]
+name = "koto_clif"
+path = "clif/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
 [dependencies]
 cranelift-codegen = "0.138.2"
 cranelift-frontend = "0.138.2"

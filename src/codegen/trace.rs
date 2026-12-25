@@ -4,6 +4,7 @@ use super::*;
 
 thread_local! {
     pub static TRACE: RefCell<String> = RefCell::default();
+    pub static GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; // tests/gen.rs needs the machine code
 }
 
 // the error of a program without errors: a test does not need the machine code

@@ -1,6 +1,7 @@
-// The type checker of the compiler, in koto: what `lower_program`, `define_statics` and `FnCx` in src/codegen.rs do,
-// without the machine code. Errors are the same, and so are the types (tests/check.rs compares them).
-// The functions have the same names and order; the rules are told there. types.k has the types and constants.
+// The front of code generation, in koto: what `lower_program`, `define_statics` and `FnCx` in src/codegen.rs do until all
+// functions have code for Cranelift. Errors are the same, and so are the types (tests/check.rs compares them).
+// The functions have the same names and order; the rules are told there. types.k has the types and constants, body.k the
+// bodies of functions, object.k what comes after this.
 use "lexer.k";
 use "ast.k";
 use "lists.k";
@@ -10,6 +11,9 @@ use "later.k";
 use "generic.k";
 use "body.k";
 use "unused.k";
+use "clif.k";
+use "emit.k";
+use "object.k";
 use "../examples/arena.k";
 use "../examples/names.k" as map;
 
@@ -25,9 +29,16 @@ struct Func {
     params: [*Ty],
     ret: *Ty,
     has_return: bool,
+    id: u32,                    // of Cranelift, or NO_CODE
+    sig: Sig,                   // of a function of C
+    own_sig: bool,              // an earlier file declares it with types that extend differently (`i32` and `u32`): it is called with `sig`
+    code: i64,                  // the number of its machine code, or -1 (object.k)
     expanded: bool,             // of an `inline fn` as it is written: is it checked where it is used?
 }
-struct Static { ty: *Ty, mutable: bool }
+struct Static { ty: *Ty, mutable: bool, id: u32 }
+
+// a function that was checked, and is to become machine code
+struct Lowered { code: *Code, f: *Func, expanded: [*FnDef], texts: [TextData], used: bool }
 
 struct Check {
     a: *Arena,
@@ -37,9 +48,27 @@ struct Check {
     statics: map::Map<Static>,
     log: *Vec<u8>,              // what is found, as text (see typed.k), or null
 
+    b: *Clif,
+    debug: bool,                // check indices (rt/bounds.rs)
+    host: Host,
+    lowered: [Lowered],
+    roots: [u32],               // the functions that are used whatever the code does: `main`, and those that a `static` has
+    dropped: [u32],             // functions that were made for a type which a number does not have
+    unused_texts: [u32],
+    image: [u8],                // the bytes of the static that is being made
+    relocs: bool,               // it has addresses
+
     made: [*Func],              // of functions with types as parameters, or with functions given to them
 
-    // the function that is being checked (body.k)
+    // the function that is being made (body.k)
+    refs: [FnRef],
+    texts: [TextData],          // its string literals, not yet defined
+    spare: [u32],               // data without a name that an earlier round of it declared
+    ret_to: Option<u32>,        // where the caller wants the value, if not in registers
+    ret_slot: u32,              // the place for what the functions called here write
+    has_ret_slot: bool,
+    inline_ret: Option<u32>,    // the block after the `inline fn` that is being expanded
+    address_only: bool,         // of the place that comes now only the address is needed: `&a[n]`
     later: Later,
     used: [u8],                 // `Func.used` of it
     expanded: [*FnDef],         // the inline fns that are expanded in it
@@ -50,11 +79,11 @@ struct Check {
     uses: [MemUse],             // locals that need memory
     locals: *Local,             // the last one
     loops: [Loop],
-    missed: bool,               // does an `Otherwise` of the innermost `Chain` go to its `else`?
+    otherwise: u32,             // the `else` of the innermost `Chain`
+    missed: bool,               // does an `Otherwise` of it go there?
     defers: [*Deferred],
     as_arg: bool,               // the expression that comes now is an argument, a slice of an array that has no name
     term: bool,                 // the code here does not go on (after return, break, ..)
-    last_id: i64,
 }
 
 fn halt<T>(c: *Check, pos: Pos, why: Format) -> Result<T, Fault> { fail(pos, format(room, c.a, why)) }
@@ -115,7 +144,7 @@ fn declare_fns(c: *Check) -> Result<(), Fault> {
     let t = c.t;
     for mut f in c.p.fns {
         if fn_named(c, f.name) != null { return halt(c, f.pos, "function `{}` defined twice", f.name); }
-        let new = keep_one(c.a, Func { name: f.name, def: &f, c: f.c_abi, ret: t.unit, .. });
+        let new = keep_one(c.a, Func { name: f.name, def: &f, c: f.c_abi, ret: t.unit, id: NO_CODE, code: -1, .. });
         if f.types.len > 0 {
             let mut used: [[u8]] = none();
             for p in f.params[..f.params.len - takes_format(t, &f) as i64] { check_names(t, p.ty, f.types, &used)?; }
@@ -133,6 +162,8 @@ fn declare_fns(c: *Check) -> Result<(), Fault> {
             c_sig(c, new.params, new.ret, false, f.pos, format(room, c.a, "extern fn `{}`", f.name))?;
         }
         if !f.inlined && !f.c_abi { for p in new.params { if only_by_name(p) { new.by_name = true; } } }
+        // (an inline fn is never called, so it gets no symbol: an undefined one would fail to link)
+        if !f.inlined && !new.by_name { new.id = declare_fn(c, new); }
         if f.inlined && f.name == "main" { return fail(f.pos, "`main` cannot be `inline`"); }
         new.has_return = block_returns(f.body);
         map::get_or_add(&c.fns, f.name, new);
@@ -179,7 +210,7 @@ fn declare_externs(c: *Check) -> Result<(), Fault> {
     for mut e in c.p.externs {
         let old = fn_named(c, e.name);
         if old != null { if old.def != null { return halt(c, e.pos, "function `{}` defined twice", e.name); } }
-        let new = keep_one(c.a, Func { name: e.name, c: true, params: room(c.a, e.params.len), .. });
+        let new = keep_one(c.a, Func { name: e.name, c: true, code: -1, params: room(c.a, e.params.len), .. });
         for mut to in new.params, p in e.params { to = resolve_ty(t, p.ty)?; }
         new.ret = resolve_ret(t, e.ret, none())?;
         let known = map::get_or_add(&symbols, symbol(&e), Symbol { .. });
@@ -197,9 +228,12 @@ fn declare_externs(c: *Check) -> Result<(), Fault> {
         }
         c_sig(c, new.params, new.ret, true, e.pos, format(room, c.a, "extern fn `{}`", e.name))?;
         // by another file, with types of its own (see names.k): C has to get the same from both
-        if known.first == null { known.first = &e; } else {
+        new.sig = sig_in_c(c, new.params, new.ret);
+        if known.first == null { known.first = &e; new.id = declare(c, symbol(&e), Linkage::Import, new.sig); } else {
             let f = fn_named(c, known.first.name);
             if !all_same_passed(new, f) { return differs(c, &e, known.first, new, f, "; C would get different values from these, so one of them is wrong"); }
+            new.id = f.id;
+            new.own_sig = !same_sig(new.sig, f.sig);
         }
         map::get_or_add(&by_name, e.name, &e);
         map::get_or_add(&c.fns, e.name, new);
@@ -214,16 +248,32 @@ fn define_statics(c: *Check) -> Result<(), Fault> {
         if static_named(c, s.name) != null || const_named(c.t, s.name) != null || fn_named(c, s.name) != null { return halt(c, s.pos, "`{}` defined twice", s.name); }
         let ty = resolve_ty(c.t, s.ty)?;
         if bytes_of(ty) == 0 { return halt(c, s.pos, "static `{}` has size 0", s.name); }
-        if let Some(e) = s.init { static_value(c, e, ty)?; }
-        map::get_or_add(&c.statics, s.name, Static { ty: ty, mutable: s.mutable });
+        let name = format(room, c.a, "koto_static_{}", s.name);
+        let id = cl_declare_data(c.b, name.ptr, name.len, Linkage::Local, s.mutable);
+        c.image = none();
+        c.relocs = false;
+        if let Some(e) = s.init { c.image = room(c.a, bytes_of(ty) as i64); static_value(c, e, ty, 0)?; }
+        let mut some = c.relocs;
+        for x in c.image { if x != 0 { some = true; break; } }
+        cl_define_data(c.b, id, if some { c.image.ptr } else { null }, bytes_of(ty) as i64, max(align_of(ty), 8));
+        map::get_or_add(&c.statics, s.name, Static { ty: ty, mutable: s.mutable, id: id });
     }
     Ok(())
 }
 
+// the first `n` bytes of a number
+fn put(c: *Check, at: u32, x: i64, n: u32) { for mut b in c.image[at..at + n], k in 0.. { b = (x >> 8 * k & 255) as u8; } }
+fn put_text(c: *Check, at: u32, bytes: [u8]) {
+    let id = cl_declare_text(c.b);
+    define_string(c, id, bytes);
+    cl_data_in_data(c.b, id, at);
+    c.relocs = true;
+}
+
 fn wrong_count<T>(c: *Check, pos: Pos, want: u32, got: i64) -> Result<T, Fault> { halt(c, pos, "expected {} elements, found {}", want, got) }
 
-// the constant `e`, which must have this type
-fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
+// write the constant `e`, which must have this type, at byte `at`
+fn static_value(c: *Check, e: *Expr, ty: *Ty, at: u32) -> Result<(), Fault> {
     let t = c.t;
     match e.kind {
         ExprKind::Var(n) => {
@@ -231,48 +281,61 @@ fn static_value(c: *Check, e: *Expr, ty: *Ty) -> Result<(), Fault> {
             if f != null && f.c {
                 let got = fn_of_ty(t, f.params, f.ret);
                 if got != ty { return halt(c, e.pos, "static initializer: expected `{}`, found `{}`", show(c, ty), show(c, got)); }
+                cl_fn_in_data(c.b, f.id, at);
+                add(c.a, &c.roots, f.id);
+                c.relocs = true;
                 return Ok(());
             }
         }
         ExprKind::Null => match ty.kind { Kind::Ptr(_) | Kind::FnPtr(..) => return Ok(()), _ => {} },
-        ExprKind::Str(_) => {
-            if is_bytes(ty) || is_text_ptr(ty) || ty == ptr_to(t, t.void) { return Ok(()); }
+        ExprKind::Str(s) => {
+            if is_bytes(ty) { put(c, at + 8, s.len, 8); }
+            if is_bytes(ty) || is_text_ptr(ty) || ty == ptr_to(t, t.void) { put_text(c, at, s); return Ok(()); }
         }
         ExprKind::Variant(x) => {
             if let Kind::List(_) = ty.kind && x.ty == "Vec" && x.name == "new" && x.fields.len == 0 { return Ok(()); }
-            return static_variant(c, x, ty, e.pos);
+            return static_variant(c, x, ty, e.pos, at);
         }
         _ => {}
     }
-    if is_int(ty) || is_float(ty) || ty == t.bool || is_plain(ty) { constant(t, e, ty)?; return Ok(()); }
+    if is_int(ty) || is_float(ty) || ty == t.bool || is_plain(ty) {
+        match constant(t, e, ty)? {
+            Const::Int(x) => put(c, at, x, bytes_of(ty)),
+            Const::Float(x) => if ty == t.f32 { let y = x as f32; put(c, at, (&y as *u32)[0] as i64, 4); } else { put(c, at, bits_in(x) as i64, 8); },
+            Const::Bool(b) => put(c, at, b as i64, 1),
+        }
+        return Ok(());
+    }
     if let Kind::Array(elem, n) = ty.kind {
         if let ExprKind::ArrayLit(all) = e.kind {
             if all.len != n as i64 { return wrong_count(c, e.pos, n, all.len); }
-            for x in all { static_value(c, x, elem)?; }
+            for x in all, k in 0.. { static_value(c, x, elem, at + k as u32 * bytes_of(elem))?; }
             return Ok(());
         }
         if let ExprKind::ArrayRepeat(x, m) = e.kind {
             let m = array_len(t, m, none())?;
             if m != n { return wrong_count(c, e.pos, n, m as i64); }
-            return static_value(c, x, elem);
+            for k in 0..n { static_value(c, x, elem, at + k * bytes_of(elem))?; }
+            return Ok(());
         }
     }
     if let Kind::Struct(s) = ty.kind && let ExprKind::StructLit { name, fields, rest } = e.kind {
         if struct_named(t, name, ty) != Which::Known(ty, 0) { return halt(c, e.pos, "static initializer: expected `{}`, found `{}`", s.name, name); }
-        for f in match_fields(t, &s.info, fields, rest, e.pos)?, x in fields { static_value(c, x.value, s.info.fields[f].ty)?; }
+        for f in match_fields(t, &s.info, fields, rest, e.pos)?, x in fields { static_value(c, x.value, s.info.fields[f].ty, at + s.info.fields[f].at)?; }
         return Ok(());
     }
     not_static(c, e.pos, ty)
 }
-fn static_variant(c: *Check, x: *VariantLit, ty: *Ty, pos: Pos) -> Result<(), Fault> {
+fn static_variant(c: *Check, x: *VariantLit, ty: *Ty, pos: Pos, at: u32) -> Result<(), Fault> {
     let k = match variant_named(c.t, x.ty, x.name, ty, pos)? {
         Which::Known(found, k) => { if found != ty { return halt(c, pos, "static initializer: expected `{}`, found `{}`", show(c, ty), show(c, found)); } k }
         Which::Open(g, _) => return halt(c, pos, "static initializer: expected `{}`, found `{}`", show(c, ty), written_generic(c.t, g)),
         Which::No => return Ok(()),
     };
     let Kind::Enum(e) = ty.kind else { return Ok(()); };
+    put(c, at, e.variants[k].number, bytes_of(e.tag));
     let v = &e.info.variants[k];
-    for f in variant_fields(c.t, v, x.form, x.fields, x.rest, pos)?, g in x.fields { static_value(c, g.value, v.fields[f].ty)?; }
+    for f in variant_fields(c.t, v, x.form, x.fields, x.rest, pos)?, g in x.fields { static_value(c, g.value, v.fields[f].ty, at + v.fields[f].at)?; }
     Ok(())
 }
 fn not_static(c: *Check, pos: Pos, ty: *Ty) -> Result<(), Fault> {
@@ -324,10 +387,11 @@ fn log_declared(c: *Check) {
 }
 fn bits_in(x: f64) -> u64 { let y = x; (&y as *u64)[0] }
 
-// ---- all of it
+// ---- all of it: c.b is open, and nothing was made with it
 
 fn check(c: *Check) -> Result<(), Fault> {
     build_types(c.t, c.p)?;
+    declare_host(c);
     declare_fns(c)?;
     declare_externs(c)?;
     for x in c.p.consts { if fn_named(c, x.name) != null { return halt(c, x.pos, "`{}` defined twice", x.name); } }
@@ -349,6 +413,8 @@ fn check_fns(c: *Check) -> Result<(), Fault> {
     if main == null { return fail(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"); }
     if main.def == null { return fail(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"); }
     if main.params.len > 0 || main.ret != c.t.unit && main.ret != c.t.i64 { return fail(main.def.pos, "main must be `fn main()` or `fn main() -> i64`"); }
+
+    add(c.a, &c.roots, main.id);
 
     // First those that are written, `inline` ones last; they and the ones made for them add to `made`. The last are
     // those that need functions by name, if nothing was made of them.
@@ -380,8 +446,12 @@ fn check_fns(c: *Check) -> Result<(), Fault> {
         // once, or again with the types that were found for its numbers (see later.k)
         c.later = Later { .. };
         let made_before = c.made.len;
+        let sig = sig_of(c, f);
+        let only = check_only || f.def.inlined;         // an inline fn is never called: its code is only checked
+        c.spare = none();
         loop {
-            if c.log != null { c.log.format("body {} {} {}\n", f.name, show(c, fn_of_ty(c.t, f.params, f.ret)), check_only || f.def.inlined); }
+            if c.log != null { c.log.format("body {} {} {}\n", f.name, show(c, fn_of_ty(c.t, f.params, f.ret)), only); }
+            cl_begin(c.b, f.id, &sig);
             let result = function(c, f);
             if c.later.found.len == 0 {
                 if let Err(e) = result {
@@ -389,9 +459,22 @@ fn check_fns(c: *Check) -> Result<(), Fault> {
                     explain(c, &e);
                     return fail(e.pos, format(room, c.a, "{}{}", e.why, f.used));
                 }
+                let code = cl_end(c.b);
+                for id in c.spare { add(c.a, &c.unused_texts, id); }
+                if only {
+                    cl_free_fn(code);
+                    for x in c.texts { add(c.a, &c.unused_texts, x.id); }
+                } else { add(c.a, &c.lowered, Lowered { code: code, f: f, expanded: c.expanded, texts: c.texts, used: false }); }
                 break;
             }
+            cl_drop(c.b);
             again(c);
+            // what was only made for this round
+            for m in c.made[made_before..] { if !m.def.inlined && !m.by_name { add(c.a, &c.dropped, m.id); } }
+            let mut spare: [u32] = none();
+            for x in c.texts { add(c.a, &spare, x.id); }
+            for x in c.spare { add(c.a, &spare, x); }
+            c.spare = spare;
             c.made = c.made[..made_before];
         }
         for d in c.expanded { let f = fn_named(c, d.name); f.expanded = true; }
@@ -409,6 +492,7 @@ fn check_fns(c: *Check) -> Result<(), Fault> {
 }
 
 fn release_check(c: *Check) {
+    for l in c.lowered { if l.code != null { cl_free_fn(l.code); } }
     release_types(c.t);
     map::release(&c.fns);
     map::release(&c.statics);
