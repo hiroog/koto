@@ -46,6 +46,8 @@ mod generic;
 mod later;
 mod list;
 mod matching;
+#[cfg(test)]
+pub mod trace;
 use generic::Generic;
 use later::Open;
 use matching::{EnumInfo, EnumTag, Which};
@@ -1352,6 +1354,7 @@ fn declare_fn(module: &mut dyn Module, name: &str, sig: &ir::Signature) -> FuncI
 
 // Declare and define every function of the program in `module` (JIT or object file).
 // With `c_entry`, also define the C `main(argc, argv) -> i32` that the C runtime calls.
+#[cfg_attr(test, allow(unreachable_code, unused_variables))]
 fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entry: bool) -> R<Lowered> {
     let types = Types::build(&prog.structs, &prog.enums, &prog.types, &prog.consts)?;
     let ptr_ty = module.target_config().pointer_type();
@@ -1503,6 +1506,13 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     // the functions that are used whatever the code does: `main`, and those that a `static` has
     let mut roots: Vec<FuncId> = Vec::new();
     let statics = define_statics(module, prog, &types, fns, &mut roots)?;
+    #[cfg(test)]
+    let (structs, enums) = {
+        trace::layouts(&types, 0, 0);
+        trace::declared(prog, &types, fns, &statics);
+        trace::line("functions");
+        (types.structs.borrow().len(), types.enums.borrow().len())
+    };
     let main = match fns.get("main") {
         Some(m) if m.idx != usize::MAX => m,
         _ => return err(Pos { line: 1, col: 1, file: 0 }, "no `fn main()` found"),
@@ -1647,6 +1657,11 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         }
     }
 
+    #[cfg(test)]
+    {
+        trace::layouts(&types, structs, enums);
+        return err(Pos { line: 1, col: 1, file: 0 }, trace::DONE);
+    }
     let mut ctx = module.make_context();
     let mut code_bytes = 0;
     let mut num_fns = 0;
