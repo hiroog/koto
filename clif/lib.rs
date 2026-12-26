@@ -693,6 +693,7 @@ pub extern "C" fn cl_slot_store(c: &mut Clif, x: u32, slot: u32, off: i32) {
 
 // ---- for link.k: the runtime, koto_rt.lib as build.rs makes it. koto has no way to put a file into an exe, so it is here.
 // Gives the number that its file has in its name.
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn cl_runtime(out: &mut [usize; 2]) -> u64 {
     static LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koto_rt.lib"));

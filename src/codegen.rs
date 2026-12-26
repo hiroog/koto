@@ -17,7 +17,9 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
 use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{CompiledCode, RelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+#[cfg(windows)]
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
@@ -1119,6 +1121,15 @@ impl FnInfo {
     }
 }
 
+// Sizes that the code has in common with the runtime (rt/), which is not in the compiler on Linux
+mod rt_sizes {
+    pub const HEAP_SIZE: usize = 1 << 36;
+    pub const GRANULE_BITS: u32 = 16;
+    pub const FIRST: usize = 128;
+    #[cfg(windows)]
+    const _: () = assert!(HEAP_SIZE == crate::rt::HEAP_SIZE && GRANULE_BITS == crate::rt::GRANULE_BITS && FIRST == crate::rt::FIRST);
+}
+
 // ---------------------------------------------------------------- driver
 
 // The system that the code is for. The language is the same on both; what C functions get and
@@ -1148,6 +1159,7 @@ pub struct Stats {
 }
 
 // JIT result: code is in this process's memory
+#[cfg(windows)]
 pub struct Compiled {
     pub module: JITModule,
     pub main: *const u8,
@@ -1161,6 +1173,7 @@ pub struct Object {
     pub bytes: Vec<u8>,
     pub libs: Vec<String>,
     pub stats: Stats,
+    pub needs_runtime: Option<CompileError>, // for Linux: it cannot be linked, and why
 }
 
 struct Host {
@@ -1224,6 +1237,7 @@ fn extern_libs(prog: &Program) -> Vec<String> {
     libs
 }
 
+#[cfg(windows)]
 mod win {
     use std::ffi::CString;
     #[link(name = "kernel32")]
@@ -1242,6 +1256,7 @@ mod win {
     }
 }
 
+#[cfg(windows)]
 pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     let mut jb = JITBuilder::with_isa(make_isa(opts), default_libcall_names());
     // the runtime is linked into the compiler itself (same source as koto_rt.lib)
@@ -1324,15 +1339,17 @@ pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
         debug::unwind_sections(&mut product, &out.codes);
     }
     let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("cannot write object file: {e}") })?;
-    Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
+    Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats, needs_runtime: out.needs_runtime })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // some of it is for the JIT
 struct Lowered {
     main_id: FuncId,
     main_returns_i64: bool,
     stats: Stats,
     codes: Vec<Code>,
     debug: Option<DataId>, // the table for the report of a crash, which only Windows has
+    needs_runtime: Option<CompileError>,
     unused: Unused,
 }
 
@@ -1350,6 +1367,19 @@ struct LoweredFn {
     pos: Pos,
     expanded: HashSet<usize>, // index in prog.fns of each `inline fn` that is expanded in it
     texts: Vec<(DataId, Vec<u8>)>, // its string literals, not yet defined
+}
+
+// a function of the runtime that this machine code calls
+fn runtime_call(module: &dyn Module, func: &ir::Function, code: &CompiledCode) -> Option<String> {
+    code.buffer.relocs().iter().find_map(|r| {
+        let RelocTarget::ExternalName(ir::ExternalName::User(n)) = r.target else { return None };
+        let n = &func.params.user_named_funcs()[n];
+        if n.namespace != 0 {
+            return None; // data
+        }
+        let d = module.declarations().get_function_decl(FuncId::from_u32(n.index));
+        d.name.clone().filter(|s| d.linkage == Linkage::Import && s.starts_with("koto_"))
+    })
 }
 
 // Which functions are used: `roots`, and what the used ones call or take the address of.
@@ -1700,6 +1730,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
     let mut inlined: HashSet<usize> = HashSet::new(); // in one that is used
     let used = used_fns(&lowered, &roots);
+    let mut needs_runtime = None;
     for (LoweredFn { func, info, pos, expanded, texts }, used) in lowered.into_iter().zip(used) {
         if !used {
             if opts.verify {
@@ -1726,6 +1757,9 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
+        if needs_runtime.is_none() && !for_windows(module) {
+            needs_runtime = runtime_call(module, &ctx.func, cc).map(|s| CompileError { pos, msg: format!("`{}` needs `{s}` of the runtime, which is not there for Linux yet (print, format, alloc, free, Vec, clock, args and comparing texts need it)", info.name) });
+        }
         if info.is_written() {
             has_code.insert(info.idx, codes.len());
         } else {
@@ -1795,7 +1829,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         codes.push(Code::of(id, cc, module.isa()));
         module.clear_context(&mut ctx);
     }
-    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug, unused })
+    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug, needs_runtime, unused })
 }
 
 // ---------------------------------------------------------------- statics (global variables)
@@ -3060,13 +3094,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let heap = self.b.ins().symbol_value(types::I64, gv);
         let base = self.b.ins().load(types::I64, fixed, heap, 0);
         let at = self.b.ins().isub(p, base);
-        let size_of_heap = self.b.ins().iconst(types::I64, crate::rt::HEAP_SIZE as i64);
+        let size_of_heap = self.b.ins().iconst(types::I64, rt_sizes::HEAP_SIZE as i64);
         let ours = self.b.ins().icmp(IntCC::UnsignedLessThan, at, size_of_heap);
         self.b.ins().brif(ours, look_up, &[], go_on, &[]);
 
         self.b.switch_to_block(look_up);
         let table = self.b.ins().load(types::I64, fixed, heap, 8);
-        let k = self.b.ins().ushr_imm_u(at, crate::rt::GRANULE_BITS as i64);
+        let k = self.b.ins().ushr_imm_u(at, rt_sizes::GRANULE_BITS as i64);
         let k = self.b.ins().ishl_imm_u(k, 4); // 16 bytes each: start, end
         let granule = self.b.ins().iadd(table, k);
         let start = self.b.ins().load(types::I64, mem(), granule, 0);
@@ -4573,7 +4607,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let f = f.func.expect("a function");
         let Some(Text { desc, vals, nested }) = self.formatted(&args[2..], pos)? else { return Ok(V::never()) };
         let (count, write) = if nested { ("koto_format_length_nested", "koto_format_into_nested") } else { ("koto_format_length", "koto_format_into") };
-        let first = self.slot(crate::rt::FIRST as u32, 1);
+        let first = self.slot(rt_sizes::FIRST as u32, 1);
         let first = self.b.ins().stack_addr(types::I64, first, 0);
         let n = self.call_runtime(count, &[first, desc, vals], &[types::I64]).unwrap();
         let to = if f.inline {

@@ -1,4 +1,5 @@
 // Runs koto programs, as `koto run` and as an .exe, and checks what they print.
+#![cfg(windows)] // it runs programs that need the runtime
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

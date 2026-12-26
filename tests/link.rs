@@ -1,5 +1,6 @@
 // The compiler in koto (self/koto.k) makes the same executables as `koto build`, but for the time in them, and says the same
 // where it cannot. (That the object files are the same is in gen.rs and check.rs.)
+#![cfg(windows)] // it runs programs that need the runtime
 #![allow(dead_code)]
 include!("../src/main.rs");
 include!("shared/clif.rs");

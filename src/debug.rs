@@ -8,6 +8,7 @@ use cranelift_codegen::ir::TrapCode;
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::CompiledCode;
+#[cfg(windows)]
 use cranelift_jit::JITModule;
 use cranelift_module::{DataDescription, DataId, FuncId, Module};
 use cranelift_object::object::{write::Relocation, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
@@ -129,6 +130,7 @@ pub fn unwind_sections(p: &mut ObjectProduct, codes: &[Code]) {
 
 // For the JIT, the same table is made in memory once the code has its addresses. `define`
 // comes before the module is finalized, `register` after it.
+#[cfg(windows)]
 pub fn define_unwind(module: &mut JITModule, codes: &[Code]) -> Option<DataId> {
     let all: Vec<u8> = codes.iter().flat_map(|c| c.unwind.iter().copied()).collect(); // each a multiple of 4 bytes
     if all.is_empty() {
@@ -142,6 +144,7 @@ pub fn define_unwind(module: &mut JITModule, codes: &[Code]) -> Option<DataId> {
     Some(id)
 }
 
+#[cfg(windows)]
 pub fn register_unwind(module: &JITModule, codes: &[Code], unwind: DataId) {
     #[link(name = "kernel32")]
     unsafe extern "system" {

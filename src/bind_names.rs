@@ -33,6 +33,7 @@ impl Names {
         n.wanted.into_iter().find(|w| !n.maybe.contains(&w.0))
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))] // for `koto bind`
     pub fn of(p: &Program) -> Names {
         let mut n = Names::declared_by(p);
         p.types.iter().for_each(|d| n.ty(&d.ty));

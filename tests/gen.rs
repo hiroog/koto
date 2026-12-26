@@ -1,5 +1,6 @@
 // The compiler in koto (self/gen.k) makes the same object files as the compiler in Rust, byte for byte: machine code,
 // data, symbols, the line table and the unwind information. It is the compiler itself with other functions around it.
+#![cfg(windows)] // it runs programs that need the runtime
 #![allow(dead_code)]
 include!("../src/main.rs");
 include!("shared/clif.rs");

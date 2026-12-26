@@ -1,4 +1,5 @@
-// `koto build --target=linux`: the object files for Linux. They are only looked at and linked here, not run.
+// `koto build` for Linux. On Windows the object files are only looked at and linked. On Linux (where the compiler itself runs,
+// `cargo test --test linux`) there are executables too, and they are run.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -62,6 +63,102 @@ fn used_symbols(b: &[u8]) -> (Vec<(String, bool)>, Vec<usize>) {
     (symbols, kinds)
 }
 
+// It can be linked as a PIE without changing the code when it is loaded.
+#[cfg(windows)]
+fn links_as_pie(path: &Path) {
+    let root = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
+    let lld = Path::new(String::from_utf8(root.stdout).unwrap().trim()).join("lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe");
+    let o = Command::new(lld).args(["-flavor", "gnu", "-pie", "-z", "text", "--unresolved-symbols=ignore-all", "-e", "main"]).arg(path).arg("-o").arg(path.with_extension("out")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[cfg(not(windows))]
+fn links_as_pie(path: &Path) {
+    let exe = path.with_extension("pie");
+    let o = Command::new("cc").args(["-pie", "-Wl,-z,text", "-Wl,--fatal-warnings"]).arg(path).arg("-o").arg(&exe).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(exe).output().unwrap();
+    assert_eq!((o.status.code(), &o.stdout[..]), (Some(3), &b"hello\n"[..]));
+}
+
+// The programs in tests/linux/ say what is wrong with their exit code.
+#[cfg(not(windows))]
+mod run {
+    use super::*;
+
+    fn program(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux").join(name)
+    }
+
+    fn koto(program: &Path, to: &Path, flags: &[&str]) -> Output {
+        let _ = std::fs::remove_file(to);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        Command::new(KOTO).args(["build", "--verify"]).args(flags).arg(program).arg("-o").arg(to).output().unwrap()
+    }
+
+    fn to(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("linux_run").join(name)
+    }
+
+    #[test]
+    fn language() {
+        for (name, flags) in [("core", &[][..]), ("core_none", &["--opt=none"])] {
+            let exe = to(name);
+            let o = koto(&program("core.k"), &exe, flags);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let o = Command::new(&exe).output().unwrap();
+            assert_eq!((o.status.code(), &o.stdout[..]), (Some(42), &b"koto\n"[..]), "{name}");
+        }
+        // the object file that it was linked from is gone
+        assert!(std::fs::read_dir(to("")).unwrap().all(|f| !f.unwrap().file_name().to_str().unwrap().starts_with("core.")));
+    }
+
+    #[test]
+    fn name_of_the_executable() {
+        let d = to("names");
+        std::fs::create_dir_all(&d).unwrap();
+        for (source, exe) in [("a.k", "a"), ("b", "b.out")] {
+            std::fs::write(d.join(source), "fn main() -> i64 { 7 }").unwrap();
+            let o = Command::new(KOTO).arg("build").arg(d.join(source)).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(Command::new(d.join(exe)).status().unwrap().code(), Some(7));
+            assert_eq!(std::fs::read_to_string(d.join(source)).unwrap(), "fn main() -> i64 { 7 }");
+        }
+    }
+
+    #[test]
+    fn calls() {
+        for (name, flags) in [("calls", &[][..]), ("calls_none", &["--opt=none"])] {
+            let obj = to(name).with_extension("o");
+            let o = koto(&program("calls.k"), &obj, flags);
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            for level in ["-O0", "-O2"] {
+                let exe = to(&format!("{name}{level}"));
+                let o = Command::new("cc").arg(level).arg(program("calls.c")).arg(&obj).arg("-o").arg(&exe).output().unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+                assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42), "{name} {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_executable() {
+        for (name, code, want) in [
+            ("print", "fn f(x: i64) { print(x); }\nfn main() { f(1); }", "print.k:1:1: error: `f` needs `koto_print_i64` of the runtime, which is not there for Linux yet"),
+            ("symbol", "extern fn not_there();\nfn main() { not_there(); }", "link failed:"),
+            ("library", "extern \"not_there\" fn f();\nfn main() { f(); }", "-lnot_there"),
+        ] {
+            let k = to(name).with_extension("k");
+            std::fs::create_dir_all(k.parent().unwrap()).unwrap();
+            std::fs::write(&k, code).unwrap();
+            let o = koto(&k, &to(name), &[]);
+            let s = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.code() == Some(1) && s.contains(want), "{s}");
+            assert!(!to(name).exists());
+        }
+    }
+}
+
 #[test]
 fn object_file() {
     for (name, flags) in [("speed", &[][..]), ("none", &["--opt=none"])] {
@@ -75,11 +172,7 @@ fn object_file() {
         assert_eq!(missing, ["puts", "qsort"]);
         assert!(!kinds.is_empty() && !kinds.contains(&1), "an address in the code: {kinds:?}"); // R_X86_64_64
 
-        // It can be linked as a PIE without changing the code when it is loaded.
-        let root = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap();
-        let lld = Path::new(String::from_utf8(root.stdout).unwrap().trim()).join("lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe");
-        let o = Command::new(lld).args(["-flavor", "gnu", "-pie", "-z", "text", "--unresolved-symbols=ignore-all", "-e", "main"]).arg(&path).arg("-o").arg(path.with_extension("out")).output().unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        links_as_pie(&path);
     }
 }
 
@@ -97,6 +190,6 @@ fn errors() {
         assert!(o.status.code() == Some(code) && s.contains(want), "{s}");
     };
     says(build("by_value", "struct P { x: i32, y: i32 } extern fn f(p: P); fn main() { f(P { x: 1, y: 2 }); }", &[]).1, 1, "extern fn `f`: struct `P` by value is not supported for Linux yet");
-    says(build("debug", "fn main() { }", &["--debug"]).1, 2, "--target=linux is only for `koto build`, without --debug");
+    says(build("debug", "fn main() { }", &["--debug"]).1, 2, "for Linux, there is only `koto build`, without --debug");
     says(build("other", "fn main() { }", &["--target=lin"]).1, 2, "unknown target `lin`");
 }

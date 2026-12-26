@@ -2863,18 +2863,23 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
 
-### Linux 向けのオブジェクトファイル(v0.50)
+### Linux(v0.50、v0.51)
+コアの言語は Linux(x86-64)でも使える。ランタイム(`rt/`)はまだ Windows だけ。
 ```
-target\release\koto.exe build a.k --target=linux -o a.o     # x86-64、ELF、System V
+cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
+target/release/koto build a.k -o a          # 実行ファイル。`-o a.o` ならオブジェクトファイル
+cargo test --release --test linux           # tests/linux/ のプログラムを Linux で実行して確かめる
 ```
-コアの言語だけを Linux でも使えるようにする作業の、最初の段階。`.o` を書くところまでで、リンクはまだしない(Linux の `cc a.o` でリンクする)。
-**Linux で実行しての確認はまだしていない。** テスト(`tests/linux.rs`)が見るのは、ELF の中身と、rust-lld で PIE としてリンクできることまで。
+Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を作れる(リンクは Linux で `cc a.o`)。
 
-- 使えるのは、ランタイム(`rt/`)の要らないものだけ。`print`、`format`、`alloc`、`free`、`Vec`、`clock`、`args` を使うと、リンクのときに `koto_...` が見つからない。`--debug` と `koto run` はエラーになる
+- **使えないもの**: `print`、`format`、`alloc`、`free`、`Vec`、`clock`、`args`、文字列の比較(どれもランタイムの関数を呼ぶ)。使うと、どの関数が何を呼んでいるかをエラーで示す(`.o` を作るだけならエラーにしない)。
+  `koto run`(JIT)、`koto bind`、`--debug` も Linux にはない
 - C の関数との受け渡しは数値とポインタだけ。構造体の値渡しは、System V の規則が Win64 と違うので、まだエラーになる
+- `extern "名前" fn` は `-l名前` になる。名前のないものは C ライブラリの関数で、`cos` などのために `-lm` をいつも付ける
 - 落ちたときの報告と巻き戻し情報はない(Windows の仕組みを使っているため)
 - コードは PIE 用(`is_pic`)。命令は Windows 向けと同じく、コンパイルした PC の CPU に合わせて選ばれる
-- 対象を書かなければ、これまで通り Windows 向け。koto で書いたコンパイラ(`self/`)には、まだこのオプションがない
+- コンパイラのうち Windows の機能を使う所(JIT、`rt/`、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
+- koto で書いたコンパイラ(`self/`)は、まだ Windows だけ。`tests/` も `linux.rs` のほかは Windows だけで動く
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit

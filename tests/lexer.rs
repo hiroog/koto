@@ -1,5 +1,6 @@
 // The lexer in koto (self/lexer.k) gives what that of the compiler gives: the same tokens at the
 // same places with the same values, or the same error.
+#![cfg(windows)] // it runs programs that need the runtime
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;

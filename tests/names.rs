@@ -1,6 +1,7 @@
 // The reading of the files that a program uses (self/load.k) and the names in them (self/names.k), in koto,
 // give what those of the compiler give: the same tree of all files, or the same error at the same place.
 // This is the compiler itself with other functions around it, so that its own `load_uses` is what runs here.
+#![cfg(windows)] // it runs programs that need the runtime
 #![allow(dead_code)]
 include!("../src/main.rs");
 

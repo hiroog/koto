@@ -4,6 +4,9 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=rt");
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
+        return; // it is made of Windows functions
+    }
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("koto_rt.lib");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let target = env::var("TARGET").unwrap();

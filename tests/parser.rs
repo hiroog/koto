@@ -1,6 +1,7 @@
 // The parser in koto (self/parser.k) gives what that of the compiler gives: the same tree with the
 // same places, or the same error. The tree of src/parser.rs is taken from its `{:?}`, so that nothing in
 // it can be forgotten here.
+#![cfg(windows)] // it runs programs that need the runtime
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

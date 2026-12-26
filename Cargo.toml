@@ -14,8 +14,10 @@ doctest = false
 [dependencies]
 cranelift-codegen = "0.138.2"
 cranelift-frontend = "0.138.2"
-cranelift-jit = "0.138.2"
 cranelift-module = "0.138.2"
 cranelift-native = "0.138.2"
 cranelift-object = "0.138.2"
+
+[target.'cfg(windows)'.dependencies]
+cranelift-jit = "0.138.2"
 find-msvc-tools = "0.1.16"

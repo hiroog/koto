@@ -2,6 +2,7 @@
 // and types, or the same error at the same place.
 // This is the compiler itself with other functions around it. Its type checker makes machine code as it goes, so
 // what it finds is written down on the way (src/codegen/trace.rs, which is only there in a test).
+#![cfg(windows)] // it runs programs that need the runtime
 #![allow(dead_code)]
 include!("../src/main.rs");
 include!("shared/clif.rs");
