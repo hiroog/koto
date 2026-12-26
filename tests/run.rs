@@ -3834,3 +3834,51 @@ ab 1
         }
     }
 }
+
+// An `f32x8` in memory is at a multiple of 32, also on the stack, which is only aligned to 16. (`low`: what is left of
+// an address after that.)
+#[test]
+fn f32x8_on_the_stack() {
+    let code = r#"
+struct V { a: [f32x8; 2], n: u8 }
+enum E { A(f32x8), B(i64) }
+fn low(p: *void) -> i64 { let mut a = p; let q = &a as *u8; q[0] as i64 % 32 }
+fn lane(v: f32x8) -> f32 { let mut v = v; v[2] += 0.5; v[2] }
+fn pick(v: [f32x8; 3], i: i64) -> f32 { hsum(v[i]) }
+fn set(p: *f32x8, x: f32) { p[0] = p[0] * splat::<f32x8>(x); }
+fn all_of(s: [f32x8]) -> f32 { let mut t = 0.0f32; for x in s { t += hsum(x); } t }
+fn down(n: i64, x: f32) -> i64 {
+    let mut v = splat::<f32x8>(x);
+    let mut odd = [n as u8; 5];
+    odd[n % 5] = 1;
+    set(&v, 2.0);
+    let bad = low(&v);
+    if n == 0 { return bad + hsum(v) as i64 + odd[0] as i64 - 1; }
+    bad + down(n - 1, x)
+}
+// what a C function does that takes and returns such a struct: it gets addresses
+extern fn c_v(to: *V, v: *V, n: i32) -> *V { print(low(to) + low(v)); to[0] = v[0]; to[0].n = n as u8; to[0].a[1] = v[0].a[0] + 1.0; to }
+fn main() {
+    let x = f32x8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+    print(lane(x));
+    let mut a = [x, x * 2.0, splat::<f32x8>(1.0)];
+    for i in 0..3 { a[i] = a[i] + 1.0; print(hsum(a[i])); print(low(&a[i])); }
+    print(pick(a, 1));
+    let mut s = V { a: [x, x], .. };
+    for i in 0..2 { s.a[i] = splat::<f32x8>(i as f32); }
+    set(&s.a[1], 3.0);
+    print(hsum(s.a[0]) + hsum(s.a[1]));
+    print(low(&s));
+    print(all_of([x, x + 1.0][..]));
+    print(down(9, 1.5));
+    let m = x > 4.0; let mut w: i32x8 = 3; w[2] = 7; set(&a[2], 2.0);
+    print(hsum(a[2])); print(w[2] + w[3]); print(any(m));
+    let mut e = E::A(x); let p = &e;
+    match p { E::A(mut v) => { v[2] = 10.0; print(hsum(v)); print(low(&v)); } _ => {} }
+    let f = c_v as fn(V, i32) -> V;
+    let r = f(V { a: [x, x], n: 1 }, 5);
+    print("{} {} {}", r.n, hsum(r.a[0]), hsum(r.a[1]));
+}
+"#;
+    numbers("f32x8_on_the_stack", code, "3.5 44 0 80 0 16 0 80 24 0 80 24 32 10 1 43 0 0 5 36 44");
+}

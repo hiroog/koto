@@ -533,6 +533,7 @@ pub extern "C" fn cl_imm(c: &mut Clif, op: u8, x: u32, k: i64) -> u32 {
         2 => ins.bxor_imm_s(x, k),
         3 => ins.ishl_imm_u(x, k),
         4 => ins.ushr_imm_u(x, k),
+        5 => ins.band_imm_s(x, k),
         _ => panic!("cl_imm: {op}"),
     };
     r.as_u32()

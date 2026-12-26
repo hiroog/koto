@@ -2141,11 +2141,23 @@ impl<'a, 'f> FnCx<'a, 'f> {
         Local { ty: ty.clone(), vars, mutable, mem: None, element: false, func: None, open: Open::Firm }
     }
 
+    // The address of a new place on the stack for a value of type `ty`. The stack is aligned to 16. Where that is
+    // not enough (an `f32x8`, which C may read as a whole), the place is larger and the address in it rounded up.
+    fn room(&mut self, ty: &Ty) -> Value {
+        let (size, align) = self.types.size_align(ty);
+        let more = align.saturating_sub(16);
+        let ss = self.slot(size + more, align.min(16));
+        let addr = self.b.ins().stack_addr(types::I64, ss, 0);
+        if more == 0 {
+            return addr;
+        }
+        let last = self.b.ins().iadd_imm_s(addr, more as i64);
+        self.b.ins().band_imm_s(last, -(align as i64))
+    }
+
     // put `v` in a stack slot of its own, and give the address
     fn put_in_slot(&mut self, v: V) -> Value {
-        let (size, align) = self.types.size_align(&v.ty);
-        let ss = self.slot(size, align);
-        let addr = self.b.ins().stack_addr(types::I64, ss, 0);
+        let addr = self.room(&v.ty);
         self.write(&Place::Mem { ty: v.ty.clone(), addr, off: 0, ro: None }, &v);
         addr
     }
@@ -4138,10 +4150,9 @@ impl<'a, 'f> FnCx<'a, 'f> {
         let mut flat = Vec::new();
         let sret = match abi.ret {
             RetAbi::Sret => {
-                let (size, align) = self.types.size_align(ret);
-                let ss = self.slot(size, align);
-                flat.push(self.b.ins().stack_addr(types::I64, ss, 0));
-                Some(ss)
+                let to = self.room(ret);
+                flat.push(to);
+                Some(to)
             }
             _ => None,
         };
@@ -4152,10 +4163,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     let ss = self.spill(a);
                     flat.push(self.b.ins().stack_load(types::I64, *t, ss, 0));
                 }
-                ArgAbi::ByRef => {
-                    let ss = self.spill(a);
-                    flat.push(self.b.ins().stack_addr(types::I64, ss, 0));
-                }
+                ArgAbi::ByRef => flat.push(self.put_in_slot(a.clone())),
             }
         }
         let inst = match callee {
@@ -4172,7 +4180,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 self.b.ins().stack_store(types::I64, res[0], ss, 0);
                 self.unspill(ret, ss)
             }
-            RetAbi::Sret => self.unspill(ret, sret.unwrap()),
+            RetAbi::Sret => self.read(&Place::Mem { ty: ret.clone(), addr: sret.unwrap(), off: 0, ro: None }),
         }
     }
 

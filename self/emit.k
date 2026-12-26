@@ -207,9 +207,19 @@ fn slot_data(size: u32, align: u32) -> Room {
 }
 fn slot(c: *Check, size: u32, align: u32) -> u32 { let r = slot_data(size, align); cl_slot(c.b, r.size, r.shift) }
 
+// The address of a new place on the stack for a value of type `ty`. The stack is aligned to 16. Where that is not enough
+// (an `f32x8`, which C may read as a whole), the place is larger and the address in it rounded up.
+fn stack_room(c: *Check, ty: *Ty) -> u32 {
+    let align = align_of(ty);
+    let more = max(align, 16) - 16;
+    let addr = cl_slot_addr(c.b, slot(c, bytes_of(ty) + more, min(align, 16)));
+    if more == 0 { return addr; }
+    cl_imm(c.b, Imm::Band, plus(c, addr, more as i64), -(align as i64))
+}
+
 // put `v` in a stack slot of its own, and give the address
 fn put_in_slot(c: *Check, v: V) -> u32 {
-    let addr = cl_slot_addr(c.b, slot(c, bytes_of(v.ty), align_of(v.ty)));
+    let addr = stack_room(c, v.ty);
     write(c, in_memory(v.ty, addr), v.vals);
     addr
 }
@@ -288,19 +298,18 @@ fn c_call(c: *Check, f: Callee, args: [V], ret: *Ty) -> V {
     let by_address = is_struct && passed(ret).m == None;
     let mut place = 0u32;
     if by_address {
-        place = slot(c, bytes_of(ret), align_of(ret));
-        add(c.a, &flat, cl_slot_addr(c.b, place));
+        place = stack_room(c, ret);
+        add(c.a, &flat, place);
     }
     for v in args {
         if let Kind::Struct(_) = v.ty.kind {
-            let s = spill(c, v);
-            add(c.a, &flat, match passed(v.ty).m { Some(m) => cl_slot_load(c.b, m, s, 0), None => cl_slot_addr(c.b, s) });
+            add(c.a, &flat, match passed(v.ty).m { Some(m) => cl_slot_load(c.b, m, spill(c, v), 0), None => put_in_slot(c, v) });
         } else { add(c.a, &flat, v.vals[0]); }
     }
     if f.pointer { cl_call_at(c.b, f.sig, f.at, flat.ptr, flat.len); } else { cl_call(c.b, f.f, flat.ptr, flat.len); }
     if ret == c.t.never { return no_return(c); }
     if ret == c.t.unit { return unit_value(c); }
-    if by_address { return unspill(c, ret, place); }
+    if by_address { return read(c, in_memory(ret, place)); }
     let x = cl_result(c.b, 0);
     if !is_struct { return one(c, ret, x); }
     let s = slot(c, 8, 8);
