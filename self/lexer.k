@@ -218,9 +218,7 @@ fn escape(a: *Arena, s: [u8], i: *i64, pos: Pos) -> Result<u8, Fault> {
         '0' => 0,
         '\\' | '"' | '\'' => c,
         'x' => {
-            let first = byte(s, i[0]);
-            // (`\x+f` is 15 in src/lexer.rs, too)
-            let high = if first == '+' { Some(0) } else { hex_digit(first) };
+            let high = hex_digit(byte(s, i[0]));
             let low = hex_digit(byte(s, i[0] + 1));
             i[0] += 2;
             if let Some(h) = high && let Some(d) = low { return Ok(h << 4 | d); }

@@ -110,6 +110,11 @@ fn edges_and_errors() {
     ]
     .map(String::from)
     .to_vec();
+    for digits in ["+f", "-0", "f+", "4", "g0", " 1"] {
+        assert_eq!(shown(&format!("\"\\x{digits}\"")), "error 1:1 bad \\x escape (need two hex digits)\n");
+        all.push(format!("\"\\x{digits}\""));
+        all.push(format!("'\\x{digits}'"));
+    }
     // keywords, and names that are almost keywords
     for k in "fn inline extern const static let mut struct enum match if else while loop for in break continue return defer as true false null".split(' ') {
         all.push(format!("{k} {k}s _{k} {} {k}1 {k}(", &k[1..]));

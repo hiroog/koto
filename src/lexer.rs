@@ -322,7 +322,7 @@ fn escape(src: &str, i: &mut usize, pos: Pos) -> Result<u8, CompileError> {
         b'"' => b'"',
         b'\'' => b'\'',
         b'x' => {
-            let hex = src.get(*i..*i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+            let hex = src.get(*i..*i + 2).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok()); // (that alone takes `+f`)
             *i += 2;
             match hex {
                 Some(v) => v,
