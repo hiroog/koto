@@ -1535,7 +1535,6 @@ fn enum_errors() {
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn count_names() {
     expected_output("count_names.k", &[]);
@@ -2599,13 +2598,14 @@ fn externs_of_files() {
 }
 
 // file.k: names that are not ASCII, empty and larger files, any bytes, and the reasons why not
-#[cfg(windows)]
 #[test]
 fn files() {
     expected_output("files.k", &[]);
     expected_output("files.k", &["--debug", "--verify"]);
     let d = dir("files");
-    std::fs::copy(example("file.k"), d.join("file.k")).unwrap();
+    for lib in ["file.k", "file_windows.k", "file_linux.k"] {
+        std::fs::copy(example(lib), d.join(lib)).unwrap();
+    }
     let src = source(&d, "uses.k", r#"
 use "file.k";
 extern fn fclose(file: *void) -> i32;       // declared by file.k, too
@@ -2629,12 +2629,39 @@ fn main() {
 "#);
     let want = "large: ok\n300000 1 0\nempty: ok\n0 0\na directory: Permission denied\nno name: Invalid argument\nnot UTF-8: Invalid argument\n\
         Permission denied\nInvalid argument\nInvalid argument\nNo such file or directory\n";
-    for flags in [&["--verify"][..], &["--debug", "--verify"]] {
-        let exe = build(&src, &d, flags);
-        for o in [output(command(Path::new(KOTO)).arg(&src).args(flags).arg("--").arg(&d)), output(command(&exe).arg(&d))] {
-            assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+    if cfg!(windows) {
+        for flags in [&["--verify"][..], &["--debug", "--verify"]] {
+            let exe = build(&src, &d, flags);
+            for o in [output(command(Path::new(KOTO)).arg(&src).args(flags).arg("--").arg(&d)), output(command(&exe).arg(&d))] {
+                assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+            }
         }
+        return;
     }
+    // On Linux, any bytes are a name, but it cannot be empty.
+    let want = "large: ok\n300000 1 0\nempty: ok\n0 0\na directory: Is a directory\nno name: No such file or directory\nnot UTF-8: ok\n\
+        Is a directory\nNo such file or directory\nNo such file or directory\nNo such file or directory\n";
+    for flags in [&["--verify"][..], &["--opt=none", "--verify"]] {
+        let exe = build(&src, &d, flags);
+        let o = output(command(&exe).arg(&d).current_dir(&d));
+        assert_eq!((text(&o.stdout), text(&o.stderr)), (want.into(), String::new()));
+    }
+    // what has no size: a pipe, and a file of the system; and sizes around that of the buffer
+    let src = source(&d, "sizes.k", r#"
+use "file.k";
+fn main() {
+    let a = args();
+    for p in a { match read_file(p) { Ok(s) => { let mut sum = 0; for c in s { sum += c as i64; } print("{} {} {}", s.len, sum, s.ptr[s.len]); free(s.ptr); } Err(why) => print(why) } }
+}
+"#);
+    let exe = build(&src, &d, &[]);
+    for n in [0, 1, 65534, 65535, 65536, 131070, 131071, 131072, 1000000] {
+        let file = d.join("sized");
+        std::fs::write(&file, vec![3; n]).unwrap();
+        let o = output(command(Path::new("sh")).args(["-c", "cat \"$1\" | \"$0\" \"$1\" /dev/stdin"]).arg(&exe).arg(&file));
+        assert_eq!(text(&o.stdout), format!("{n} {} 0\n", 3 * n).repeat(2));
+    }
+    assert!(text(&output(command(&exe).arg("/proc/self/status")).stdout).ends_with(" 0\n"));
 }
 
 // arena.k and sort.k

@@ -6,6 +6,7 @@ use "parser.k";
 use "names.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "../examples/file_windows.k";
 
 extern "kernel32" fn GetFullPathNameW(path: *u16, room: u32, full: *u16, name: **u16) -> u32;
 extern "kernel32" fn CompareStringOrdinal(a: *u16, a_len: i32, b: *u16, b_len: i32, ignore_case: i32) -> i32;

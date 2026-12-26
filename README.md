@@ -1583,6 +1583,12 @@ match sort_file("a.txt") { Ok(n) => .., Err(why) => print("cannot sort: {}", why
 | 書き込み | 閉じるときの失敗も見る | 残りが書かれるのは `fclose` のとき |
 | 読んだ中身 | 後ろに NUL を1つ置く(長さには入らない) | 字句解析が終わりを調べやすい。前の `read_file` と同じ |
 
+**Linux でも**(v0.57): 使う側は `use "file.k";` のまま。`file.k` は `read_file` と `write_file` と理由の文だけになり、開き方と読み方は `file_windows.k`(上の通り)と `file_linux.k` に分けた(`use .. for`、下記)。写して使うときは3つとも要る。Linux で違うのは:
+- ファイル名は、渡したバイトのまま。UTF-8 でなくても開ける。空なら `No such file or directory`
+- 大きさは先に聞かず、終わりまで読む。パイプや `/proc` の中のファイルも読める。ディレクトリは `Is a directory`
+
+Windows では、使っている `count_names.k` と `files.k` の関数の機械語が、分ける前と1つも違わない(既定、`--opt=none`、`--debug`)。exe は、落ちたときの報告のファイルの表に `file_windows.k` が増え、行の番号も変わるので、その分だけ違う。
+
 **同じ `extern fn` の宣言**: 引数と戻り値の型が同じなら、いくつあっても1つと見る。ファイルごとに、自分が使う C 関数を宣言できる。
 - 引数の名前は違ってよい。別名(`type A = T;`)は元の型で比べる
 - DLL の名前は、片方だけに書いてあってもよい(探すのは、どのみち全部の DLL から)。両方にあって違えばエラー。大文字と小文字は区別しない
@@ -2874,7 +2880,7 @@ use "os_linux.k" as os for linux;               // `as` と `from` の後ろ、`
 | 決めたこと | | 理由 |
 |---|---|---|
 | 書けるもの | `windows` と `linux`。`--target=` と同じ名前で、大文字と小文字は区別する。1行に1つ | どちらでも使うなら `for` を書かない |
-| ほかの名前 | いつもエラー(`unknown target `mac`: there are `windows` and `linux``)。その行がどのターゲットでも使われなくても | 書き間違いが、黙って読まれないファイルにならないように |
+| ほかの名前 | いつもエラー(``unknown target `mac`: there are `windows` and `linux` ``)。その行がどのターゲットでも使われなくても | 書き間違いが、黙って読まれないファイルにならないように |
 | 対象外のファイル | 開かない。なくても、中に誤りがあってもよい。その名前も「ない」 | 相手の OS の宣言や型に、こちらで困らない |
 | 何のターゲットか | コードを作る相手で、コンパイラの動いている OS ではない。`--target=linux` なら Windows の上でも `linux`。`koto run` と `koto bind` は `windows` | 同じソースと `--target` からは、どこで作っても同じ `.o` ができる |
 | 同じ `as` の名前 | ターゲットが違えば2回書ける。`for` のない行とは重なるのでエラー | `os::read(..)` と書く側は1通りで済む |
@@ -2886,16 +2892,16 @@ use "os_linux.k" as os for linux;               // `as` と `from` の後ろ、`
 
 **確かめたこと**: Rust 版と koto 版(`self/`)は、`tests/parser.rs` と `tests/names.rs` で同じ木か同じ誤り。v0.55 のソースの、`main` のある 52 本 × 5通り(exe が既定、`--debug`、`--opt=none`、Linux の `.o` が既定、`--opt=none`)は、リンクした時刻のほかは v0.55 と1バイトも違わない。
 
-### Linux(v0.50〜v0.55)
+### Linux(v0.50〜v0.57)
 Linux(x86-64)でも、ランタイム(`print`、`format`、`alloc`、`Vec`、`clock`、`args`、文字列の比較)を含めて使える(v0.55)。
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
 target/release/koto build a.k -o a          # 実行ファイル。`-o a.o` ならオブジェクトファイル
-cargo test --release                        # tests/linux.rs と、tests/run.rs のうち Linux で動く 65 本
+cargo test --release                        # tests/linux.rs と、tests/run.rs のうち Linux で動く 68 本
 ```
 Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を作れる(リンクは Linux で `cc a.o`)。
 
-- **ないもの**: `koto run`(JIT)、`koto bind`、`--debug`、落ちたときの報告(シグナルで終わるだけ)と巻き戻し情報。`examples/file.k`(ファイルの読み書き)は Windows の関数で書いてあるので、まだ使えない
+- **ないもの**: `koto run`(JIT)、`koto bind`、`--debug`、落ちたときの報告(シグナルで終わるだけ)と巻き戻し情報。`examples/file.k`(ファイルの読み書き)は v0.57 から使える
 - **ランタイム**(v0.55): `rt/koto_rt.rs` のうち、システムの機能を使う所を `rt/windows.rs`(kernel32)と `rt/linux.rs`(C ライブラリ)に分けた。書式、`Vec` を伸ばす所、文字列の比較などは共通のまま
   - `args()` は `/proc/self/cmdline` から読む。バイトはそのまま渡す(UTF-8 でなくても、パスとして開けるように)。Windows では必ず UTF-8 になる
   - `KOTO_LOG` は Windows と同じ。`OutputDebugString` に当たるものはない。メモリが足りないときは `koto: out of memory (..)` と書いて終了コード 3(どこからかは書かない)

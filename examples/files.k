@@ -41,11 +41,11 @@ fn show(path: [u8]) {
 
 fn main() -> i64 {
     // a file of our own in the directory for such files
-    let temp = getenv("TEMP");
-    if temp == null { print("there is no TEMP"); return 1; }
+    let mut temp = getenv("TEMP");
+    if temp == null { temp = "/tmp"; }      // (Linux has no TEMP)
     let mut path = Vec<u8>::new();
     defer free(path.ptr);
-    path.format("{}\\koto files example.txt\0", temp);
+    path.format("{}/koto files example.txt\0", temp);
     let name = path[..path.len - 1];        // the 0 is for `remove`
 
     if let Err(why) = write_file(name, "while\nlet\nfn\nmatch\nif") { print("cannot write: {}", why); return 1; }

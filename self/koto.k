@@ -15,6 +15,7 @@ use "process.k";
 use "link.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "../examples/file_windows.k";
 
 static USAGE: [u8] = """
 usage:

@@ -4,6 +4,7 @@ use "lists.k";
 use "parser.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "../examples/file_windows.k";
 
 extern "kernel32" fn WideCharToMultiByte(codepage: u32, flags: u32, s: *u16, n: i32, out: *u8, room: i32, other: *u8, used: *i32) -> i32;
 extern "kernel32" fn GetLastError() -> u32;
