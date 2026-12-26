@@ -52,8 +52,9 @@ fn shown(o: &Output) -> String {
 // Why a file cannot be read or written: Windows says it with a number, the C runtime in words. All else has to be the same.
 fn same_reason(s: String) -> String {
     let c = [("No such file or directory", "2"), ("Permission denied", "5")];
-    let Some(end) = s.find("(os error ").filter(|_| s.contains("cannot read ")) else {
-        return c.iter().fold(s, |s, (words, n)| if s.contains("cannot read ") { s.replace(words, &format!("reason {n}")) } else { s });
+    let about_file = |s: &str| s.contains("cannot read ") || s.contains("cannot write ");
+    let Some(end) = s.find("(os error ").filter(|_| about_file(&s)) else {
+        return c.iter().fold(s, |s, (words, n)| if about_file(&s) { s.replace(words, &format!("reason {n}")) } else { s });
     };
     let n: String = s[end + 10..].chars().take_while(|c| c.is_ascii_digit()).collect();
     let from = s[..end].rfind(": ").unwrap() + 2;
@@ -249,6 +250,55 @@ fn the_same_words() {
         assert_eq!(times(&want), times(&got));
         assert!(times(&got).len() > 30);
     }
+}
+
+// `--target=linux`: the object file, where it goes, and the errors. (More object files are compared in gen.rs.)
+#[test]
+fn for_linux() {
+    let d = koto_exe().with_file_name("for_linux");
+    let _ = std::fs::remove_dir_all(&d);
+    let names = ["a.k", "a", "b.c.k", "日本 x.k", "bad.k", "lib.k", "p.k"];
+    for who in ["rust", "koto"] {
+        std::fs::create_dir_all(d.join(who)).unwrap();
+        for name in names {
+            let text = match name {
+                "bad.k" => "struct P { v: f32x8 } extern fn f(p: P); fn main() { }",
+                "lib.k" => "extern \"m\" fn cos(x: f64) -> f64; fn main() -> i64 { cos(0.0) as i64 }",
+                "p.k" => "fn main() { print(1); }",
+                _ => "struct P { x: f32, y: i64 } extern fn f(p: P) -> P; fn main() -> i64 { f(P { x: 1.0, y: 2 }).y }",
+            };
+            std::fs::write(d.join(who).join(name), text).unwrap();
+        }
+    }
+    let linux = "--target=linux";
+    let jobs: [&[&str]; 21] = [
+        &["build", "a.k", linux], &["build", "a", linux, "--verify"], &["build", "b.c.k", linux, "--opt=none"], &["build", "日本 x.k", linux], &["build", "lib.k", linux, "-o", "l"], &["build", linux, "p.k", "-o", "p.o"],
+        &["build", "a.k", linux, "-o", "sub.exe"], &["build", "a.k", linux, "-o"], &["build", "a.k", linux, "--gui", "--linker=lld", "-o", "gui.o"], &["build", "./a.k/.", linux],
+        &["build", "a.k", "--target=windows", linux, "-o", "last.o"], &["build", "a.k", linux, "--target=windows", "-o", "last.exe"], &["build", "a.k", linux, "-o", "none/x.o"],
+        &["build", "bad.k", linux], &["build", "a.k", "--target=lin"], &["build", "a.k", "--target="], &["build", "a.k", linux, "--debug"], &["build", "a.k", "--target=linux", "--target=x", "--debug"],
+        &["build", "not there.k", linux], &["build", "a.k", "--target", "-o", "win.exe"], &["build", "a.k", linux, "--time", "-o", "time.o"],
+    ];
+    for args in jobs {
+        let said = [("rust", Path::new(KOTO)), ("koto", koto_exe())].map(|(who, koto)| {
+            let o = Command::new(koto).current_dir(d.join(who)).args(args).output().unwrap();
+            // (`f` is nowhere: a Windows executable cannot be linked, and the object file has another name for each)
+            let mut s = same_reason(shown(&o));
+            if let Some(at) = s.find("link failed:") {
+                s.truncate(at);
+            }
+            s.split(' ').map(|w| if args.contains(&"--time") && w.contains('.') && w.parse::<f64>().is_ok() { "_" } else { w }).collect::<Vec<_>>().join(" ")
+        });
+        assert_eq!(said[0], said[1], "{args:?}");
+    }
+    let made = ["rust", "koto"].map(|who| {
+        let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(d.join(who)).unwrap().map(|f| f.unwrap()).map(|f| (f.file_name().into_string().unwrap(), std::fs::read(f.path()).unwrap())).collect();
+        files.sort();
+        files
+    });
+    let files: Vec<&str> = made[0].iter().map(|f| f.0.as_str()).filter(|f| !names.contains(f)).collect();
+    assert_eq!(files, ["a.o", "b.c.o", "gui.o", "l", "last.o", "p.o", "sub.exe", "time.o", "日本 x.o"]);
+    assert!(made[0].iter().filter(|f| files.contains(&f.0.as_str())).all(|f| f.1.starts_with(b"\x7fELF")));
+    assert!(made[0] == made[1], "{:?}", made[1].iter().map(|f| (&f.0, f.1.len())).collect::<Vec<_>>());
 }
 
 // Without what is kept in %TEMP%\koto: both find the same linker, write the same there, and make the same exe with it.

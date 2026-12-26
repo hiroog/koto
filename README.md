@@ -2863,7 +2863,7 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
 
-### Linux(v0.50〜v0.53)
+### Linux(v0.50〜v0.54)
 コアの言語は Linux(x86-64)でも使える。ランタイム(`rt/`)はまだ Windows だけ。
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
@@ -2886,8 +2886,8 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
 - コンパイラのうち Windows の機能を使う所(JIT、`rt/`、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
 - `tests/` は `linux.rs` のほかは Windows だけで動く
 
-**koto で書いたコンパイラ**(v0.53): `koto self\gen.k -- --target=linux a.k a.o` で、Rust 版と**1バイトも違わない** `.o` を作る。構造体の規則は `self/sysv.k`、ELF と `is_pic` は `clif/lib.rs`。
-このコンパイラ自身はランタイムを使うので、動くのは Windows の上だけ(Linux で動かすには、先に `rt/` の Linux 版が要る)。
+**koto で書いたコンパイラ**(v0.53、v0.54): `koto self\koto.k -- build a.k --target=linux -o a.o`(か `koto self\gen.k -- --target=linux a.k a.o`)で、Rust 版と**1バイトも違わない** `.o` を作る。構造体の規則は `self/sysv.k`、ELF と `is_pic` は `clif/lib.rs`。
+このコンパイラ自身はランタイムを使うので、動くのは Windows の上だけ(Linux で動かすには、先に `rt/` の Linux 版が要る)。そのため `cc` でのリンクは koto 版にはない。Windows の Rust 版と同じく、`.o` を書くところまで。
 
 | 比べたもの(どれも既定と `--opt=none`) | プログラム | 結果 |
 |---|---|---|
