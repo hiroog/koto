@@ -34,7 +34,7 @@ fn main() -> i64 {
             let mut a = Arena { .. };
             defer release(&a);
             let mut p = Program { .. };
-            let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(true, false), .. };
+            let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(false, true, false), .. };
             defer cl_close(c.b);
             if rounds > 0 { c.log = null; }
             let mut done = read_program(&a, path, text, &p);

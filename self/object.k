@@ -62,8 +62,10 @@ fn crash_table(c: *Check, inlined: [*FnDef]) -> u32 {
 }
 
 // int main(int argc, char **argv) { koto_start(table); [koto_debug_start();] return (int)koto_main(); }
-fn c_main(c: *Check, table: u32) {
-    let start = import(c, "koto_start", I64S[..1], none());
+// (for Linux without koto_start, and there is no table)
+fn c_main(c: *Check, inlined: [*FnDef]) {
+    let table = if c.linux { 0 } else { crash_table(c, inlined) };
+    let start = if c.linux { 0 } else { import(c, "koto_start", I64S[..1], none()) };
     let params = [Mach::I32 as u8, Mach::I64 as u8];
     let rets = [Mach::I32 as u8];
     let s = Sig { params: params[..], rets: rets[..], .. };
@@ -73,9 +75,11 @@ fn c_main(c: *Check, table: u32) {
     let b = cl_block(c.b);
     cl_fn_params(c.b, b);
     cl_switch(c.b, b);
-    let f = func_ref(c, start);
-    let at = cl_data_addr(c.b, cl_data_ref(c.b, table));
-    cl_call(c.b, f, &at, 1);
+    if !c.linux {
+        let f = func_ref(c, start);
+        let at = cl_data_addr(c.b, cl_data_ref(c.b, table));
+        cl_call(c.b, f, &at, 1);
+    }
     if c.debug { call_host(c, import(c, "koto_debug_start", none(), none()), none()); }
     let main = fn_named(c, "main");
     let x = call_host(c, main.id, none());
@@ -111,7 +115,7 @@ fn make_object(c: *Check, s: Settings, n: *Counts) -> [u8] {
         l.code = null;
         n.fns += 1;
     }
-    c_main(c, crash_table(c, inlined));
+    c_main(c, inlined);
     // A symbol that is declared has to be defined, or the program does not link: these have no bytes, and are not in the
     // exe.
     for id in unused { cl_define_nothing(c.b, id); }

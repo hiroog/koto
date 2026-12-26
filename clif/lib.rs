@@ -14,7 +14,7 @@ use std::slice::from_raw_parts;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
-use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{default_libcall_names, DataDescription, DataId, FuncId, Linkage, Module};
@@ -42,6 +42,7 @@ pub struct Clif {
     desc: DataDescription, // of the `static` that is being made
     codes: Vec<debug::Code>,
     code_bytes: usize,
+    linux: bool,
     results: Vec<u32>, // of the last call
     out: Vec<u8>,      // the object file
 }
@@ -79,7 +80,8 @@ fn mach(m: u8) -> ir::Type {
 }
 
 // A signature: its convention (0: that of C, 1: that of koto functions), then a byte for each parameter and result,
-// which is its `Mach`, + 16 if it is extended by zeros, + 32 if by its sign.
+// which is its `Mach`, + 16 if it is extended by zeros, + 32 if by its sign. 64 is a struct that is copied to where the
+// arguments are on the stack (Linux): its size is the next one in `stack`.
 #[repr(C)]
 pub struct Sig {
     params: *const u8,
@@ -87,10 +89,16 @@ pub struct Sig {
     rets: *const u8,
     nrets: i64,
     tail: i64,
+    stack: *const u32,
+    nstack: i64,
 }
 unsafe fn signature(m: &ObjectModule, s: *const Sig) -> ir::Signature {
     let s = unsafe { &*s };
-    let param = |&x: &u8| {
+    let mut stack = unsafe { list(s.stack, s.nstack) }.iter();
+    let mut param = |&x: &u8| {
+        if x == 64 {
+            return AbiParam::special(types::I64, ir::ArgumentPurpose::StructArgument(*stack.next().unwrap()));
+        }
         let p = AbiParam::new(mach(x & 15));
         match x >> 4 {
             0 => p,
@@ -102,25 +110,34 @@ unsafe fn signature(m: &ObjectModule, s: *const Sig) -> ir::Signature {
     if s.tail != 0 {
         sig.call_conv = CallConv::Tail;
     }
-    sig.params.extend(unsafe { list(s.params, s.nparams) }.iter().map(param));
-    sig.returns.extend(unsafe { list(s.rets, s.nrets) }.iter().map(param));
+    sig.params.extend(unsafe { list(s.params, s.nparams) }.iter().map(&mut param));
+    sig.returns.extend(unsafe { list(s.rets, s.nrets) }.iter().map(&mut param));
     sig
 }
 
 // ---- the module
 
-// speed: with Cranelift's optimizations; verify: let it check what it is given
+// linux: an object file for Linux (ELF) instead of Windows; speed: with Cranelift's optimizations; verify: let it check
+// what it is given
 #[unsafe(no_mangle)]
-pub extern "C" fn cl_open(speed: u8, verify: u8) -> *mut Clif {
+pub extern "C" fn cl_open(linux: u8, speed: u8, verify: u8) -> *mut Clif {
+    let linux = linux != 0;
     // as `make_isa` in src/codegen.rs
     let mut flags = settings::builder();
     flags.set("opt_level", if speed != 0 { "speed" } else { "none" }).unwrap();
     flags.set("enable_verifier", if verify != 0 { "true" } else { "false" }).unwrap();
     flags.set("use_colocated_libcalls", "false").unwrap();
-    flags.set("is_pic", "false").unwrap();
+    flags.set("is_pic", if linux { "true" } else { "false" }).unwrap();
     flags.set("enable_probestack", "true").unwrap();
     flags.set("probestack_strategy", "inline").unwrap();
-    let isa = cranelift_native::builder().expect("host machine is not supported by Cranelift").finish(settings::Flags::new(flags)).unwrap();
+    let isa = if linux {
+        let mut b = isa::lookup_by_name("x86_64-unknown-linux-gnu").unwrap();
+        cranelift_native::infer_native_flags(&mut b).unwrap();
+        b
+    } else {
+        cranelift_native::builder().expect("host machine is not supported by Cranelift")
+    };
+    let isa = isa.finish(settings::Flags::new(flags)).unwrap();
     let module = ObjectModule::new(ObjectBuilder::new(isa, "koto", default_libcall_names()).unwrap());
     let clif = Clif {
         b: None,
@@ -130,6 +147,7 @@ pub extern "C" fn cl_open(speed: u8, verify: u8) -> *mut Clif {
         desc: DataDescription::new(),
         codes: Vec::new(),
         code_bytes: 0,
+        linux,
         results: Vec::new(),
         out: Vec::new(),
     };
@@ -309,7 +327,9 @@ pub unsafe extern "C" fn cl_finish(c: &mut Clif, out: *mut Bytes) {
     let isa = cranelift_native::builder().unwrap().finish(settings::Flags::new(settings::builder())).unwrap();
     let next = ObjectModule::new(ObjectBuilder::new(isa, "koto", default_libcall_names()).unwrap());
     let mut product = std::mem::replace(&mut c.module, next).finish();
-    debug::unwind_sections(&mut product, &c.codes);
+    if !c.linux {
+        debug::unwind_sections(&mut product, &c.codes);
+    }
     c.out = product.emit().expect("cannot write object file");
     unsafe { *out = Bytes { ptr: c.out.as_ptr(), len: c.out.len() as i64, code_bytes: c.code_bytes as i64 } };
 }

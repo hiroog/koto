@@ -157,7 +157,7 @@ fn made_for(c: *Check, f: *Func, args: [Arg], pos: Pos) -> Result<*Func, Fault> 
 // `f`, which these arguments are for, has code: no address is there for a function that has to be given by its name
 fn all_given(c: *Check, f: *Func, args: [*Expr]) -> Result<(), Fault> {
     if !f.by_name { return Ok(()); }
-    let k = missing_fn(f);
+    let k = missing_fn(c, f);
     halt(c, args[k].pos, "argument of `{}`: no `extern fn` can be a `{}`, so there is no pointer to one: give the name of a function", f.def.name, show(c, f.params[k]))
 }
 
@@ -226,7 +226,7 @@ fn make_fn(c: *Check, f: *Func, type_args: [TypeArg], given: [*Func], pos: Pos) 
     // in an `inline fn` that is only checked: so is this call, and nothing is made for it
     for g in given { if g != null { if is_unknown(g) { return Ok(new); } } }
     if !def.inlined {
-        new.by_name = missing_fn(new) >= 0;
+        new.by_name = missing_fn(c, new) >= 0;
         if !new.by_name { new.id = declare_fn(c, new); }
         // the way to the first use, up to a few steps
         let mut s = Vec<u8>::new();

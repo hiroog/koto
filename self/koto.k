@@ -82,7 +82,7 @@ fn build(a: *Arena, t: Todo) -> i64 {
     if let Err(e) = read_program(a, t.path, text, &p) { report(a, p, e, ""); return 1; }
     let read = clock();
 
-    let mut c = Check { a: a, p: &p, debug: t.debug, b: cl_open(t.speed, t.s.verify), .. };
+    let mut c = Check { a: a, p: &p, debug: t.debug, b: cl_open(false, t.speed, t.s.verify), .. };
     defer cl_close(c.b);
     c.t = new_types(a);
     defer release_check(&c);

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "linux/errors.rs"]
+mod errors;
 #[cfg(not(windows))]
 #[path = "linux/structs.rs"]
 mod structs;
@@ -239,16 +241,7 @@ fn errors() {
         let s = String::from_utf8(o.stderr).unwrap();
         assert!(o.status.code() == Some(code) && s.contains(want), "{s}");
     };
-    for (k, (code, want)) in [
-        // only an f32x8: C has it in a register or in memory
-        ("struct P { v: f32x8 } extern fn f(p: P); fn main() { }", "extern fn `f`: struct `P` by value is not supported for Linux: how C passes"),
-        ("struct O { v: [i32x8; 1] } struct P { v: O } extern fn f() -> P; fn main() { }", "extern fn `f`: struct `P` by value is not supported for Linux: how C passes"),
-        // on the stack at a multiple of 32
-        ("struct P { v: f32x8, x: i32 } extern fn f(p: P); fn main() { }", "extern fn `f`: struct `P` as an argument by value is not supported for Linux: it has to be at a multiple of 32"),
-        ("struct P { v: f32x8, x: i32 } fn main() { let f: fn(P) = null; f(P { v: splat(1.0), x: 1 }); }", "call through `f`: struct `P` as an argument by value is not supported for Linux"),
-        // the other way round, as on Windows
-        ("struct P { x: i32 } extern fn f(p: P) { } fn main() { }", "extern fn `f`: struct `P` by value is supported only when calling C"),
-    ].into_iter().enumerate() {
+    for (k, (code, want)) in errors::BY_VALUE.into_iter().enumerate() {
         says(build(&format!("by_value{k}"), code, &[]).1, 1, want);
     }
     // declared by two files: what C gets is the same from two floats as from an array of them, but not from two integers

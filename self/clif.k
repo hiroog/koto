@@ -7,10 +7,12 @@ use "types.k";
 struct Clif;                // an object file that is being made, and the function that is being made for it
 struct Code;                // a function that was made, but is no machine code yet
 
-// For each parameter and result: its `Mach`, + UEXT or SEXT if it is extended. tail: 1 for koto functions, 0 for those of C
-struct Sig { params: [u8], rets: [u8], tail: i64 }
+// For each parameter and result: its `Mach`, + UEXT or SEXT if it is extended. tail: 1 for koto functions, 0 for those of C.
+// ON_STACK: a parameter that is a struct, copied to where the arguments are on the stack. `stack` has the size of each.
+struct Sig { params: [u8], rets: [u8], tail: i64, stack: [u32] }
 const UEXT: u8 = 16;
 const SEXT: u8 = 32;
+const ON_STACK: u8 = 64;
 
 enum Linkage { Local, Import, Export }
 
@@ -22,7 +24,7 @@ enum Cmp { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge }
 enum Fcmp { Eq, Ne, Lt, Le, Gt, Ge }
 
 // the module
-extern "koto_clif" fn cl_open(speed: bool, verify: bool) -> *Clif;
+extern "koto_clif" fn cl_open(linux: bool, speed: bool, verify: bool) -> *Clif;
 extern "koto_clif" fn cl_close(c: *Clif);
 extern "koto_clif" fn cl_declare_fn(c: *Clif, name: *u8, len: i64, l: Linkage, s: *Sig) -> u32;
 extern "koto_clif" fn cl_declare_data(c: *Clif, name: *u8, len: i64, l: Linkage, writable: bool) -> u32;

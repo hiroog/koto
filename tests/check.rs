@@ -253,8 +253,8 @@ fn compare_texts(test: &str, all: &[String]) -> Vec<String> {
     let said = compare(&|| Command::new(&exe), &paths);
     // those without an error have the same machine code too (tests/gen.rs has the examples)
     let good: Vec<String> = paths.into_iter().zip(&said).filter(|(_, s)| is_good(s)).map(|p| p.0).collect();
-    let count = compare_objects(&build_with_clif(test, "self/gen.k", &["--verify"]), &good);
-    println!("{test}: {count} object files are the same");
+    let (count, errors) = compare_objects(&build_with_clif(test, "self/gen.k", &["--verify"]), &good);
+    println!("{test}: {count} object files are the same, {errors} programs have the same error for Linux");
     said
 }
 
@@ -349,6 +349,17 @@ fn other_declarations() {
     let good = said.iter().filter(|s| is_good(s)).count();
     println!("{good} without an error, {} kinds of errors", kinds.len());
     assert!(good > 100 && kinds.len() > 30, "{good} {kinds:?}");
+
+    // `Lanes` as it is cannot be passed to C on Linux, so that most of these have an error there: once more without that
+    let d = directory("check_other_declarations");
+    let paths: Vec<String> = said.iter().enumerate().filter(|(_, s)| is_good(s)).map(|(k, _)| d.join(format!("p{k}_4.k")).to_str().unwrap().to_string()).collect();
+    for (path, text) in paths.iter().zip(all.iter().zip(&said).filter(|(_, s)| is_good(s)).map(|a| a.0)) {
+        std::fs::write(path, text.replace("f32x8", "f32x4")).unwrap();
+    }
+    let linux: Vec<Way> = WAYS.into_iter().filter(|w| w.linux).collect();
+    let (count, errors) = compare_ways(&d.join("gen.exe"), &paths, &linux);
+    println!("without f32x8: {count} object files are the same for Linux, {errors} programs have the same error");
+    assert!(count > 200, "{count}");
 }
 
 // what the lines of tests/check_bodies.txt use

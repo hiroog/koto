@@ -1,7 +1,7 @@
 // Compiles a koto program with all files that it uses to an object file, or prints the first error.
 //   koto self\gen.k -- examples\count_names.k count_names.obj      (or several such pairs)
 //   koto self\gen.k -- --time 20 examples\count_names.k        (20 times: how long the best took, without reading)
-// Options before the names: --debug, --opt=none, --verify, --clif, --asm, as those of the compiler in Rust.
+// Options before the names: --target=linux, --debug, --opt=none, --verify, --clif, --asm, as those of the compiler in Rust.
 // It is the same file, byte for byte, as src/codegen.rs makes (tests/gen.rs). It needs koto_clif.dll, see clif.k.
 use "lexer.k";
 use "ast.k";
@@ -19,11 +19,13 @@ fn main() -> i64 {
     let mut rest = args();
     let mut speed = true;
     let mut debug = false;
+    let mut linux = false;
     let mut rounds = 0;
     let mut s = Settings { .. };
     while rest.len > 0 {
         match rest[0] {
             "--debug" => debug = true,
+            "--target=linux" => linux = true,
             "--opt=none" => speed = false,
             "--verify" => s.verify = true,
             "--clif" => s.show = s.show | 1,
@@ -34,14 +36,14 @@ fn main() -> i64 {
         rest = rest[1..];
     }
     if rest.len == 0 || rest.len % 2 == 1 && rounds == 0 { print("usage: gen [options] program.k program.obj .."); return 1; }
-    if rounds > 0 { for path in rest { if !compile(path, "", speed, debug, s, rounds) { return 1; } } return 0; }
+    if rounds > 0 { for path in rest { if !compile(path, "", linux, speed, debug, s, rounds) { return 1; } } return 0; }
     let mut code = 0;
-    for k in 0..rest.len / 2 { if !compile(rest[2 * k], rest[2 * k + 1], speed, debug, s, 1) { code = 1; } }
+    for k in 0..rest.len / 2 { if !compile(rest[2 * k], rest[2 * k + 1], linux, speed, debug, s, 1) { code = 1; } }
     code
 }
 
 // `to`: the object file, or empty: how long it takes is printed. false: there was an error, which is printed.
-fn compile(path: [u8], to: [u8], speed: bool, debug: bool, s: Settings, rounds: i64) -> bool {
+fn compile(path: [u8], to: [u8], linux: bool, speed: bool, debug: bool, s: Settings, rounds: i64) -> bool {
     let text = match read_file(path) {
         Ok(text) => text,
         Err(why) => { print("cannot read {}: {}", path, why); return false; }
@@ -55,7 +57,7 @@ fn compile(path: [u8], to: [u8], speed: bool, debug: bool, s: Settings, rounds: 
         let mut p = Program { .. };
         let mut done = read_program(&a, path, text, &p);
         let start = clock();
-        let mut c = Check { a: &a, p: &p, debug: debug, b: cl_open(speed, s.verify), .. };
+        let mut c = Check { a: &a, p: &p, linux: linux, debug: debug, b: cl_open(linux, speed, s.verify), .. };
         defer cl_close(c.b);
         if let Ok(_) = done {
             c.t = new_types(&a);

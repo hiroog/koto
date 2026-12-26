@@ -2863,7 +2863,7 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
 
-### Linux(v0.50〜v0.52)
+### Linux(v0.50〜v0.53)
 コアの言語は Linux(x86-64)でも使える。ランタイム(`rt/`)はまだ Windows だけ。
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
@@ -2884,7 +2884,21 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
 - 落ちたときの報告と巻き戻し情報はない(Windows の仕組みを使っているため)
 - コードは PIE 用(`is_pic`)。命令は Windows 向けと同じく、コンパイルした PC の CPU に合わせて選ばれる
 - コンパイラのうち Windows の機能を使う所(JIT、`rt/`、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
-- koto で書いたコンパイラ(`self/`)は、まだ Windows だけ。`tests/` も `linux.rs` のほかは Windows だけで動く
+- `tests/` は `linux.rs` のほかは Windows だけで動く
+
+**koto で書いたコンパイラ**(v0.53): `koto self\gen.k -- --target=linux a.k a.o` で、Rust 版と**1バイトも違わない** `.o` を作る。構造体の規則は `self/sysv.k`、ELF と `is_pic` は `clif/lib.rs`。
+このコンパイラ自身はランタイムを使うので、動くのは Windows の上だけ(Linux で動かすには、先に `rt/` の Linux 版が要る)。
+
+| 比べたもの(どれも既定と `--opt=none`) | プログラム | 結果 |
+|---|---|---|
+| `examples/` と `self/` の、`main` のあるもの全部 | 52 | 同じ |
+| `tests/linux/` の3本と、`structs.rs` が書く 780 個の関数、手書きの5本 | 9 | 同じ |
+| `tests/check.rs` と `tests/gen.rs` の、Windows で誤りのないプログラム | 約 1100 | 同じ `.o` か、同じ誤り |
+| Linux で渡せない構造体と、2つのファイルで合わない宣言 | 14 | 同じ誤り |
+
+- `cargo test --release --test gen -- --ignored` は、koto 版の `.o` を WSL の gcc で C とリンクして動かす(`-O0`、`-O2`、`-O2 -mavx2`)
+- Linux の上の Rust 版が作る `.o` とも同じ。違うのは、同じ名前が2つのファイルにあるときのローカルなシンボル名の中の、パスの区切り(`\` と `/`)だけ(`self/` の4本)
+- `sysv.k` を1か所ずつ壊した 24 通りのうち、23 がテストで見つかる。残りは結果の変わらない壊し方(空の構造体しかない8バイトは、ベクトルなしでは作れない)
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit

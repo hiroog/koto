@@ -4,6 +4,10 @@
 #![allow(dead_code)]
 include!("../src/main.rs");
 include!("shared/clif.rs");
+#[path = "linux/errors.rs"]
+mod errors;
+#[path = "linux/structs.rs"]
+mod structs;
 
 use codegen::trace;
 use std::process::Command;
@@ -28,7 +32,7 @@ fn all_examples() {
     let programs: Vec<String> = all.into_iter().filter(|p| std::fs::read_to_string(p).unwrap().lines().any(|l| l.starts_with("fn main("))).collect();
     let gen_exe = build_with_clif("gen", "self/gen.k", &["--verify"]);
     let count = compare_objects(&gen_exe, &programs);
-    assert!(count > 150 && count == 3 * programs.len(), "{count}");
+    assert!(programs.len() > 50 && count == (WAYS.len() * programs.len(), 0), "{count:?}");
 }
 
 // The compiler in koto, compiled by itself: that one makes the same files as well.
@@ -42,7 +46,7 @@ fn compiled_by_itself() {
     let lib = first.with_file_name("koto_clif");
     link::link(&obj, &second, &[lib.to_str().unwrap().to_string()], link::Linker::Msvc, false).unwrap();
     let count = compare_objects(&second, &["examples/count_names.k", "examples/scene.k", "self/gen.k"].map(String::from));
-    assert_eq!(count, 9);
+    assert_eq!(count, (3 * WAYS.len(), 0));
 }
 
 // what the examples do not have
@@ -95,5 +99,99 @@ fn more_programs() {
     for (path, text) in paths.iter().zip(programs) {
         std::fs::write(path, text).unwrap();
     }
-    assert_eq!(compare_objects(&gen_exe, &paths), 3 * programs.len());
+    assert_eq!(compare_objects(&gen_exe, &paths), (WAYS.len() * programs.len(), 0));
+}
+
+// For Linux, C functions get structs by other rules (self/sysv.k).
+#[test]
+fn linux() {
+    std::env::set_current_dir(root()).unwrap();
+    let gen_exe = build_with_clif("gen_linux", "self/gen.k", &["--verify", "--debug"]);
+    let write = |name: String, text: &str| {
+        let to = gen_exe.with_file_name(name);
+        std::fs::write(&to, text).unwrap();
+        to.to_str().unwrap().to_string()
+    };
+    let mut good = programs_in("tests/linux");
+    good.retain(|p| std::fs::read_to_string(p).unwrap().contains("fn main("));
+    assert_eq!(good.len(), 3);
+    good.push(write("structs.k".into(), &structs::program().0));
+    write("two.k".into(), "struct P { x: f32, y: f32 } struct Q { x: i32, y: f32 } extern fn f(p: P); extern fn g(p: Q) -> P; struct R { a: [i64; 3] } extern fn h(p: R); fn a() { f(P { x: 1.0, y: 2.0 }); }");
+    let more = [
+        // declared by two files: what C gets is the same, but for how numbers are extended
+        "use \"two.k\" as t; struct P { all: [f32; 2] } struct Q { x: i64 } extern fn f(p: P); extern fn g(p: Q) -> f64; fn main() { t::a(); f(P { all: [1.0, 2.0] }); g(Q { x: 1 }); }",
+        // a function that no C function can be: only for Linux
+        "struct W { v: f32x8 } fn on(f: fn(W) -> i64, w: W) -> i64 { f(w) } fn one(w: W) -> i64 { hsum(w.v) as i64 } fn main() -> i64 { on(one, W { v: 2.0 }) }",
+        "struct W { v: f32x8, x: i32 } fn on(f: fn(W), w: W) { f(w); } fn made(f: fn() -> W) -> W { f() } fn one(w: W) { } fn main() { on(one, W { v: 2.0, x: 1 }); }",
+        // what is in the second 8 bytes is not the same in all variants
+        "enum N { F(f64), I(i64) } struct S { n: N } extern fn f(s: S) -> S; fn main() { f(S { n: N::F(1.0) }); f(S { n: N::I(1) }); }",
+        "struct W { v: f32x8 } fn unused(f: fn() -> W) -> W { f() } fn main() { }",
+    ];
+    let more: Vec<String> = more.iter().enumerate().map(|(k, text)| write(format!("more{k}.k"), text)).collect();
+    // (not for Windows, where these are no errors, or others)
+    let bad = [
+        "use \"two.k\" as t; struct P { x: i32, y: i32 } extern fn f(p: P); fn main() { }",
+        "use \"two.k\" as t; struct P { x: f32, y: f32, z: f32 } extern fn f(p: P); fn main() { }",
+        "use \"two.k\" as t; struct R { a: [i64; 4] } extern fn h(p: R); fn main() { }",
+        "struct V { v: f32x8 } struct W { v: i32x8 } extern fn f(x: V, y: W) -> W; extern fn g() -> V; fn main() { }",
+        "struct V { v: f32x8 } struct W { v: i32x8 } extern fn f(x: V) -> W; fn main() { }",
+        "struct S { x: i32 } struct W { v: f32x8 } extern fn f(w: W, s: S) -> S { s } fn main() { }",
+        "struct W { v: f32x8, x: i32 } struct V { v: f32x8 } extern fn f(x: [u8], w: W) -> V; fn main() { }",
+        "struct W { v: f32x8, x: i32 } extern fn f(x: [u8], w: W) -> [u8]; fn main() { }",
+        "struct W { x: i32 } extern fn f(x: [u8], w: W) -> [u8]; fn main() { }",
+    ];
+    let bad: Vec<String> = errors::BY_VALUE.iter().map(|e| e.0).chain(bad).enumerate().map(|(k, text)| write(format!("bad{k}.k"), text)).collect();
+    let n = good.len() + more.len();
+    good.extend(more);
+    let (_, linux) = WAYS.split_at(3);
+    assert!(linux.iter().all(|w| w.linux));
+    assert_eq!(compare_ways(&gen_exe, &good, linux), (2 * n, 0));
+    assert_eq!(compare_ways(&gen_exe, &bad, linux), (0, 2 * bad.len()));
+}
+
+// The object files of the compiler in koto, linked by gcc with the C halves of tests/linux/, and run.
+#[test]
+#[ignore = "needs WSL with gcc: cargo test --release --test gen -- --ignored"]
+fn runs_on_linux() {
+    let gen_exe = build_with_clif("gen_wsl", "self/gen.k", &[]);
+    let d = gen_exe.parent().unwrap();
+    let (k, c) = structs::program();
+    std::fs::write(d.join("structs.k"), k).unwrap();
+    std::fs::write(d.join("structs.c"), c).unwrap();
+    let from = |name: &str| if name.starts_with("structs") { d.join(name) } else { root().join("tests/linux").join(name) };
+    for c in ["calls.c", "values.c"] {
+        std::fs::copy(from(c), d.join(c)).unwrap();
+    }
+    for (way, flags) in [("speed", &[][..]), ("none", &["--opt=none"])] {
+        let mut gen_k = Command::new(&gen_exe);
+        gen_k.args(["--target=linux", "--verify"]).args(flags);
+        for name in ["core", "calls", "values", "structs"] {
+            gen_k.arg(from(&format!("{name}.k"))).arg(d.join(format!("{name}_{way}.o")));
+        }
+        let o = gen_k.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+    }
+    // each program ends with 42; `wsl` starts in the current directory
+    let script = r#"
+        set -e
+        to=$(mktemp -d); trap 'rm -rf $to' EXIT
+        avx=; if grep -q avx2 /proc/cpuinfo; then avx='-O2_-mavx2'; fi
+        run() { set +e; out=$("$1"); code=$?; set -e; echo "$(basename $1) $code $out"; }
+        one() {
+            cc ${2//_/ } -Wno-psabi -c $1.c -o $to/$1$2.o
+            for way in speed none; do cc $to/$1$2.o $1_$way.o -lm -o $to/$1$2_$way; run $to/$1$2_$way; done
+        }
+        for way in speed none; do cc -pie -Wl,-z,text -Wl,--fatal-warnings core_$way.o -lm -o $to/core_$way; run $to/core_$way; done
+        for flags in -O0 -O2 $avx; do for name in calls values structs; do one $name $flags & done; done
+        for job in $(jobs -p); do wait $job; done
+        echo done"#;
+    std::fs::write(d.join("run.sh"), script.replace('\r', "")).unwrap();
+    let o = Command::new("wsl").current_dir(d).args(["-e", "bash", "run.sh"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(o.status.success() && lines.last() == Some(&"done"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+    let ran = &lines[..lines.len() - 1];
+    println!("{said}");
+    assert!(ran.len() == 2 + 3 * 3 * 2 || ran.len() == 2 + 2 * 3 * 2, "{said}");
+    assert!(ran.iter().all(|l| l.trim_end().ends_with(if l.starts_with("core") { " 42 koto" } else { " 42" })), "{said}");
 }

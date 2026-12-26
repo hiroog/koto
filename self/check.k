@@ -13,6 +13,7 @@ use "body.k";
 use "unused.k";
 use "clif.k";
 use "emit.k";
+use "sysv.k";
 use "object.k";
 use "../examples/arena.k";
 use "../examples/names.k" as map;
@@ -49,6 +50,7 @@ struct Check {
     log: *Vec<u8>,              // what is found, as text (see typed.k), or null
 
     b: *Clif,
+    linux: bool,                // the code is for Linux: System V, ELF. The runtime (rt/) is not there for it yet
     debug: bool,                // check indices (rt/bounds.rs)
     host: Host,
     lowered: [Lowered],
@@ -100,7 +102,7 @@ fn static_named(c: *Check, name: [u8]) -> *Static { match map::get(&c.statics, n
 
 // ---- the C calling convention
 
-// a value that goes into a register, or null if there is an address instead (`size` bytes)
+// (For Windows; for Linux see sysv.k.) A value that goes into a register, or null if there is an address instead (`size` bytes)
 struct Passed { m: Option<Mach>, size: u32 }
 fn passed(x: *Ty) -> Passed {
     if let Kind::Struct(_) = x.kind {
@@ -125,15 +127,17 @@ fn c_value(c: *Check, x: *Ty, structs: bool, pos: Pos, what: [u8]) -> Result<(),
     halt(c, pos, "{}: `{}` cannot cross the C calling convention (numbers, pointers and structs only)", what, show(c, x))
 }
 fn c_sig(c: *Check, params: [*Ty], ret: *Ty, structs: bool, pos: Pos, what: [u8]) -> Result<(), Fault> {
+    if c.linux { sysv_structs(c, params, ret, structs, pos, what)?; }
     if ret.kind != Kind::Unit && ret.kind != Kind::Never { c_value(c, ret, structs, pos, what)?; }
     for x in params { c_value(c, x, structs, pos, what)?; }
     Ok(())
 }
 
 // a function of a type that no function with an address (an `extern fn`) can have
-fn only_by_name(x: *Ty) -> bool {
+fn only_by_name(c: *Check, x: *Ty) -> bool {
     let Kind::FnPtr(ps, r) = x.kind else { return false; };
-    for p in ps { if !crosses(p) { return true; } }
+    for p in ps { if !crosses(p) || c.linux && (only_vector(c, p) || too_aligned(p)) { return true; } }
+    if c.linux && only_vector(c, r) { return true; }
     r.kind != Kind::Unit && r.kind != Kind::Never && !crosses(r)
 }
 fn crosses(x: *Ty) -> bool { if let Kind::Struct(_) = x.kind { return true; } scalar_of(x) != None }
@@ -161,7 +165,7 @@ fn declare_fns(c: *Check) -> Result<(), Fault> {
             // callable from C: numbers and pointers only
             c_sig(c, new.params, new.ret, false, f.pos, format(room, c.a, "extern fn `{}`", f.name))?;
         }
-        if !f.inlined && !f.c_abi { for p in new.params { if only_by_name(p) { new.by_name = true; } } }
+        if !f.inlined && !f.c_abi { for p in new.params { if only_by_name(c, p) { new.by_name = true; } } }
         // (an inline fn is never called, so it gets no symbol: an undefined one would fail to link)
         if !f.inlined && !new.by_name { new.id = declare_fn(c, new); }
         if f.inlined && f.name == "main" { return fail(f.pos, "`main` cannot be `inline`"); }
@@ -191,10 +195,15 @@ fn differs(c: *Check, e: *ExternDef, x: *ExternDef, new: *Func, f: *Func, why: [
     let here = show(c, fn_of_ty(c.t, new.params, new.ret));
     halt(c, e.pos, "`{}` is declared here as `{}`, but as `{}` {}{}", symbol(e), here, show(c, fn_of_ty(c.t, f.params, f.ret)), place_of(c, x.pos, e.pos), why)
 }
-fn same_passed(x: *Ty, y: *Ty) -> bool { let a = passed(x); let b = passed(y); a.m == b.m && a.size == b.size }
-fn all_same_passed(a: *Func, b: *Func) -> bool {
-    if a.params.len != b.params.len || !same_passed(a.ret, b.ret) { return false; }
-    for x in a.params, y in b.params { if !same_passed(x, y) { return false; } }
+fn same_passed(c: *Check, x: *Ty, y: *Ty) -> bool {
+    if c.linux { return sysv_same(c, x, y); }
+    let a = passed(x);
+    let b = passed(y);
+    a.m == b.m && a.size == b.size
+}
+fn all_same_passed(c: *Check, a: *Func, b: *Func) -> bool {
+    if a.params.len != b.params.len || !same_passed(c, a.ret, b.ret) { return false; }
+    for x in a.params, y in b.params { if !same_passed(c, x, y) { return false; } }
     true
 }
 
@@ -231,7 +240,7 @@ fn declare_externs(c: *Check) -> Result<(), Fault> {
         new.sig = sig_in_c(c, new.params, new.ret);
         if known.first == null { known.first = &e; new.id = declare(c, symbol(&e), Linkage::Import, new.sig); } else {
             let f = fn_named(c, known.first.name);
-            if !all_same_passed(new, f) { return differs(c, &e, known.first, new, f, "; C would get different values from these, so one of them is wrong"); }
+            if !all_same_passed(c, new, f) { return differs(c, &e, known.first, new, f, "; C would get different values from these, so one of them is wrong"); }
             new.id = f.id;
             new.own_sig = !same_sig(new.sig, f.sig);
         }

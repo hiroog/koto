@@ -9,6 +9,7 @@ use "types.k";
 use "check.k";
 use "calls.k";
 use "matching.k";
+use "sysv.k";
 use "clif.k";
 use "../examples/arena.k";
 
@@ -90,7 +91,7 @@ fn koto_sig(c: *Check, f: *Func) -> Sig {
         for l in leaf_list(c, p) { add(c.a, &params, l.m as u8); }
     }
     if !by_address { for l in leaf_list(c, f.ret) { add(c.a, &rets, l.m as u8); } }
-    Sig { params: params, rets: rets, tail: 1 }
+    Sig { params: params, rets: rets, tail: 1, .. }
 }
 // the koto function that was given for parameter k, or null
 fn given_fn(f: *Func, k: i64) -> *Func { if k < f.given.len { f.given[k] } else { null } }
@@ -290,26 +291,29 @@ static I64S: [u8; 4] = [3, 3, 3, 3];
 fn no_return(c: *Check) -> V { cl_trap(c.b); c.term = true; never(c) }
 
 // A call with the C convention of `f`, or of the function at `at` with the signature `sig`. A struct of 1, 2, 4 or 8 bytes
-// is an integer; of any other the address is passed, as is that of the place for the result.
+// is an integer; of any other the address is passed, as is that of the place for the result. (For Linux see sysv.k.)
 struct Callee { f: u32, sig: u32, at: u32, pointer: bool }
 fn c_call(c: *Check, f: Callee, args: [V], ret: *Ty) -> V {
     let mut flat: [u32] = none();
     let is_struct = match ret.kind { Kind::Struct(_) => true, _ => false };
-    let by_address = is_struct && passed(ret).m == None;
+    let by_address = is_struct && if c.linux { sysv_in_memory(c, ret) } else { passed(ret).m == None };
     let mut place = 0u32;
     if by_address {
         place = stack_room(c, ret);
         add(c.a, &flat, place);
     }
-    for v in args {
-        if let Kind::Struct(_) = v.ty.kind {
-            add(c.a, &flat, match passed(v.ty).m { Some(m) => cl_slot_load(c.b, m, spill(c, v), 0), None => put_in_slot(c, v) });
-        } else { add(c.a, &flat, v.vals[0]); }
+    if c.linux { sysv_args(c, args, ret, &flat); } else {
+        for v in args {
+            if let Kind::Struct(_) = v.ty.kind {
+                add(c.a, &flat, match passed(v.ty).m { Some(m) => cl_slot_load(c.b, m, spill(c, v), 0), None => put_in_slot(c, v) });
+            } else { add(c.a, &flat, v.vals[0]); }
+        }
     }
     if f.pointer { cl_call_at(c.b, f.sig, f.at, flat.ptr, flat.len); } else { cl_call(c.b, f.f, flat.ptr, flat.len); }
     if ret == c.t.never { return no_return(c); }
     if ret == c.t.unit { return unit_value(c); }
     if by_address { return read(c, in_memory(ret, place)); }
+    if is_struct && c.linux { return sysv_result(c, ret); }
     let x = cl_result(c.b, 0);
     if !is_struct { return one(c, ret, x); }
     let s = slot(c, 8, 8);
@@ -503,13 +507,14 @@ fn in_c(x: *Ty) -> u8 {
     m as u8 + more
 }
 fn sig_in_c(c: *Check, ps: [*Ty], ret: *Ty) -> Sig {
+    if c.linux { return sysv_sig(c, ps, ret); }
     let mut params: [u8] = none();
     let mut rets: [u8] = none();
     if ret != c.t.unit && ret != c.t.never { add(c.a, if passed(ret).m == None { &params } else { &rets }, in_c(ret)); }
     for p in ps { add(c.a, &params, in_c(p)); }
     Sig { params: params, rets: rets, .. }
 }
-fn same_sig(x: Sig, y: Sig) -> bool { x.params == y.params && x.rets == y.rets && x.tail == y.tail }
+fn same_sig(x: Sig, y: Sig) -> bool { x.params == y.params && x.rets == y.rets && x.tail == y.tail && x.stack == y.stack }
 
 // the symbol of a function; the prefix keeps it apart from those of C (as the C `main`)
 fn declare_fn(c: *Check, f: *Func) -> u32 { declare(c, format(room, c.a, "koto_fn_{}", f.name), Linkage::Local, sig_of(c, f)) }

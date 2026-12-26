@@ -163,11 +163,11 @@ fn known_local(c: *Check, name: [u8], ty: *Ty, f: *Func) -> *Local { keep_one(c.
 
 fn is_unknown(f: *Func) -> bool { f.def == null && !f.c }
 // the first parameter that is a function which has to be given by its name, and is not given
-fn missing_fn(f: *Func) -> i64 {
+fn missing_fn(c: *Check, f: *Func) -> i64 {
     for x in f.params, k in 0.. {
         let mut given = false;
         if k < f.given.len { given = f.given[k] != null; }
-        if !given && only_by_name(x) { return k; }
+        if !given && only_by_name(c, x) { return k; }
     }
     -1
 }
@@ -208,7 +208,7 @@ fn function(c: *Check, f: *Func) -> Result<(), Fault> {
         let n = leaf_count(ty);
         let l = bind(c, p.name, ty, args[k..k + n], p.mutable);
         // only the types are checked here: any function of this type
-        if let Kind::FnPtr(ps, r) = ty.kind && (def.inlined || f.by_name && only_by_name(ty)) { l.func = keep_one(c.a, Func { name: p.name, params: ps, ret: r, id: NO_CODE, .. }); }
+        if let Kind::FnPtr(ps, r) = ty.kind && (def.inlined || f.by_name && only_by_name(c, ty)) { l.func = keep_one(c.a, Func { name: p.name, params: ps, ret: r, id: NO_CODE, .. }); }
         k += n;
         add_local(c, l);
     }
