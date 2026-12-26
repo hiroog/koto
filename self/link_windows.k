@@ -1,8 +1,9 @@
-// Makes a Windows executable of an object file with link.exe, in koto: src/link.rs. It asks link.exe for the same, so the
+// Makes a Windows executable of an object file with link.exe, in koto: src/link.rs (link_linux.k does it on Linux). It asks link.exe for the same, so the
 // executable is the same as that of the compiler in Rust (tests/link.rs). What is kept in %TEMP%\koto is shared with it.
 use "lists.k";
 use "parser.k";
-use "process.k";
+use "process_windows.k";
+use "text.k";
 use "msvc.k";
 use "clif.k";
 use "../examples/arena.k";
@@ -11,9 +12,17 @@ use "../examples/file.k";
 extern "kernel32" fn GetTempPathW(room: u32, out: *u16) -> u32;
 extern "kernel32" fn GetCurrentProcessId() -> u32;
 extern "kernel32" fn CreateDirectoryW(path: *u16, security: *Security) -> i32;
+extern "kernel32" fn DeleteFileW(path: *u16) -> i32;
 extern "kernel32" fn MoveFileExW(from: *u16, to: *u16, flags: u32) -> i32;
 
-struct LinkTimes { find: f64, link: f64 }
+static USAGE: [u8] = """
+usage:
+  koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
+        write a Windows executable (--gui: Windows subsystem, no console window)
+  koto build <file.k> --target=linux [-o out.o] [--time] [--opt=..] [--verify]
+        write an object file for Linux (x86-64, ELF); `koto build` on Linux makes executables
+  --debug: check every index of an array or an alloc block, and stop at the first bad one
+""";
 
 fn temp_dir(a: *Arena) -> [u8] {
     let to = room::<u16>(a, 32768);
@@ -88,9 +97,14 @@ fn toolchain(a: *Arena, need_lld: bool) -> Result<Toolchain, [u8]> {
     Ok(t)
 }
 
-// `libs`: those that the program names (`extern "user32" fn ..`). lld: with rust-lld instead of link.exe. gui: a program
-// without a console window; the C runtime still starts at `main`. Err: all that the linker said.
-fn link(a: *Arena, obj: [u8], exe: [u8], libs: [[u8]], lld: bool, gui: bool) -> Result<LinkTimes, [u8]> {
+// Makes `exe` of `bytes`, an object file. `libs`: those that the program names (`extern "user32" fn ..`). lld: with rust-lld instead of link.exe. gui: a program
+// without a console window; the C runtime still starts at `main`. Ok: how long it took, for --time. Err: all that the
+// linker said.
+fn link(a: *Arena, bytes: [u8], exe: [u8], libs: [[u8]], lld: bool, gui: bool) -> Result<[u8], [u8]> {
+    let first = clock();
+    let obj = join(a, temp_dir(a), format(room, a, "koto-{}.obj", GetCurrentProcessId()));
+    if let Err(why) = write_file(obj, bytes) { return Err(format(room, a, "cannot write {}: {}", obj, why)); }
+    defer DeleteFileW(wide(a, obj));
     let start = clock();
     let t = toolchain(a, lld)?;
     // (ours, which the linker gets as well)
@@ -115,7 +129,8 @@ fn link(a: *Arena, obj: [u8], exe: [u8], libs: [[u8]], lld: bool, gui: bool) -> 
         Err(why) => Err(format(room, a, "cannot run the linker: {}", why)),
         Ok(ran) => {
             if ran.code != 0 { return Err(format(room, a, "link failed:\n{}{}", lossy(a, ran.out), lossy(a, ran.error))); }
-            Ok(LinkTimes { find: found - start, link: clock() - found })
+            let name: [u8] = if lld { "rust-lld" } else { "link.exe" };
+            Ok(format(room, a, "write obj {:.3} ms, find linker {:.3} ms, link {:.3} ms ({})", (start - first) * 1000.0, (found - start) * 1000.0, (clock() - found) * 1000.0, name))
         }
     }
 }

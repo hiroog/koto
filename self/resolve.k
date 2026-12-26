@@ -11,6 +11,8 @@ use "names.k";
 use "show.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
 
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
 
@@ -27,7 +29,7 @@ fn main() -> i64 {
     let mut paths = args();
     let mut rounds = 0;
     let mut binding = false;
-    let mut target = Target::Windows;
+    let mut target = host();
     if paths.len > 0 && paths[0] == "--target=linux" { target = Target::Linux; paths = paths[1..]; }
     if paths.len > 0 && paths[0] == "--bind" { binding = true; paths = paths[1..]; }
     if paths.len > 2 && paths[0] == "--time" { rounds = number_in(paths[1]); paths = paths[2..]; }

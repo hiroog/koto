@@ -4,7 +4,8 @@
 //   2. the newest Visual Studio, from 2017 on (they are listed by a COM object), with the newest Windows SDK (in the registry)
 // Not here: Visual Studio 2015, the SDK of Windows 8.1, `vswhere.exe` where there is no such COM object, and other processors.
 use "lists.k";
-use "process.k";
+use "process_windows.k";
+use "text.k";
 use "../examples/arena.k";
 use "../examples/file.k";
 

@@ -6,26 +6,13 @@ use "parser.k";
 use "names.k";
 use "../examples/arena.k";
 use "../examples/file.k";
-use "../examples/file_windows.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
 
-extern "kernel32" fn GetFullPathNameW(path: *u16, room: u32, full: *u16, name: **u16) -> u32;
-extern "kernel32" fn CompareStringOrdinal(a: *u16, a_len: i32, b: *u16, b_len: i32, ignore_case: i32) -> i32;
-
-struct Seen { full: [u16], file: u32 }
+struct Seen { full: FullPath, file: u32 }
 struct Loader { a: *Arena, all: *Program, target: Target, seen: [Seen] }
 
-fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
-
-// Paths as std::path takes them apart. How much of one says where it starts: `C:`, `\\server\share`
-fn prefix_len(path: [u8]) -> i64 {
-    if path.len >= 2 && is_letter(path[0]) && path[1] == ':' { return 2; }
-    if path.len < 3 || !is_slash(path[0]) || !is_slash(path[1]) || is_slash(path[2]) { return 0; }
-    let mut i = 2;
-    while i < path.len && !is_slash(path[i]) { i += 1; }
-    if i < path.len { i += 1; }
-    while i < path.len && !is_slash(path[i]) { i += 1; }
-    i
-}
+// Paths as std::path takes them apart.
 
 // `path` without what says nothing at its end: `a/`, `a/.`. The first `start` bytes stay.
 fn trimmed(path: [u8], start: i64) -> [u8] {
@@ -36,7 +23,7 @@ fn trimmed(path: [u8], start: i64) -> [u8] {
     path[..n]
 }
 
-// the directory of a file, with a `\` at its end if there is something
+// the directory of a file, with a slash at its end if there is something
 fn directory(a: *Arena, path: [u8]) -> [u8] {
     let prefix = prefix_len(path);
     let mut start = prefix;                 // what is never cut off: `C:\`, or the first `.` of `.\a.k`
@@ -50,7 +37,7 @@ fn directory(a: *Arena, path: [u8]) -> [u8] {
     while n > start && !is_slash(path[n - 1]) { n -= 1; }
     let dir = trimmed(path[..n], start);
     if dir.len == 0 || is_slash(dir[dir.len - 1]) || dir.len == 2 && prefix == 2 { return dir; }
-    format(room, a, "{}\\", dir)
+    format(room, a, "{}{}", dir, SLASH)
 }
 
 // the path of a file that `program` names in a `use`
@@ -60,19 +47,8 @@ fn beside(a: *Arena, program: [u8], file: [u8]) -> [u8] {
     format(room, a, "{}{}", directory(a, program), file)
 }
 
-// A file is the same file however its path is written: `full_path` is compared without regard to case.
-fn full_path(a: *Arena, path: [u8]) -> [u16] {
-    let name = room::<u16>(a, path.len + 1);        // (with a 0 after it)
-    MultiByteToWideChar(65001, 0, path.ptr, path.len as i32, name.ptr, path.len as i32);
-    let n = GetFullPathNameW(name.ptr, 0, null, null) as i64;       // with the 0
-    if n == 0 { return name[..path.len]; }
-    let full = room::<u16>(a, n);
-    full[..GetFullPathNameW(name.ptr, n as u32, full.ptr, null) as i64]
-}
-fn find_seen(l: *Loader, full: [u16]) -> Option<u32> {
-    for s in l.seen {
-        if CompareStringOrdinal(s.full.ptr, s.full.len as i32, full.ptr, full.len as i32, 1) == 2 { return Some(s.file); }
-    }
+fn find_seen(l: *Loader, full: FullPath) -> Option<u32> {
+    for s in l.seen { if same_file(s.full, full) { return Some(s.file); } }
     None
 }
 
@@ -98,7 +74,7 @@ fn append(a: *Arena, all: *Program, p: *Program) {
 
 // All of a file. The arena gives its memory back: the names in a tree are parts of it.
 fn read_text(a: *Arena, path: [u8]) -> Result<[u8], [u8]> {
-    for c in path { if c == 0 { return Err("strings passed to WinAPI cannot contain NULs"); } }
+    for c in path { if c == 0 { return Err(NUL_IN_PATH); } }
     match read_file(path) {
         Ok(text) => {
             a.all.push(text.ptr);

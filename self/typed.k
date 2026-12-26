@@ -11,6 +11,8 @@ use "check.k";
 use "clif.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
 use "../examples/names.k" as map;
 
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
@@ -34,10 +36,10 @@ fn main() -> i64 {
             let mut a = Arena { .. };
             defer release(&a);
             let mut p = Program { .. };
-            let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(false, true, false), .. };
+            let mut c = Check { a: &a, p: &p, log: &out, linux: host() == Target::Linux, b: cl_open(host() == Target::Linux, true, false), .. };
             defer cl_close(c.b);
             if rounds > 0 { c.log = null; }
-            let mut done = read_program(&a, path, text, Target::Windows, &p);
+            let mut done = read_program(&a, path, text, host(), &p);
             let start = clock();
             if let Ok(_) = done {
                 c.t = new_types(&a);

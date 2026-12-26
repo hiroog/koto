@@ -711,7 +711,7 @@ pub extern "C" fn cl_slot_store(c: &mut Clif, x: u32, slot: u32, off: i32) {
     c.b().ins().stack_store(types::I64, val(x), ir::StackSlot::from_u32(slot), off);
 }
 
-// ---- for link.k: the runtime, koto_rt.lib as build.rs makes it. koto has no way to put a file into an exe, so it is here.
+// ---- for link_windows.k and link_linux.k: the runtime, as build.rs makes it. koto has no way to put a file into an exe, so it is here.
 // Gives the number that its file has in its name.
 #[cfg(windows)]
 #[unsafe(no_mangle)]
@@ -719,4 +719,11 @@ pub extern "C" fn cl_runtime(out: &mut [usize; 2]) -> u64 {
     static LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koto_rt.lib"));
     *out = [LIB.as_ptr() as usize, LIB.len()];
     u64::from_str_radix(env!("KOTO_RT_HASH"), 16).unwrap()
+}
+#[cfg(not(windows))]
+#[unsafe(no_mangle)]
+pub extern "C" fn cl_runtime(out: &mut [usize; 2]) -> u64 {
+    static OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/koto_rt.o"));
+    *out = [OBJ.as_ptr() as usize, OBJ.len()];
+    0 // (only on Windows it stays there as a file)
 }

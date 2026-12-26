@@ -1,7 +1,7 @@
 // Cranelift, by way of clif/lib.rs (koto_clif.dll): what gen.k and body.k make machine code with. Each function there does one
 // step; values, blocks, variables and so on are numbers. The enums here have the order that they have there.
 // `koto self\gen.k` finds the DLL beside koto.exe; `koto build self\gen.k` needs its import library as koto_clif.lib:
-//   copy target\release\koto_clif.dll.lib koto_clif.lib
+//   copy target\release\koto_clif.dll.lib koto_clif.lib          (on Linux: LIBRARY_PATH, see README.md)
 use "types.k";
 
 struct Clif;                // an object file that is being made, and the function that is being made for it
@@ -116,5 +116,5 @@ extern "koto_clif" fn cl_slot_addr(c: *Clif, slot: u32) -> u32;
 extern "koto_clif" fn cl_slot_load(c: *Clif, m: Mach, slot: u32, off: i32) -> u32;
 extern "koto_clif" fn cl_slot_store(c: *Clif, x: u32, slot: u32, off: i32);
 
-// the runtime for an exe, koto_rt.lib; gives the number in the name of its file (link.k)
+// the runtime: koto_rt.lib, with the number that is in the name of its file (link_windows.k), or koto_rt.o (link_linux.k)
 extern "koto_clif" fn cl_runtime(out: *[u8]) -> u64;

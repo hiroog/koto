@@ -1,45 +1,48 @@
-// The compiler: from a koto program to a Windows executable, in koto. It is used like `koto build`:
+// The compiler: from a koto program to an executable, for the system that it runs on, in koto. It is used like `koto build`:
 //   koto self\koto.k -- build examples\ffi.k -o ffi.exe --time
-// and gives the same executable, or the same error (tests/link.rs). `koto run` and `koto bind` are only in the compiler in Rust yet.
-// With --target=linux it writes an object file for Linux. The compiler itself runs only on Windows, as it uses
-// functions of Windows (process.k): linking for Linux (src/link_linux.rs) is not here. It needs koto_clif.dll, see clif.k.
+// and gives the same executable, or the same error (tests/link.rs, tests/self_linux.rs). `koto run` and `koto bind` are only
+// in the compiler in Rust yet. On Windows, --target=linux writes an object file for Linux. What each system has of its own
+// is in the files that say so. It needs koto_clif.dll (libkoto_clif.so), see clif.k.
 use "lexer.k";
 use "ast.k";
 use "lists.k";
+use "parser.k";
 use "load.k";
 use "types.k";
 use "check.k";
 use "object.k";
 use "clif.k";
-use "process.k";
-use "link.k";
+use "text.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
+use "process_windows.k" for windows;
+use "process_linux.k" for linux;
+use "link_windows.k" for windows;
+use "link_linux.k" for linux;
 use "../examples/arena.k";
 use "../examples/file.k";
-use "../examples/file_windows.k";
-
-static USAGE: [u8] = """
-usage:
-  koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
-        write a Windows executable (--gui: Windows subsystem, no console window)
-  koto build <file.k> --target=linux [-o out.o] [--time] [--opt=..] [--verify]
-        write an object file for Linux (x86-64, ELF); `koto build` on Linux makes executables
-  --debug: check every index of an array or an alloc block, and stop at the first bad one
-""";
-
-extern "kernel32" fn DeleteFileW(path: *u16) -> i32;
 
 // a line for the standard error
 fn complain(a: *Arena, text: Format) { write_error(a, format(room, a, "{}\n", text)); }
 
-// `a\b.k` -> `a\b.exe`, or another ending
-fn beside_it(a: *Arena, path: [u8], ending: [u8]) -> [u8] {
-    let start = prefix_len(path);
-    let file = trimmed(path, start);
+// Where the ending of a file's name starts, with its `.`. The length of `file`, if it has none.
+fn ending_at(file: [u8]) -> i64 {
     let mut name = file.len;
-    while name > start && !is_slash(file[name - 1]) { name -= 1; }
+    while name > prefix_len(file) && !is_slash(file[name - 1]) { name -= 1; }
     let mut n = file.len;
     for i in name + 1..file.len { if file[i] == '.' { n = i; } }
-    format(room, a, "{}.{}", file[..n], ending)
+    n
+}
+fn is_object(path: [u8]) -> bool { let file = trimmed(path, prefix_len(path)); file[ending_at(file)..] == ".o" }
+
+// where it goes if nobody says it: `a\b.k` -> `a\b.exe`
+fn beside_it(a: *Arena, path: [u8], linux: bool) -> [u8] {
+    let file = trimmed(path, prefix_len(path));
+    let n = ending_at(file);
+    if !linux { return format(room, a, "{}.exe", file[..n]); }
+    if host() != Target::Linux { return format(room, a, "{}.o", file[..n]); }
+    // (`prog` without an ending must not write over itself)
+    if n < file.len { file[..n] } else { format(room, a, "{}.out", file) }
 }
 
 struct Todo { path: [u8], to: [u8], linux: bool, speed: bool, debug: bool, lld: bool, gui: bool, time: bool, s: Settings }
@@ -50,7 +53,7 @@ fn main() -> i64 {
     let mut words: [[u8]] = none();
     let mut out: Option<[u8]> = None;
     let mut t = Todo { speed: true, .. };
-    let mut target: [u8] = "windows";
+    let mut named: Option<[u8]> = None;
     let mut rest = args();
     let mut good = true;
     while rest.len > 0 {
@@ -67,18 +70,20 @@ fn main() -> i64 {
             "--verify" => t.s.verify = true,
             "--clif" => t.s.show = t.s.show | 1,
             "--asm" => t.s.show = t.s.show | 2,
-            _ => { if let Some(name) = after(x, "--target=") { target = name; } else if after(x, "--") == None { add(&a, &words, x); } }
+            _ => { if let Some(name) = after(x, "--target=") { named = Some(name); } else if after(x, "--") == None { add(&a, &words, x); } }
         }
     }
     if !good || words.len != 2 || words[0] != "build" { complain(&a, "{}", USAGE); return 2; }
-    match target {
-        "windows" => {}
-        "linux" => t.linux = true,
-        _ => { complain(&a, "unknown target `{}`: there are `windows` and `linux`", target); return 2; }
+    let mut target = host();
+    if let Some(name) = named {
+        let Some(x) = target_named(name) else { complain(&a, "unknown target `{}`: there are `windows` and `linux`", name); return 2; };
+        target = x;
     }
+    t.linux = target == Target::Linux;
+    if !t.linux && host() != Target::Windows { complain(&a, "--target=windows is only there on Windows"); return 2; }
     if t.linux && t.debug { complain(&a, "for Linux, there is only `koto build`, without --debug"); return 2; }
     t.path = words[1];
-    t.to = if let Some(x) = out { x } else { beside_it(&a, t.path, if t.linux { "o" } else { "exe" }) };
+    t.to = if let Some(x) = out { x } else { beside_it(&a, t.path, t.linux) };
     build(&a, t)
 }
 
@@ -108,29 +113,21 @@ fn build(a: *Arena, t: Todo) -> i64 {
     let mut n = Counts { .. };
     let bytes = make_object(&c, t.s, &n);
     let made = clock();
-    if t.linux {
+    // An object file if `-o` says so (`a.o`), and always for Linux on Windows, where nothing can link it.
+    let mut steps: [u8] = "";
+    if t.linux && (host() != Target::Linux || is_object(t.to)) {
         if let Err(why) = write_file(t.to, bytes) { complain(a, "cannot write {}: {}", t.to, why); return 1; }
-        let end = clock();
-        if t.time {
-            complain(a, "[koto build] {} fns, {} bytes machine code, {} {} bytes | parse {:.3} ms, codegen {:.3} ms, write and link {:.3} ms | total {:.3} ms",
-                n.fns, n.bytes, t.to, size_of_file(t.to), (read - start) * 1000.0, (made - read) * 1000.0, (end - made) * 1000.0, (end - start) * 1000.0);
-        }
-        return 0;
+        steps = format(room, a, "write and link {:.3} ms", (clock() - made) * 1000.0);
+    } else {
+        let mut libs: [[u8]] = none();
+        for e in p.externs { if let Some(l) = e.lib && !holds(libs, l) { add(a, &libs, l); } }
+        match link(a, bytes, t.to, libs, t.lld, t.gui) { Ok(all) => steps = all, Err(why) => { complain(a, "{}", why); return 1; } }
     }
-
-    let obj = join(a, temp_dir(a), format(room, a, "koto-{}.obj", GetCurrentProcessId()));
-    if let Err(why) = write_file(obj, bytes) { complain(a, "cannot write {}: {}", obj, why); return 1; }
-    let written = clock();
-    let mut libs: [[u8]] = none();
-    for e in p.externs { if let Some(l) = e.lib && !holds(libs, l) { add(a, &libs, l); } }
-    let done = link(a, obj, t.to, libs, t.lld, t.gui);
-    DeleteFileW(wide(a, obj));
-    let times = match done { Ok(times) => times, Err(why) => { complain(a, "{}", why); return 1; } };
     if t.time {
         let end = clock();
-        complain(a, "[koto build] {} fns, {} bytes machine code, exe {} bytes | parse {:.3} ms, codegen {:.3} ms, write obj {:.3} ms, find linker {:.3} ms, link {:.3} ms ({}) | total {:.3} ms",
-            n.fns, n.bytes, size_of_file(t.to), (read - start) * 1000.0, (made - read) * 1000.0, (written - made) * 1000.0,
-            times.find * 1000.0, times.link * 1000.0, if t.lld { "rust-lld" } else { "link.exe" }, (end - start) * 1000.0);
+        let what = if t.linux { t.to } else { "exe" };
+        complain(a, "[koto build] {} fns, {} bytes machine code, {} {} bytes | parse {:.3} ms, codegen {:.3} ms, {} | total {:.3} ms",
+            n.fns, n.bytes, what, size_of_file(t.to), (read - start) * 1000.0, (made - read) * 1000.0, steps, (end - start) * 1000.0);
     }
     0
 }
@@ -140,8 +137,7 @@ fn report(a: *Arena, p: Program, e: Fault, hint: [u8]) {
 }
 
 fn size_of_file(path: [u8]) -> i64 {
-    let f = open_file(path, 'r');
-    if f == null { return 0; }
-    defer fclose(f);
-    if _fseeki64(f, 0, 2) != 0 { 0 } else { _ftelli64(f) }
+    let Ok(all) = read_file(path) else { return 0; };
+    defer free(all.ptr);
+    all.len
 }

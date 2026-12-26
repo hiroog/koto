@@ -2777,6 +2777,8 @@ copy target\release\koto_clif.dll.lib koto_clif.lib                # koto.k 自�
 koto build self\koto.k -o koto1.exe                                # 隣に koto_clif.dll を置くと、koto1.exe build .. と使える
 ```
 
+(v0.58 で `link.k` は `link_windows.k`、`process.k` は `process_windows.k` になった。下記「Linux」)
+
 | ファイル | すること |
 |---|---|
 | `koto.k` | 引数を読み、`gen.k` と同じ順に呼んで、オブジェクトファイルを `%TEMP%` に書き、リンクする。誤りは標準エラーに出す |
@@ -2892,12 +2894,12 @@ use "os_linux.k" as os for linux;               // `as` と `from` の後ろ、`
 
 **確かめたこと**: Rust 版と koto 版(`self/`)は、`tests/parser.rs` と `tests/names.rs` で同じ木か同じ誤り。v0.55 のソースの、`main` のある 52 本 × 5通り(exe が既定、`--debug`、`--opt=none`、Linux の `.o` が既定、`--opt=none`)は、リンクした時刻のほかは v0.55 と1バイトも違わない。
 
-### Linux(v0.50〜v0.57)
+### Linux(v0.50〜v0.58)
 Linux(x86-64)でも、ランタイム(`print`、`format`、`alloc`、`Vec`、`clock`、`args`、文字列の比較)を含めて使える(v0.55)。
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
 target/release/koto build a.k -o a          # 実行ファイル。`-o a.o` ならオブジェクトファイル
-cargo test --release                        # tests/linux.rs と、tests/run.rs のうち Linux で動く 68 本
+cargo test --release                        # tests/linux.rs、tests/self_linux.rs と、tests/run.rs のうち Linux で動く 68 本
 ```
 Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を作れる(リンクは Linux で `cc a.o`)。
 
@@ -2920,10 +2922,48 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
 - コードは PIE 用(`is_pic`)。命令は Windows 向けと同じく、コンパイルした PC の CPU に合わせて選ばれる
 - コンパイラのうち Windows の機能を使う所(JIT、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
 - `use` するファイルが同じかどうかは、リンクもたどった本当のパスで比べる(v0.55。それまでは `lib/../a.k` と `a.k` が別のファイルになった)
-- `tests/` のうち Linux で動くのは `linux.rs` と `run.rs`。`run.rs` は JIT と exe の代わりに、既定と `--opt=none` の実行ファイルで確かめる(落ちたときの報告、`--debug`、`koto bind`、Win32 のテストを除く)
+- `tests/` のうち Linux で動くのは `linux.rs`、`self_linux.rs`、`run.rs`。`run.rs` は JIT と exe の代わりに、既定と `--opt=none` の実行ファイルで確かめる(落ちたときの報告、`--debug`、`koto bind`、Win32 のテストを除く)
 
 **koto で書いたコンパイラ**(v0.53、v0.54): `koto self\koto.k -- build a.k --target=linux -o a.o`(か `koto self\gen.k -- --target=linux a.k a.o`)で、Rust 版と**1バイトも違わない** `.o` を作る。構造体の規則は `self/sysv.k`、ELF と `is_pic` は `clif/lib.rs`。
-このコンパイラ自身は Windows の関数を使うので、動くのは Windows の上だけ。そのため `cc` でのリンクは koto 版にはない。Windows の Rust 版と同じく、`.o` を書くところまで。
+Windows の上では、Rust 版と同じく `.o` を書くところまで。
+
+**Linux で動く koto 版**(v0.58): Linux の上で、koto 版が自分自身をビルドできる。
+```
+cargo build --release                       # koto と libkoto_clif.so
+export LIBRARY_PATH=target/release LD_RUN_PATH='$ORIGIN'                # リンクのとき .so を探す所と、動かすとき探す所(実行ファイルの隣)
+target/release/koto build self/koto.k -o target/release/koto1           # Rust 版が作る1代目
+target/release/koto1 build self/koto.k -o target/release/koto2          # 2代目。3代目も1バイトも違わない
+```
+`LIBRARY_PATH` と `LD_RUN_PATH` は gcc と ld が見る環境変数で、koto のオプションではない。`libkoto_clif.so` を使う `self/` のプログラムを作るときだけ要る。
+
+OS ごとに違う所は、`use .. for`(v0.56)で次のファイルに分けた。同じ名前の関数がそれぞれにあり、ほかのファイルは OS を知らない。
+
+| | Windows | Linux |
+|---|---|---|
+| パスの形、同じファイルか、既定のターゲット | `system_windows.k`: `C:`、`\\server\share`、2種類の区切り。大文字と小文字は同じ | `system_linux.k`: `/` だけ。`realpath` でリンクもたどる |
+| ほかのプログラムを動かす、標準エラー | `process_windows.k`: `CreateProcessW` と、2つ目のパイプを読むスレッド | `process_linux.k`: `fork` と `execvp`、`poll` で2つのパイプを読む |
+| リンク、使い方の文 | `link_windows.k` と `msvc.k`: link.exe | `link_linux.k`: `cc`(`src/link_linux.rs` と同じ引数) |
+| ファイルの読み書き | `examples/file_windows.k` | `examples/file_linux.k` |
+
+- 文字列だけを扱う関数は `text.k` に、`koto_rt.o` は `libkoto_clif.so` に入れた(`cl_runtime`)
+- Rust 版と違うのは、`koto run` がないことと、読めない・書けない理由に `(os error 2)` のような番号が付かないこと(Windows と同じ)
+
+`tests/self_linux.rs` が、Linux の上で Rust 版と比べる:
+
+| 比べたもの | 数 | 結果 |
+|---|---|---|
+| `examples/`、`self/`、`tests/linux/` の、`main` のあるもの全部。実行ファイルと `.o`、それぞれ既定と `--opt=none` | 55 × 4 | 1バイトも違わない(Windows の関数や C のファイルが要る8本は、実行ファイルでは同じリンクの誤り) |
+| 1代目(Rust 版が作る)、2代目、3代目の `koto.k` | 3 | 3つとも同じ |
+| 引数、誤り、名前(空白、日本語、`\` や `:` のあるもの)、シンボリックリンク、書けない場所 | 39 | 同じファイルと同じ文 |
+| `cc` がない、動かせない、出力と誤りをどちらも 200 KB 以上出す、シグナルで終わる、入力を待つ、標準入出力がどれも閉じている | 8 | 同じ |
+
+**Windows への影響**: v0.55 のソースの 52 本 × 3通りの exe と × 2通りの Linux の `.o` は、リンクした時刻のほかは v0.55 と1バイトも違わない(Linux の上で作る 52 本 × 2通りの実行ファイルも同じ)。
+
+| `koto build` の合計(Pコアに固定、順番を回した中央値) | v0.55 | v0.55 の写し | v0.58 |
+|---|---|---|---|
+| Rust 版で tokens / count_names / scene(各 85 回) | 34.1 / 36.6 / 38.8 ms | 33.4 / 36.5 / 38.6 ms | 33.2 / 36.8 / 38.8 ms |
+| Rust 版で v0.55 の `self/koto.k`(65 回) | 284.5 ms | 287.0 ms | 287.1 ms |
+| koto 版で count_names / v0.55 の `self/koto.k`(各 42 回) | 36.0 / 282.1 ms | 35.5 / 281.5 ms | 36.3 / 281.8 ms |
 
 | 比べたもの(どれも既定と `--opt=none`) | プログラム | 結果 |
 |---|---|---|
@@ -2939,7 +2979,7 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/windows.rs` と `rt/linux.rs` はランタイムのうちシステムの機能を使う所、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
-`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)、リンク(`link.k`、`msvc.k`、`process.k`)、全部をつないだ `koto build`(`koto.k`)。Cranelift は `clif/lib.rs` の DLL で呼ぶ
+`self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)、リンク(`link_windows.k`、`msvc.k`、`process_windows.k` と、`link_linux.k`、`process_linux.k`)、OS ごとのパス(`system_windows.k`、`system_linux.k`)、全部をつないだ `koto build`(`koto.k`)。Cranelift は `clif/lib.rs` の DLL(Linux では `.so`)で呼ぶ
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 
 ## 測定(i7-13700、全プロセスを Pコア(論理CPU 2)に固定、rustc 1.100 `-O`、7回中の最良値)

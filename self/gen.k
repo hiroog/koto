@@ -1,7 +1,7 @@
 // Compiles a koto program with all files that it uses to an object file, or prints the first error.
 //   koto self\gen.k -- examples\count_names.k count_names.obj      (or several such pairs)
 //   koto self\gen.k -- --time 20 examples\count_names.k        (20 times: how long the best took, without reading)
-// Options before the names: --target=linux, --debug, --opt=none, --verify, --clif, --asm, as those of the compiler in Rust.
+// Options before the names: --target=linux (or windows), --debug, --opt=none, --verify, --clif, --asm, as those of the compiler in Rust.
 // It is the same file, byte for byte, as src/codegen.rs makes (tests/gen.rs). It needs koto_clif.dll, see clif.k.
 use "lexer.k";
 use "ast.k";
@@ -12,6 +12,8 @@ use "object.k";
 use "clif.k";
 use "../examples/arena.k";
 use "../examples/file.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
 
 fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0') as i64; } n }
 
@@ -19,13 +21,14 @@ fn main() -> i64 {
     let mut rest = args();
     let mut speed = true;
     let mut debug = false;
-    let mut linux = false;
+    let mut linux = host() == Target::Linux;
     let mut rounds = 0;
     let mut s = Settings { .. };
     while rest.len > 0 {
         match rest[0] {
             "--debug" => debug = true,
             "--target=linux" => linux = true,
+            "--target=windows" => linux = false,
             "--opt=none" => speed = false,
             "--verify" => s.verify = true,
             "--clif" => s.show = s.show | 1,

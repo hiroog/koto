@@ -5,6 +5,8 @@ use "lexer.k";
 use "ast.k";
 use "lists.k";
 use "parser.k";
+use "system_windows.k" for windows;
+use "system_linux.k" for linux;
 use "../examples/arena.k";
 use "../examples/names.k" as map;
 
@@ -141,7 +143,7 @@ fn program_names(w: *Walk, p: *Program) -> Result<(), Fault> {
 // the name of a file without its directory and `.k`
 fn stem(path: [u8]) -> [u8] {
     let mut from = path.len;
-    while from > 0 && path[from - 1] != '/' && path[from - 1] != '\\' && path[from - 1] != ':' { from -= 1; }
+    while from > 0 && !is_before_name(path[from - 1]) { from -= 1; }
     let name = path[from..];
     let mut n = name.len - 1;
     while n > 0 && name[n] != '.' { n -= 1; }
