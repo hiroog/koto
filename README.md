@@ -2411,7 +2411,7 @@ koto 側をわざと1か所ずつ壊した7通りは、どれもこのテスト�
 
 **見つけたこと**:
 - (後で直した)`src/lexer.rs` は `"\x+f"` を 15 と読んでいた(Rust の `from_str_radix` が `+` を許すため)。今は、Rust 版も koto 版も `need two hex digits` のエラーになる
-- `examples/koto_lexer.k` のキーワードの表に `defer` がなく、名前として数えている(`defer` は v0.29 で、この表はその前から)
+- (後で直した)`examples/koto_lexer.k` のキーワードの表に `defer` がなく、`count_names.k` が名前として数えていた(`defer` は v0.29 で、この表はその前から)
 
 ### 列挙型の形の名前を表示する(v0.44)
 ```

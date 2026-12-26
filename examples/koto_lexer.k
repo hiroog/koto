@@ -6,7 +6,7 @@ struct Lexer { text: *u8, at: i64 }
 
 fn word(s: [u8]) -> Token {
     match s {
-        "as" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "in" | "inline"
+        "as" | "break" | "const" | "continue" | "defer" | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "in" | "inline"
         | "let" | "loop" | "match" | "mut" | "null" | "return" | "static" | "struct" | "true" | "while" => Token::Key(s),
         _ => Token::Name(s),
     }
