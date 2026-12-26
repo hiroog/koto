@@ -2863,17 +2863,24 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
 
-### Linux(v0.50〜v0.54)
-コアの言語は Linux(x86-64)でも使える。ランタイム(`rt/`)はまだ Windows だけ。
+### Linux(v0.50〜v0.55)
+Linux(x86-64)でも、ランタイム(`print`、`format`、`alloc`、`Vec`、`clock`、`args`、文字列の比較)を含めて使える(v0.55)。
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
 target/release/koto build a.k -o a          # 実行ファイル。`-o a.o` ならオブジェクトファイル
-cargo test --release --test linux           # tests/linux/ のプログラムを Linux で実行して確かめる
+cargo test --release                        # tests/linux.rs と、tests/run.rs のうち Linux で動く 65 本
 ```
 Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を作れる(リンクは Linux で `cc a.o`)。
 
-- **使えないもの**: `print`、`format`、`alloc`、`free`、`Vec`、`clock`、`args`、文字列の比較(どれもランタイムの関数を呼ぶ)。使うと、どの関数が何を呼んでいるかをエラーで示す(`.o` を作るだけならエラーにしない)。
-  `koto run`(JIT)、`koto bind`、`--debug` も Linux にはない
+- **ないもの**: `koto run`(JIT)、`koto bind`、`--debug`、落ちたときの報告(シグナルで終わるだけ)と巻き戻し情報。`examples/file.k`(ファイルの読み書き)は Windows の関数で書いてあるので、まだ使えない
+- **ランタイム**(v0.55): `rt/koto_rt.rs` のうち、システムの機能を使う所を `rt/windows.rs`(kernel32)と `rt/linux.rs`(C ライブラリ)に分けた。書式、`Vec` を伸ばす所、文字列の比較などは共通のまま
+  - `args()` は `/proc/self/cmdline` から読む。バイトはそのまま渡す(UTF-8 でなくても、パスとして開けるように)。Windows では必ず UTF-8 になる
+  - `KOTO_LOG` は Windows と同じ。`OutputDebugString` に当たるものはない。メモリが足りないときは `koto: out of memory (..)` と書いて終了コード 3(どこからかは書かない)
+  - build.rs が LTO で1つのオブジェクトファイル(`koto_rt.o`、機械語など 32 KB)にし、コンパイラに埋め込む。リンクのときは `--gc-sections` で、使わない関数を落とす
+  - Windows で作った `.o` で `print` などを使うなら、Linux でのリンクに `koto_rt.o`(`target/release/build/` の下にできる)も要る: `cc a.o koto_rt.o -Wl,--gc-sections -lm`
+  - Windows の exe に入るランタイムの関数 1192 個は、分ける前と命令が1つも違わない
+- **同じ出力か**: `examples/` のうち Win32 を使わない 38 本を、既定と `--opt=none` で Windows の exe と比べた。標準出力が違うのは、測った時間の行(13 本)と、`call_expr.k` の `cbrt(27.0)`(glibc は `3.0000000000000004` を返す。C で呼んでも同じ)だけ
+- `long` は Linux では 64 ビット(Windows では 32)。`labs` などを `i32` で宣言したものは、`i64` にする
 - C の関数とは、数値、ポインタ、構造体の値を受け渡しできる(v0.52)。構造体は System V の規則に従う: 16 バイトまでなら 8 バイトごとに、小数だけなら小数のレジスタ、ほかは整数のレジスタ(`f32x4` は1つで1本)。それより大きいか、レジスタが足りなければスタックに写す。大きい戻り値は、隠れた第1引数の場所に書かせる
   - 規則はフィールドの型で決まるので、C と同じ種類の型で宣言する(`[f32; 2]` を `u64` と書くと、大きさは同じでも別のレジスタになる。Win64 ではどちらでも通る)
   - `f32x8` / `i32x8` のある構造体は、戻り値にはできるが、引数にはできない(エラー)。スタックの 32 の倍数の所に置く規則で、`-mavx` の C はそれを前提に読むが、Cranelift はスタックを 16 の倍数にしかそろえない
@@ -2881,13 +2888,13 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
   - 構造体を値で受け取る `extern fn` を koto で書くこと(C から呼ばれる側)は、Windows と同じくできない
   - `tests/linux/structs.rs` が 63 種類の構造体と 780 個の関数を koto と C の両方に書き出し、引数は C が、戻り値は koto が、数を1つずつ確かめる(gcc の `-O0`、`-O2`、`-O2 -mavx2` と、koto の `--opt=speed`、`none`)
 - `extern "名前" fn` は `-l名前` になる。名前のないものは C ライブラリの関数で、`cos` などのために `-lm` をいつも付ける
-- 落ちたときの報告と巻き戻し情報はない(Windows の仕組みを使っているため)
 - コードは PIE 用(`is_pic`)。命令は Windows 向けと同じく、コンパイルした PC の CPU に合わせて選ばれる
-- コンパイラのうち Windows の機能を使う所(JIT、`rt/`、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
-- `tests/` は `linux.rs` のほかは Windows だけで動く
+- コンパイラのうち Windows の機能を使う所(JIT、`koto bind`、link.exe でのリンク)は、Linux ではビルドに入らない。Linux でのリンクは `src/link_linux.rs`
+- `use` するファイルが同じかどうかは、リンクもたどった本当のパスで比べる(v0.55。それまでは `lib/../a.k` と `a.k` が別のファイルになった)
+- `tests/` のうち Linux で動くのは `linux.rs` と `run.rs`。`run.rs` は JIT と exe の代わりに、既定と `--opt=none` の実行ファイルで確かめる(落ちたときの報告、`--debug`、`koto bind`、Win32 のテストを除く)
 
 **koto で書いたコンパイラ**(v0.53、v0.54): `koto self\koto.k -- build a.k --target=linux -o a.o`(か `koto self\gen.k -- --target=linux a.k a.o`)で、Rust 版と**1バイトも違わない** `.o` を作る。構造体の規則は `self/sysv.k`、ELF と `is_pic` は `clif/lib.rs`。
-このコンパイラ自身はランタイムを使うので、動くのは Windows の上だけ(Linux で動かすには、先に `rt/` の Linux 版が要る)。そのため `cc` でのリンクは koto 版にはない。Windows の Rust 版と同じく、`.o` を書くところまで。
+このコンパイラ自身は Windows の関数を使うので、動くのは Windows の上だけ。そのため `cc` でのリンクは koto 版にはない。Windows の Rust 版と同じく、`.o` を書くところまで。
 
 | 比べたもの(どれも既定と `--opt=none`) | プログラム | 結果 |
 |---|---|---|
@@ -2902,7 +2909,7 @@ Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を�
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
-`src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
+`src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/windows.rs` と `rt/linux.rs` はランタイムのうちシステムの機能を使う所、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式
 `self/` は koto で書き直しているコンパイラ。今は字句解析(`lexer.k`)、構文解析(`parser.k`。木は `ast.k`)、`use` の読み込み(`load.k`)、名前の解決(`names.k`)、型検査とコード生成(`check.k`、`body.k` など)、オブジェクトファイル(`object.k`、`gen.k`)、リンク(`link.k`、`msvc.k`、`process.k`)、全部をつないだ `koto build`(`koto.k`)。Cranelift は `clif/lib.rs` の DLL で呼ぶ
 `src/bind.rs` は `koto bind`(`cparse.rs` が C の宣言を読み、`bind_names.rs` が使う名前を集め、`bind_libs.rs` が DLL を探す)
 

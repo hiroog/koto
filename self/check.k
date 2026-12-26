@@ -50,7 +50,7 @@ struct Check {
     log: *Vec<u8>,              // what is found, as text (see typed.k), or null
 
     b: *Clif,
-    linux: bool,                // the code is for Linux: System V, ELF. The runtime (rt/) is not there for it yet
+    linux: bool,                // the code is for Linux: System V, ELF
     debug: bool,                // check indices (rt/bounds.rs)
     host: Host,
     lowered: [Lowered],

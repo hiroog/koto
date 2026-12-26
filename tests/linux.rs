@@ -193,10 +193,98 @@ mod run {
         });
     }
 
+    // a program as an executable (run.rs has many more, which print)
+    fn made(name: &str, code: &str) -> PathBuf {
+        let (k, exe) = (to(name).with_extension("k"), to(name));
+        std::fs::create_dir_all(k.parent().unwrap()).unwrap();
+        std::fs::write(&k, code).unwrap();
+        let o = koto(&k, &exe, &[]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        exe
+    }
+
+    // `args()`: as they are, also if they are not UTF-8, and more of them than fit into one read
+    #[test]
+    fn arguments() {
+        use std::os::unix::ffi::OsStrExt;
+        let exe = made("args", "extern fn strlen(s: *u8) -> i64;
+fn main() {
+    let a = args();
+    print(\"{}\", a.len);
+    let mut all = 0;
+    for s in a { if s.len < 20 { print(\"[{}]\", s); } all += s.len; if strlen(s.ptr) != s.len { print(\"no 0 at the end\"); } }
+    print(all);
+    if a.len > 0 { print(args()[0].ptr == a[0].ptr); }
+}");
+        let run = |args: &[&[u8]]| Command::new(&exe).args(args.iter().map(|a| std::ffi::OsStr::from_bytes(a))).output().unwrap().stdout;
+        assert_eq!(run(&[]), b"0\n0\n");
+        assert_eq!(run(&[b"a", b"", b"b c", "\u{65e5}\u{672c}".as_bytes(), b"\xff\\\"", b""]), "6\n[a]\n[]\n[b c]\n[\u{65e5}\u{672c}]\n[".bytes().chain(*b"\xff\\\"]\n[]\n13\n1\n").collect::<Vec<u8>>());
+        // the size of the buffer is doubled from 4096 on
+        for n in (3990..4100).chain([100_000]) {
+            assert_eq!(run(&[&vec![b'x'; n]]), format!("1\n{n}\n1\n").as_bytes());
+        }
+        let many: Vec<Vec<u8>> = (0..5000).map(|k| format!("{k:030}").into_bytes()).collect();
+        assert_eq!(run(&many.iter().map(|a| &a[..]).collect::<Vec<_>>()), b"5000\n150000\n1\n");
+    }
+
+    #[test]
+    fn log_file() {
+        let exe = made("log", "fn main() -> i64 { print(\"value {}\", 1.5); print(7); 3 }");
+        let log = to("out \u{65e5}\u{672c}.log");
+        for _ in 0..2 {
+            // started anew by each run
+            let o = Command::new(&exe).env("KOTO_LOG", &log).output().unwrap();
+            assert_eq!((o.status.code(), &o.stdout[..], &o.stderr[..]), (Some(3), &b"value 1.5\n7\n"[..], &b""[..]));
+            assert_eq!(std::fs::read(&log).unwrap(), b"value 1.5\n7\n");
+        }
+        for (name, error) in [(to("not there").join("x.log"), "koto: cannot open the file named by KOTO_LOG\n"), (PathBuf::new(), "")] {
+            let o = Command::new(&exe).env("KOTO_LOG", name).output().unwrap();
+            assert_eq!((&o.stdout[..], &o.stderr[..]), (&b"value 1.5\n7\n"[..], error.as_bytes()));
+        }
+    }
+
+    // more than a pipe holds, to one that is read slowly; and to no output at all
+    #[test]
+    fn long_output() {
+        let exe = made("long", "fn main() { let p = alloc::<u8>(300001); for i in 0..300000 { p[i] = (97 + i % 26) as u8; } print(\"{}\", p); print(1); }");
+        let want: Vec<u8> = (0..300000).map(|i| 97 + (i % 26) as u8).chain(*b"\n1\n").collect();
+        let mut p = Command::new("sh").arg("-c").arg(format!("'{}' | (sleep 0.2; cat)", exe.display())).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut p.stdout.take().unwrap(), &mut got).unwrap();
+        assert!(p.wait().unwrap().success() && got == want);
+        let o = Command::new("sh").arg("-c").arg(format!("'{}' >&-", exe.display())).output().unwrap();
+        assert_eq!((o.status.code(), &o.stderr[..]), (Some(0), &b""[..]));
+    }
+
+    #[test]
+    fn memory_and_clock() {
+        // the output of C that is still in its buffer is not lost
+        let exe = made("no_memory", "extern fn puts(s: *u8) -> i32;\nfn main() { puts(\"before\"); alloc::<u8>(1 << 60); }");
+        let o = Command::new(exe).output().unwrap();
+        assert_eq!((o.status.code(), &o.stdout[..], &o.stderr[..]), (Some(3), &b"before\n"[..], &b"koto: out of memory (alloc of 1152921504606846976 bytes)\n"[..]));
+        let exe = made("memory", "extern fn usleep(n: u32) -> i32;
+fn main() {
+    let start = clock();
+    let mut bad = 0;
+    for round in 0..3 { for n in 0..200 {
+        let size = n * n * (round + 1);
+        let p = alloc::<u8>(size);
+        if p as i64 % 64 != 0 { bad += 1; }
+        for i in 0..size { if p[i] != 0 { bad += 1; } p[i] = 255; }
+        free(p);
+    } }
+    free(null as *u8);
+    let t = clock();
+    usleep(50000);
+    let took = clock() - t;
+    print(\"{} {} {}\", bad, start, took >= 0.05 && took < 5.0);
+}");
+        assert_eq!(Command::new(exe).output().unwrap().stdout, b"0 0 1\n");
+    }
+
     #[test]
     fn no_executable() {
         for (name, code, want) in [
-            ("print", "fn f(x: i64) { print(x); }\nfn main() { f(1); }", "print.k:1:1: error: `f` needs `koto_print_i64` of the runtime, which is not there for Linux yet"),
             ("symbol", "extern fn not_there();\nfn main() { not_there(); }", "link failed:"),
             ("library", "extern \"not_there\" fn f();\nfn main() { f(); }", "-lnot_there"),
         ] {
@@ -229,7 +317,7 @@ fn object_file() {
 }
 
 #[test]
-fn runtime_is_missing() {
+fn runtime_is_not_in_the_object_file() {
     let (path, o) = build("runtime", "fn main() { print(1); }", &[]);
     assert!(o.status.success());
     assert_eq!(used_symbols(&std::fs::read(path).unwrap()).0.iter().filter(|s| !s.1).map(|s| s.0.as_str()).collect::<Vec<_>>(), ["koto_print_i64"]);
@@ -249,6 +337,6 @@ fn errors() {
     let with = |field: &str, value: &str| build("two_files", &format!("use \"two_floats.k\" as other; struct P {{ {field} }} extern fn f(p: P); fn main() {{ other::g(); f(P {{ {value} }}); }}"), &[]).1;
     says(with("x: i32, y: i32", "x: 1, y: 2"), 1, "C would get different values from these");
     assert!(with("all: [f32; 2]", "all: [1.0, 2.0]").status.success());
-    says(build("debug", "fn main() { }", &["--debug"]).1, 2, "for Linux, there is only `koto build`, without --debug");
+    says(build("debug", "fn main() { }", &["--debug"]).1, 2, "for Linux, there is only `koto build`, without --debug\n");
     says(build("other", "fn main() { }", &["--target=lin"]).1, 2, "unknown target `lin`");
 }

@@ -17,7 +17,6 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
 use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_codegen::{CompiledCode, RelocTarget};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 #[cfg(windows)]
 use cranelift_jit::{JITBuilder, JITModule};
@@ -1275,7 +1274,7 @@ mod rt_sizes {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Target {
     Windows, // Win64, COFF
-    Linux,   // x86-64: System V, ELF. The runtime (rt/) is not there for it yet.
+    Linux,   // x86-64: System V, ELF
 }
 
 fn for_windows(module: &dyn Module) -> bool {
@@ -1311,7 +1310,6 @@ pub struct Object {
     pub bytes: Vec<u8>,
     pub libs: Vec<String>,
     pub stats: Stats,
-    pub needs_runtime: Option<CompileError>, // for Linux: it cannot be linked, and why
 }
 
 struct Host {
@@ -1477,7 +1475,7 @@ pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
         debug::unwind_sections(&mut product, &out.codes);
     }
     let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("cannot write object file: {e}") })?;
-    Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats, needs_runtime: out.needs_runtime })
+    Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
 }
 
 #[cfg_attr(not(windows), allow(dead_code))] // some of it is for the JIT
@@ -1487,7 +1485,6 @@ struct Lowered {
     stats: Stats,
     codes: Vec<Code>,
     debug: Option<DataId>, // the table for the report of a crash, which only Windows has
-    needs_runtime: Option<CompileError>,
     unused: Unused,
 }
 
@@ -1505,19 +1502,6 @@ struct LoweredFn {
     pos: Pos,
     expanded: HashSet<usize>, // index in prog.fns of each `inline fn` that is expanded in it
     texts: Vec<(DataId, Vec<u8>)>, // its string literals, not yet defined
-}
-
-// a function of the runtime that this machine code calls
-fn runtime_call(module: &dyn Module, func: &ir::Function, code: &CompiledCode) -> Option<String> {
-    code.buffer.relocs().iter().find_map(|r| {
-        let RelocTarget::ExternalName(ir::ExternalName::User(n)) = r.target else { return None };
-        let n = &func.params.user_named_funcs()[n];
-        if n.namespace != 0 {
-            return None; // data
-        }
-        let d = module.declarations().get_function_decl(FuncId::from_u32(n.index));
-        d.name.clone().filter(|s| d.linkage == Linkage::Import && s.starts_with("koto_"))
-    })
 }
 
 // Which functions are used: `roots`, and what the used ones call or take the address of.
@@ -1868,7 +1852,6 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
     let mut made_code: HashMap<usize, Vec<(&str, usize)>> = HashMap::new();
     let mut inlined: HashSet<usize> = HashSet::new(); // in one that is used
     let used = used_fns(&lowered, &roots);
-    let mut needs_runtime = None;
     for (LoweredFn { func, info, pos, expanded, texts }, used) in lowered.into_iter().zip(used) {
         if !used {
             if opts.verify {
@@ -1895,9 +1878,6 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         let cc = ctx.compiled_code().unwrap();
         code_bytes += cc.code_info().total_size as usize;
         num_fns += 1;
-        if needs_runtime.is_none() && !for_windows(module) {
-            needs_runtime = runtime_call(module, &ctx.func, cc).map(|s| CompileError { pos, msg: format!("`{}` needs `{s}` of the runtime, which is not there for Linux yet (print, format, alloc, free, Vec, clock, args and comparing texts need it)", info.name) });
-        }
         if info.is_written() {
             has_code.insert(info.idx, codes.len());
         } else {
@@ -1967,7 +1947,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         codes.push(Code::of(id, cc, module.isa()));
         module.clear_context(&mut ctx);
     }
-    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug, needs_runtime, unused })
+    Ok(Lowered { main_id, main_returns_i64, stats: Stats { code_bytes, num_fns }, codes, debug, unused })
 }
 
 // ---------------------------------------------------------------- statics (global variables)

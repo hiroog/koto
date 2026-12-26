@@ -1,9 +1,10 @@
 // The arguments of the program: what `args()` returns. Included by koto_rt.rs.
 //
-// They are taken from the command line of the process, by the rules of the C runtime. (Its
-// `argv` is no help: it is in the system's code page, not UTF-8, and in a JIT run it
-// belongs to the compiler.)
+// On Windows they are taken from the command line of the process, by the rules of the C runtime.
+// (Its `argv` is no help: it is in the system's code page, not UTF-8, and in a JIT run it
+// belongs to the compiler.) For Linux see `read_args` in linux.rs.
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCommandLineW() -> *const u16;
@@ -22,12 +23,7 @@ pub extern "C" fn koto_args() -> *const [usize; 2] {
     if made != 0 {
         return made as *const [usize; 2];
     }
-    let line = unsafe {
-        let line = GetCommandLineW();
-        let n = (0..).take_while(|&k| *line.add(k) != 0).count();
-        core::slice::from_raw_parts(line, n)
-    };
-    let made = split(line, ARGS_SKIP.load(Ordering::Relaxed)) as usize;
+    let made = read_args(ARGS_SKIP.load(Ordering::Relaxed)) as usize;
     match ARGS.compare_exchange(0, made, Ordering::Release, Ordering::Acquire) {
         Ok(_) => made as *const [usize; 2],
         Err(first) => {
@@ -38,6 +34,17 @@ pub extern "C" fn koto_args() -> *const [usize; 2] {
 }
 
 // One block of memory: the slice of all arguments, those of each argument, their text.
+#[cfg(windows)]
+fn read_args(skip: usize) -> *mut [usize; 2] {
+    let line = unsafe {
+        let line = GetCommandLineW();
+        let n = (0..).take_while(|&k| *line.add(k) != 0).count();
+        core::slice::from_raw_parts(line, n)
+    };
+    split(line, skip)
+}
+
+#[cfg(windows)]
 fn split(line: &[u16], skip: usize) -> *mut [usize; 2] {
     let is = |k: usize, c: u8| line.get(k) == Some(&(c as u16));
     let space = |k: usize| is(k, b' ') || is(k, b'\t');

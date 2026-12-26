@@ -80,6 +80,7 @@ pub unsafe extern "C" fn koto_append_format_nested(list: *mut [usize; 3], desc: 
     unsafe { append_nested(list, desc, args, koto_alloc, koto_free) };
 }
 
+#[cfg(windows)] // with the rest of --debug: see bounds.rs
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn koto_debug_append_format_nested(list: *mut [usize; 3], desc: *const u8, args: *const u64) {
     unsafe { append_nested(list, desc, args, koto_debug_alloc, koto_debug_free) };

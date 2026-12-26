@@ -1,8 +1,8 @@
 // The compiler: from a koto program to a Windows executable, in koto. It is used like `koto build`:
 //   koto self\koto.k -- build examples\ffi.k -o ffi.exe --time
 // and gives the same executable, or the same error (tests/link.rs). `koto run` and `koto bind` are only in the compiler in Rust yet.
-// With --target=linux it writes an object file for Linux. The compiler itself runs only on Windows, as it needs the runtime:
-// linking for Linux (src/link_linux.rs) is not here. It needs koto_clif.dll, see clif.k.
+// With --target=linux it writes an object file for Linux. The compiler itself runs only on Windows, as it uses
+// functions of Windows (process.k): linking for Linux (src/link_linux.rs) is not here. It needs koto_clif.dll, see clif.k.
 use "lexer.k";
 use "ast.k";
 use "lists.k";
@@ -21,7 +21,7 @@ usage:
   koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
         write a Windows executable (--gui: Windows subsystem, no console window)
   koto build <file.k> --target=linux [-o out.o] [--time] [--opt=..] [--verify]
-        write an object file for Linux (x86-64, ELF); the runtime (print, alloc, ..) is not there for it yet
+        write an object file for Linux (x86-64, ELF); `koto build` on Linux makes executables
   --debug: check every index of an array or an alloc block, and stop at the first bad one
 """;
 
@@ -75,7 +75,7 @@ fn main() -> i64 {
         "linux" => t.linux = true,
         _ => { complain(&a, "unknown target `{}`: there are `windows` and `linux`", target); return 2; }
     }
-    if t.linux && t.debug { complain(&a, "for Linux, there is only `koto build`, without --debug: the runtime is not there for it yet"); return 2; }
+    if t.linux && t.debug { complain(&a, "for Linux, there is only `koto build`, without --debug"); return 2; }
     t.path = words[1];
     t.to = if let Some(x) = out { x } else { beside_it(&a, t.path, if t.linux { "o" } else { "exe" }) };
     build(&a, t)

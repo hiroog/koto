@@ -25,12 +25,11 @@ pub mod rt {
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-// The compiler itself also runs on Linux: `koto build` for Linux. All else needs the runtime or Windows.
+// The compiler itself also runs on Linux: `koto build` for Linux. All else is only there on Windows.
 #[cfg(not(windows))]
 const USAGE: &str = "usage:
   koto build <file.k> [-o out] [--time] [--opt=none|speed] [--clif] [--asm] [--verify]
-        write an executable for Linux (x86-64), linked with `cc`; with `-o out.o` an object file
-        the runtime (print, format, alloc, Vec, clock, args) is not there for Linux yet";
+        write an executable for Linux (x86-64), linked with `cc`; with `-o out.o` an object file";
 #[cfg(windows)]
 const USAGE: &str = "usage:
   koto [run] <file.k> [--time] [--opt=none|speed] [--debug] [--clif] [--asm] [--verify] [-- arguments..]
@@ -38,7 +37,7 @@ const USAGE: &str = "usage:
   koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
         write a Windows executable (--gui: Windows subsystem, no console window)
   koto build <file.k> --target=linux [-o out.o] [--time] [--opt=..] [--verify]
-        write an object file for Linux (x86-64, ELF); the runtime (print, alloc, ..) is not there for it yet
+        write an object file for Linux (x86-64, ELF); `koto build` on Linux makes executables
   koto bind <file.k>
         write the declarations that a line like  use \"decls.k\" from \"windows.h\";  in file.k asks for:
         those of the C functions, types and constants that file.k uses
@@ -54,8 +53,13 @@ fn beside(program: &str, file: &str) -> PathBuf {
 // the file that `koto bind` is about to write.
 fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
     // a file is the same file however its path is written
-    let key = |p: &Path| std::path::absolute(p).unwrap_or(p.into()).to_string_lossy().into_owned();
-    let key = |p: &Path| if cfg!(windows) { key(p).to_lowercase() } else { key(p) };
+    let key = |p: &Path| {
+        if cfg!(windows) {
+            return std::path::absolute(p).unwrap_or(p.into()).to_string_lossy().to_lowercase();
+        }
+        // (`absolute` leaves `a/../b` as it is on Linux, where `a` may be a link)
+        std::fs::canonicalize(p).unwrap_or(p.into()).to_string_lossy().into_owned()
+    };
     let mut seen = vec![(key(Path::new(&prog.files[0].path)), 0)];
     if binding {
         seen.extend(prog.uses.iter().filter(|u| !u.headers.is_empty()).map(|u| (key(&beside(&prog.files[0].path, &u.path)), names::NOT_READ)));
@@ -125,46 +129,27 @@ fn write_for_windows(path: &str, out: Option<PathBuf>, obj: codegen::Object, lin
     }
 }
 
-// An object file if `out` says so (`a.o`), and always on Windows, where nothing can link it. Otherwise an executable. The
-// outer error is one in the program, the inner one is not.
-fn write_for_linux(path: &str, out: Option<PathBuf>, obj: codegen::Object, times: Option<[Instant; 3]>) -> Result<Result<(), String>, lexer::CompileError> {
+// An object file if `out` says so (`a.o`), and always on Windows, where nothing can link it. Otherwise an executable.
+fn write_for_linux(path: &str, out: Option<PathBuf>, obj: codegen::Object, times: Option<[Instant; 3]>) -> Result<(), String> {
     let start = Instant::now();
     let to = out.unwrap_or_else(|| {
         let named = Path::new(path).extension().is_some();
         // (`prog` without an extension must not write over itself)
         PathBuf::from(path).with_extension(if cfg!(windows) { "o" } else if named { "" } else { "out" })
     });
-    let write = |p: &Path| std::fs::write(p, &obj.bytes).map_err(|e| format!("cannot write {}: {e}", p.display()));
-    let done = if cfg!(windows) || to.extension().is_some_and(|e| e == "o") {
-        write(&to)
-    } else if let Some(e) = obj.needs_runtime {
-        return Err(e);
+    if cfg!(windows) || to.extension().is_some_and(|e| e == "o") {
+        std::fs::write(&to, &obj.bytes).map_err(|e| format!("cannot write {}: {e}", to.display()))?;
     } else {
-        link_for_linux(&to, &obj.libs, write)
-    };
-    if let (Ok(()), Some([t0, t1, t2])) = (&done, times) {
+        #[cfg(not(windows))]
+        link_linux::link(&obj.bytes, &to, &obj.libs)?;
+    }
+    if let Some([t0, t1, t2]) = times {
         eprintln!(
             "[koto build] {} fns, {} bytes machine code, {} {} bytes | parse {:.3} ms, codegen {:.3} ms, write and link {:.3} ms | total {:.3} ms",
             obj.stats.num_fns, obj.stats.code_bytes, to.display(), std::fs::metadata(&to).map_or(0, |m| m.len()), ms(t1 - t0), ms(t2 - t1), ms(start.elapsed()), ms(t0.elapsed())
         );
     }
-    Ok(done)
-}
-
-#[cfg(windows)]
-fn link_for_linux(_: &Path, _: &[String], _: impl Fn(&Path) -> Result<(), String>) -> Result<(), String> {
-    unreachable!("only the object file is written on Windows")
-}
-
-#[cfg(not(windows))]
-fn link_for_linux(exe: &Path, libs: &[String], write: impl Fn(&Path) -> Result<(), String>) -> Result<(), String> {
-    // beside the executable
-    let mut name = exe.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.o", std::process::id()));
-    let obj = exe.with_file_name(name);
-    let done = write(&obj).and_then(|_| link_linux::link(&obj, exe, libs));
-    let _ = std::fs::remove_file(&obj);
-    done
+    Ok(())
 }
 
 fn main() {
@@ -206,7 +191,7 @@ fn main() {
     };
     let linux = target == codegen::Target::Linux;
     if linux && (cmd != "build" || flag("--debug")) {
-        eprintln!("for Linux, there is only `koto build`, without --debug: the runtime is not there for it yet");
+        eprintln!("for Linux, there is only `koto build`, without --debug");
         std::process::exit(2);
     }
     let opts = codegen::Options {
@@ -258,7 +243,7 @@ fn main() {
         let obj = codegen::compile_object(&prog, &opts).unwrap_or_else(|e| fail(e));
         let t2 = Instant::now();
         if linux {
-            if let Err(e) = write_for_linux(path, out, obj, time.then_some([t0, t1, t2])).unwrap_or_else(|e| fail(e)) {
+            if let Err(e) = write_for_linux(path, out, obj, time.then_some([t0, t1, t2])) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
