@@ -87,9 +87,10 @@ fn build(a: *Arena, t: Todo) -> i64 {
         Ok(text) => text,
         Err(why) => { complain(a, "cannot read {}: {}", t.path, why); return 2; }
     };
+    let target = if t.linux { Target::Linux } else { Target::Windows };
     let start = clock();
     let mut p = Program { .. };
-    if let Err(e) = read_program(a, t.path, text, &p) { report(a, p, e, ""); return 1; }
+    if let Err(e) = read_program(a, t.path, text, target, &p) { report(a, p, e, ""); return 1; }
     let read = clock();
 
     let mut c = Check { a: a, p: &p, linux: t.linux, debug: t.debug, b: cl_open(t.linux, t.speed, t.s.verify), .. };
@@ -99,7 +100,7 @@ fn build(a: *Arena, t: Todo) -> i64 {
     if let Err(e) = check(&c) {
         // a name that is not there may only be missing from what `koto bind` wrote
         let mut bound = false;
-        for u in p.uses { if u.headers.len > 0 { bound = true; } }
+        for u in p.uses { if is_for(u, target) && u.headers.len > 0 { bound = true; } }
         report(a, p, e, if bound && after(e.why, "unknown ") != None { format(room, a, " (if a C header declares it, run `koto bind {}`)", t.path) } else { "" });
         return 1;
     }

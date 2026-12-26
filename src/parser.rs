@@ -122,7 +122,9 @@ impl Parser {
                 Tok::Ident(w) if w == "type" => p.types.push(self.type_def()?),
                 Tok::Ident(w) if w == "use" => {
                     let u = self.use_def()?;
-                    if let Some(name) = u.alias.as_ref().filter(|_| p.uses.iter().any(|x| x.alias == u.alias)) {
+                    // (one for each target can have the same name)
+                    let both = |x: &UseDef| x.target.is_none() || u.target.is_none() || x.target == u.target;
+                    if let Some(name) = u.alias.as_ref().filter(|_| p.uses.iter().any(|x| x.alias == u.alias && both(x))) {
                         return err(u.pos, format!("two files are called `{name}` here"));
                     }
                     p.uses.push(u);
@@ -248,7 +250,7 @@ impl Parser {
         Ok(TypeDef { name, ty, pos })
     }
 
-    // `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`
+    // `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`, and then with `for linux`
     fn use_def(&mut self) -> R<UseDef> {
         let pos = self.pos();
         self.bump();
@@ -270,8 +272,13 @@ impl Parser {
                 headers.push(self.file_name()?);
             }
         }
+        let mut target = None;
+        if self.eat(&Tok::For) {
+            let at = self.pos();
+            target = Some(Target::named(&self.ident()?).or_else(|e| err(at, e))?);
+        }
         self.expect(Tok::Semi)?;
-        Ok(UseDef { path, alias, headers, pos })
+        Ok(UseDef { path, alias, headers, target, pos })
     }
 
     fn file_name(&mut self) -> R<String> {

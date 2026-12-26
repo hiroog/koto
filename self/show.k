@@ -187,7 +187,8 @@ fn tree(o: Out, e: *Expr) {
 fn source_of(o: Out, f: SourceFile) { o.append("SourceFile("); text(o, f.path); o.format(", {}, {})", f.before, f.lines); }
 fn link_of(o: Out, l: Link) { o.format("Link({}, ", l.file); option(o, l.alias, text); o.push(')'); }
 fn links_of(o: Out, all: [Link]) { list(o, all, link_of); }
-fn use_of(o: Out, u: UseDef) { o.append("UseDef("); text(o, u.path); sep(o); option(o, u.alias, text); sep(o); texts(o, u.headers); end(o, u.pos); }
+fn target_name(o: Out, t: Target) { o.format("{}", t); }
+fn use_of(o: Out, u: UseDef) { o.append("UseDef("); text(o, u.path); sep(o); option(o, u.alias, text); sep(o); texts(o, u.headers); sep(o); option(o, u.target, target_name); end(o, u.pos); }
 fn type_of(o: Out, t: TypeDef) { o.append("TypeDef("); text(o, t.name); sep(o); ty_of(o, t.ty); end(o, t.pos); }
 fn const_of(o: Out, c: ConstDef) { o.append("ConstDef("); text(o, c.name); sep(o); option(o, c.ty, ty_of); sep(o); tree(o, c.value); end(o, c.pos); }
 fn static_of(o: Out, s: StaticDef) {

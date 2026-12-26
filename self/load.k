@@ -11,7 +11,7 @@ extern "kernel32" fn GetFullPathNameW(path: *u16, room: u32, full: *u16, name: *
 extern "kernel32" fn CompareStringOrdinal(a: *u16, a_len: i32, b: *u16, b_len: i32, ignore_case: i32) -> i32;
 
 struct Seen { full: [u16], file: u32 }
-struct Loader { a: *Arena, all: *Program, seen: [Seen] }
+struct Loader { a: *Arena, all: *Program, target: Target, seen: [Seen] }
 
 fn is_slash(c: u8) -> bool { c == '/' || c == '\\' }
 
@@ -115,9 +115,12 @@ fn read_tree(a: *Arena, text: [u8], file: u32) -> Result<Program, Fault> {
     parse(a, tokens[..])
 }
 
+fn is_for(u: UseDef, target: Target) -> bool { u.target == None || u.target == Some(target) }
+
 fn load(l: *Loader, uses: [UseDef], user: i64) -> Result<(), Fault> {
     let a = l.a;
     for u in uses {
+        if !is_for(u, l.target) { continue; }
         let path = beside(a, l.all.files[user].path, u.path);
         let full = full_path(a, path);
         let n = l.all.files.len as u32;
@@ -146,19 +149,20 @@ fn load(l: *Loader, uses: [UseDef], user: i64) -> Result<(), Fault> {
 }
 
 // Read the files that the program uses, and those that they use, each once. What they hold comes
-// first, so that a name defined twice is reported in the program. `binding`: without the file
-// that `koto bind` is about to write. (`p` has its own file already: `add_file`. After an error it
+// first, so that a name defined twice is reported in the program. A `use .. for` another target is
+// not looked at, and neither is its file. `binding`: without the file that `koto bind` is about to
+// write. (`p` has its own file already: `add_file`. After an error it
 // has all files that were read.)
-fn load_uses(a: *Arena, p: *Program, binding: bool) -> Result<(), Fault> {
+fn load_uses(a: *Arena, p: *Program, target: Target, binding: bool) -> Result<(), Fault> {
     let mut own = p[0];
     p[0] = Program { files: own.files, .. };
     add(a, &p.links, none());
     let program = own.files[0].path;
-    let mut l = Loader { a: a, all: p, .. };
+    let mut l = Loader { a: a, all: p, target: target, .. };
     add(a, &l.seen, Seen { full: full_path(a, program), file: 0 });
     if binding {
         for u in own.uses {
-            if u.headers.len > 0 { add(a, &l.seen, Seen { full: full_path(a, beside(a, program, u.path)), file: NOT_READ }); }
+            if is_for(u, target) && u.headers.len > 0 { add(a, &l.seen, Seen { full: full_path(a, beside(a, program, u.path)), file: NOT_READ }); }
         }
     }
     let done = load(&l, own.uses, 0);
@@ -169,10 +173,10 @@ fn load_uses(a: *Arena, p: *Program, binding: bool) -> Result<(), Fault> {
 }
 
 // a program with all its files
-fn read_program(a: *Arena, path: [u8], text: [u8], p: *Program) -> Result<(), Fault> {
+fn read_program(a: *Arena, path: [u8], text: [u8], target: Target, p: *Program) -> Result<(), Fault> {
     add_file(a, p, path, text);
     let files = p.files;
     p[0] = read_tree(a, text, 0)?;
     p.files = files;
-    load_uses(a, p, false)
+    load_uses(a, p, target, false)
 }

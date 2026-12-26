@@ -37,7 +37,7 @@ fn main() -> i64 {
             let mut c = Check { a: &a, p: &p, log: &out, b: cl_open(false, true, false), .. };
             defer cl_close(c.b);
             if rounds > 0 { c.log = null; }
-            let mut done = read_program(&a, path, text, &p);
+            let mut done = read_program(&a, path, text, Target::Windows, &p);
             let start = clock();
             if let Ok(_) = done {
                 c.t = new_types(&a);

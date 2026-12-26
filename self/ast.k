@@ -44,7 +44,8 @@ struct FieldPattern { name: [u8], pat: Pattern, pos: Pos }
 struct VariantPat { ty: [u8], name: [u8], form: Form, fields: [FieldPattern], rest: bool }
 
 struct TypeDef { name: [u8], ty: *Type, pos: Pos }
-struct UseDef { path: [u8], alias: Option<[u8]>, headers: [[u8]], pos: Pos }                    // use "path" as alias from "a.h", ..;
+enum Target { Windows, Linux }                  // what the code is for
+struct UseDef { path: [u8], alias: Option<[u8]>, headers: [[u8]], target: Option<Target>, pos: Pos }        // use "path" as alias from "a.h", .. for linux;
 struct Param { name: [u8], mutable: bool, ty: *Type }
 
 // c_abi: `extern fn name(..) { .. }`

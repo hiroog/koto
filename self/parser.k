@@ -140,7 +140,11 @@ fn program(p: *Parser) -> Result<Program, Fault> {
             Tok::Ident("use") => {
                 let u = use_def(p)?;
                 if let Some(name) = u.alias {
-                    for x in all.uses { if x.alias == u.alias { return stop(p, u.pos, "two files are called `{}` here", name); } }
+                    for x in all.uses {
+                        // (one for each target can have the same name)
+                        let both = x.target == None || u.target == None || x.target == u.target;
+                        if x.alias == u.alias && both { return stop(p, u.pos, "two files are called `{}` here", name); }
+                    }
                 }
                 add(p.a, &all.uses, u);
             }
@@ -265,7 +269,7 @@ fn type_def(p: *Parser) -> Result<TypeDef, Fault> {
     Ok(TypeDef { name: name, ty: t, pos: pos })
 }
 
-// `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`
+// `use "file.k";`, `use "file.k" as name;`, both also with `from "a.h", "b.h"`, and then with `for linux`
 fn use_def(p: *Parser) -> Result<UseDef, Fault> {
     let mut u = UseDef { pos: here(p), .. };
     bump(p);
@@ -283,8 +287,19 @@ fn use_def(p: *Parser) -> Result<UseDef, Fault> {
             if !at(p, Tok::Comma) { break; }
         }
     }
+    if eat(p, Tok::For) {
+        let pos = here(p);
+        let name = ident(p)?;
+        u.target = target_named(name);
+        if u.target == None { return stop(p, pos, "unknown target `{}`: there are `windows` and `linux`", name); }
+    }
     expect(p, Tok::Semi)?;
     Ok(u)
+}
+
+// as it is written in a `use` and after `--target=`
+fn target_named(name: [u8]) -> Option<Target> {
+    match name { "windows" => Some(Target::Windows), "linux" => Some(Target::Linux), _ => None }
 }
 
 // BUILTIN in src/bind_names.rs

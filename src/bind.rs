@@ -6,7 +6,7 @@
 // reads the result; bind_names.rs finds the names: the types, functions and constants that
 // the program uses and does not declare. Structs that are only pointed to are written as
 // `struct X;`, and methods of COM interfaces that the program does not name as empty slots.
-use crate::ast::Program;
+use crate::ast::{Program, Target};
 use crate::bind_libs::Libs;
 use crate::bind_names::Names;
 use crate::cparse::{CFn, CTy, Val, C, T};
@@ -17,8 +17,8 @@ use std::path::Path;
 
 pub fn run(path: &str, prog: &mut Program) -> Result<(), CompileError> {
     let start = std::time::Instant::now();
-    crate::load_uses(prog, true)?;
-    let mut from = prog.uses.iter().filter(|u| !u.headers.is_empty());
+    crate::load_uses(prog, Target::Windows, true)?;
+    let mut from = prog.uses.iter().filter(|u| u.is_for(Target::Windows) && !u.headers.is_empty());
     let Some(u) = from.next() else {
         return err(Pos { line: 1, col: 1, file: 0 }, "nothing to bind: write `use \"decls.k\" from \"windows.h\";` with the C headers");
     };

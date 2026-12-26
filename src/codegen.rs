@@ -1271,11 +1271,7 @@ mod rt_sizes {
 
 // The system that the code is for. The language is the same on both; what C functions get and
 // give back is not, and neither are the object file and what `main` starts with.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Target {
-    Windows, // Win64, COFF
-    Linux,   // x86-64: System V, ELF
-}
+pub use crate::ast::Target;
 
 fn for_windows(module: &dyn Module) -> bool {
     module.target_config().default_call_conv == CallConv::WindowsFastcall

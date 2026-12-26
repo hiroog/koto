@@ -56,7 +56,7 @@ fn object(path: &str, way: &Way) -> Result<Vec<u8>, String> {
         let files = std::mem::take(&mut prog.files);
         prog = p;
         prog.files = files;
-        load_uses(&mut prog, false)?;
+        load_uses(&mut prog, target, false)?;
         codegen::compile_object(&prog, &codegen::Options { target, opt_speed: way.speed, verify: false, print_clif: false, print_asm: false, debug: way.debug })
     });
     trace::GO_ON.set(false);

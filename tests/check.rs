@@ -26,7 +26,7 @@ fn typed(path: &str) -> String {
         let files = std::mem::take(&mut prog.files);
         prog = p;
         prog.files = files;
-        load_uses(&mut prog, false)?;
+        load_uses(&mut prog, codegen::Target::Windows, false)?;
         let opts = codegen::Options { target: codegen::Target::Windows, opt_speed: false, verify: false, print_clif: false, print_asm: false, debug: false };
         codegen::compile_object(&prog, &opts).map(|_| ())
     });

@@ -127,14 +127,40 @@ pub struct SourceFile {
     pub lines: u32,
 }
 
+// what the code is for
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Target {
+    Windows, // Win64, COFF
+    Linux,   // x86-64: System V, ELF
+}
+
+impl Target {
+    // as it is written in a `use` and after `--target=`
+    pub fn named(name: &str) -> Result<Target, String> {
+        match name {
+            "windows" => Ok(Target::Windows),
+            "linux" => Ok(Target::Linux),
+            _ => Err(format!("unknown target `{name}`: there are `windows` and `linux`")),
+        }
+    }
+}
+
 // `use "file.k";`: what is in a file next to this one. `from "a.h", ..`: `koto bind`
 // writes that file, from these C headers. `as name`: what is in it is called `name::..`.
+// `for linux`: only when the code is for Linux; otherwise it is as if the line were not there.
 #[derive(Debug)]
 pub struct UseDef {
     pub path: String,
     pub alias: Option<String>,
     pub headers: Vec<String>,
+    pub target: Option<Target>, // None: for all
     pub pos: Pos,
+}
+
+impl UseDef {
+    pub fn is_for(&self, target: Target) -> bool {
+        self.target.is_none_or(|t| t == target)
+    }
 }
 
 #[derive(Debug, Clone)]

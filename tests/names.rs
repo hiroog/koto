@@ -17,7 +17,7 @@ fn root() -> &'static Path {
 }
 
 // what self/resolve.k prints for the program at `path`
-fn resolved(path: &str, binding: bool) -> String {
+fn resolved(path: &str, target: codegen::Target, binding: bool) -> String {
     let src = std::fs::read_to_string(path).unwrap();
     let mut prog = ast::Program::default();
     prog.add_file(path.to_string(), &src);
@@ -25,7 +25,7 @@ fn resolved(path: &str, binding: bool) -> String {
         let files = std::mem::take(&mut prog.files);
         prog = p;
         prog.files = files;
-        load_uses(&mut prog, binding)
+        load_uses(&mut prog, target, binding)
     });
     match done {
         Ok(()) => shown::short(&format!("{prog:?}")),
@@ -61,7 +61,14 @@ fn exe(test: &str, flags: &[&str]) -> PathBuf {
 }
 
 // runs self/resolve.k (`c`) for all these programs; gives what the compiler says for each
-fn compare(mut c: Command, paths: &[String], binding: bool) -> Vec<String> {
+fn compare(c: Command, paths: &[String], binding: bool) -> Vec<String> {
+    compare_for(codegen::Target::Windows, c, paths, binding)
+}
+
+fn compare_for(target: codegen::Target, mut c: Command, paths: &[String], binding: bool) -> Vec<String> {
+    if target == codegen::Target::Linux {
+        c.arg("--target=linux");
+    }
     if binding {
         c.arg("--bind");
     }
@@ -74,7 +81,7 @@ fn compare(mut c: Command, paths: &[String], binding: bool) -> Vec<String> {
     let mut all = Vec::new();
     for (path, got) in paths.iter().zip(got) {
         let got = got.strip_prefix(&format!("{path}\n")).unwrap();
-        let want = same_reasons(&clean(&resolved(path, binding)));
+        let want = same_reasons(&clean(&resolved(path, target, binding)));
         if got != want {
             let at = got.bytes().zip(want.bytes()).take_while(|(g, w)| g == w).count();
             let part = |s: &str| String::from_utf8_lossy(&s.as_bytes()[at.saturating_sub(200).min(s.len())..(at + 200).min(s.len())]).into_owned();
@@ -315,6 +322,31 @@ fn edges_and_errors() {
     for what in MESSAGES.iter().chain(&["cannot read", "(`koto bind ", "cannot contain NULs", "valid UTF-8", "`main` belongs in the program", "bad_word.k:2:11 ", "bad_tree.k:2:8 "]) {
         assert!(said.iter().any(|s| s.starts_with("error ") && s.contains(what)), "nothing gives {what}");
     }
+}
+
+// `use .. for`: the files of another target are not read, and what is in them is not there.
+#[test]
+fn files_for_a_target() {
+    let d = directory("names_targets");
+    write(&d, "w.k", "const N = 1; fn only_w() {} fn name() {}");
+    write(&d, "l.k", "use \"w.k\" for windows; const N = 2; fn only_l() {} fn name() {}");
+    write(&d, "both.k", "use \"w.k\" as os for windows; use \"l.k\" as os for linux; fn name() { os::name(); os::N; }");
+    write(&d, "bad.k", "const = 1;");
+    let programs = [
+        "use \"w.k\" for windows; use \"l.k\" for linux; fn main() { name(); N; }", "use \"both.k\"; fn main() { name(); }", "use \"w.k\" as os for windows; use \"l.k\" as os for linux; const N = 3; fn main() { os::name(); os::N; N; }",
+        "use \"w.k\" as os for windows; use \"l.k\" as os for linux; fn main() { os::only_w(); }", "use \"w.k\" as os for windows; use \"l.k\" as os for linux; fn main() { os::only_l(); }", "use \"w.k\" as os for windows; fn os() {}", "use \"w.k\" for windows; fn main() { only_w(); }",
+        "use \"nothing.k\" for linux; fn main() {}", "use \"nothing.k\" for windows; fn main() {}", "use \"bad.k\" for linux; fn main() {}", "use \"bad.k\" for windows; fn main() {}",
+        "use \"w.k\" for linux; use \"w.k\" as w; fn main() { w::N; N; }", "use \"nothing.k\" from \"a.h\" for windows; use \"nothing.k\" from \"b.h\" for linux; fn main() { f(); }",
+    ];
+    let paths: Vec<String> = (0..programs.len()).map(|k| d.join(format!("p{k}.k")).to_str().unwrap().to_string()).collect();
+    paths.iter().zip(programs).for_each(|(path, src)| std::fs::write(path, src).unwrap());
+    let exe = exe("names_targets", &["--debug", "--verify"]);
+    let good = [codegen::Target::Windows, codegen::Target::Linux].map(|target| {
+        let said = compare_for(target, Command::new(&exe), &paths, false);
+        compare_for(target, Command::new(&exe), &paths, true);
+        said.iter().enumerate().filter(|s| s.1.starts_with("Program(")).map(|s| s.0).collect::<Vec<_>>()
+    });
+    assert_eq!(good, [vec![0, 1, 2, 3, 6, 7, 9], vec![0, 1, 2, 4, 5, 6, 8, 10, 11]]);
 }
 
 // Types that lead to themselves, next to one that has no name. (Code generation has an error for them.)

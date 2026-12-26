@@ -33,7 +33,7 @@ cargo test --release                                           # tests\run.rs(JI
 - 型: `i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`、`struct`、`enum`(v0.19)、`Option<T>`(v0.24)、`Result<T, E>`(v0.25)、型を引数に取る `struct S<T>` と `fn f<T>`(v0.27)、ポインタ `*T`、固定長配列 `[T; N]`、スライス `[T]`(先頭のアドレスと長さ。v0.16)、長さの変わる配列 `Vec<T>`(v0.21)、関数ポインタ `fn(..) -> T`、別名 `type A = T;`(v0.18)
 - 関数、`let` / `let mut`、`let .. else`(v0.24)、`if let` / `while let` と `x?`(v0.25)、条件に並べる `let` と `&&`(v0.48)、`if` と `match`(式として使える。`match` は v0.19)、`while`、`loop`、`for i in a..b`、`for x in s`(スライスと配列の要素。v0.17)、`break`、`continue`、`return`、末尾式
 - 暗黙の型変換なし(例外は `*T` から `*void` だけ)。`as` で明示。リテラルは文脈から型が決まり、`1.0f32` のように接尾辞でも指定できる。型を書かない `let mut n = 0;` や `let mut b = Some(0);` は、後の使われ方から決まる(v0.41、v0.42)
-- 別のファイルは `use "a.k";`(v0.23)。`use "a.k" as a;` なら `a::名前`(v0.36)
+- 別のファイルは `use "a.k";`(v0.23)。`use "a.k" as a;` なら `a::名前`(v0.36)。`use "a.k" for linux;` なら Linux 向けのときだけ読む(v0.56)
 - 組み込み関数: `print format sqrt abs floor min max clock args alloc::<T>(n) free(p) size_of::<T>()`
 
 ### C 関数の呼び出し(v0.4)
@@ -2862,6 +2862,29 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | `main` から届かない関数 | 検査だけ。機械語も、それだけが使う文字列も作らない(v0.35) |
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
+
+### ターゲットごとのファイル `use .. for linux`(v0.56)
+OS ごとに違う所は、同じ名前の関数を持つファイルに分けて、どれをどのターゲットで使うかをソースに書く。
+```
+use "file_windows.k" for windows;
+use "file_linux.k" for linux;                   // Windows 向けのときは、この行がないのと同じ
+use "os_linux.k" as os for linux;               // `as` と `from` の後ろ、`;` の前に書く
+```
+
+| 決めたこと | | 理由 |
+|---|---|---|
+| 書けるもの | `windows` と `linux`。`--target=` と同じ名前で、大文字と小文字は区別する。1行に1つ | どちらでも使うなら `for` を書かない |
+| ほかの名前 | いつもエラー(`unknown target `mac`: there are `windows` and `linux``)。その行がどのターゲットでも使われなくても | 書き間違いが、黙って読まれないファイルにならないように |
+| 対象外のファイル | 開かない。なくても、中に誤りがあってもよい。その名前も「ない」 | 相手の OS の宣言や型に、こちらで困らない |
+| 何のターゲットか | コードを作る相手で、コンパイラの動いている OS ではない。`--target=linux` なら Windows の上でも `linux`。`koto run` と `koto bind` は `windows` | 同じソースと `--target` からは、どこで作っても同じ `.o` ができる |
+| 同じ `as` の名前 | ターゲットが違えば2回書ける。`for` のない行とは重なるのでエラー | `os::read(..)` と書く側は1通りで済む |
+
+- 名前や型が両方のファイルでそろっているかは、そのターゲット向けに作るまで分からない。`koto build a.k --target=linux` は Windows の上でもできるので、それで確かめる
+- 対象でないファイルの中の誤りも、同じく作るまで分からない
+- **採らなかったもの**: `file.k` の隣の `file_linux.k` を自動で読む方法。書く量は減るが、どのファイルが使われるかがソースを見ても分からない。関数の中で分ける `if` のような書き方もない(分けたい所を関数にする)
+- `for` は前からの予約語なので、前からのプログラムの意味は変わらない
+
+**確かめたこと**: Rust 版と koto 版(`self/`)は、`tests/parser.rs` と `tests/names.rs` で同じ木か同じ誤り。v0.55 のソースの、`main` のある 52 本 × 5通り(exe が既定、`--debug`、`--opt=none`、Linux の `.o` が既定、`--opt=none`)は、リンクした時刻のほかは v0.55 と1バイトも違わない。
 
 ### Linux(v0.50〜v0.55)
 Linux(x86-64)でも、ランタイム(`print`、`format`、`alloc`、`Vec`、`clock`、`args`、文字列の比較)を含めて使える(v0.55)。

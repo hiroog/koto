@@ -337,6 +337,11 @@ fn errors() {
     let with = |field: &str, value: &str| build("two_files", &format!("use \"two_floats.k\" as other; struct P {{ {field} }} extern fn f(p: P); fn main() {{ other::g(); f(P {{ {value} }}); }}"), &[]).1;
     says(with("x: i32, y: i32", "x: 1, y: 2"), 1, "C would get different values from these");
     assert!(with("all: [f32; 2]", "all: [1.0, 2.0]").status.success());
+    // the file for Windows is not even there
+    let two = |code: &str| build("targets", code, &[]).1;
+    assert!(two("use \"not_there.k\" for windows; use \"two_floats.k\" as x for linux; fn main() { x::g(); }").status.success());
+    says(two("use \"not_there.k\" for linux; fn main() { }"), 1, "cannot read ");
+    says(two("use \"a.k\" for mac; fn main() { }"), 1, "targets.k:1:15: error: unknown target `mac`: there are `windows` and `linux`");
     says(build("debug", "fn main() { }", &["--debug"]).1, 2, "for Linux, there is only `koto build`, without --debug\n");
     says(build("other", "fn main() { }", &["--target=lin"]).1, 2, "unknown target `lin`");
 }

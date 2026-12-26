@@ -49,9 +49,10 @@ fn beside(program: &str, file: &str) -> PathBuf {
 }
 
 // Read the files that the program uses, and those that they use, each once. What they hold
-// comes first, so that a name defined twice is reported in the program. `binding`: without
-// the file that `koto bind` is about to write.
-fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::CompileError> {
+// comes first, so that a name defined twice is reported in the program. A `use .. for` another
+// target is not looked at, and neither is its file. `binding`: without the file that `koto bind`
+// is about to write.
+fn load_uses(prog: &mut ast::Program, target: codegen::Target, binding: bool) -> Result<(), lexer::CompileError> {
     // a file is the same file however its path is written
     let key = |p: &Path| {
         if cfg!(windows) {
@@ -62,11 +63,11 @@ fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::Compil
     };
     let mut seen = vec![(key(Path::new(&prog.files[0].path)), 0)];
     if binding {
-        seen.extend(prog.uses.iter().filter(|u| !u.headers.is_empty()).map(|u| (key(&beside(&prog.files[0].path, &u.path)), names::NOT_READ)));
+        seen.extend(prog.uses.iter().filter(|u| u.is_for(target) && !u.headers.is_empty()).map(|u| (key(&beside(&prog.files[0].path, &u.path)), names::NOT_READ)));
     }
 
-    fn load(uses: &[ast::UseDef], user: usize, all: &mut ast::Program, seen: &mut Vec<(String, u32)>, key: &dyn Fn(&Path) -> String) -> Result<(), lexer::CompileError> {
-        for u in uses {
+    fn load(uses: &[ast::UseDef], target: codegen::Target, user: usize, all: &mut ast::Program, seen: &mut Vec<(String, u32)>, key: &dyn Fn(&Path) -> String) -> Result<(), lexer::CompileError> {
+        for u in uses.iter().filter(|u| u.is_for(target)) {
             let file = beside(&all.files[user].path, &u.path);
             let known = seen.iter().find(|s| s.0 == key(&file)).map(|s| s.1);
             all.links[user].push(names::Link { file: known.unwrap_or(all.files.len() as u32), alias: u.alias.clone() });
@@ -85,13 +86,13 @@ fn load_uses(prog: &mut ast::Program, binding: bool) -> Result<(), lexer::Compil
             if let Some(f) = p.fns.iter().find(|f| f.name == "main") {
                 return lexer::err(f.pos, "`main` belongs in the program, not in a file that it uses");
             }
-            load(&p.uses, n as usize, all, seen, key)?;
+            load(&p.uses, target, n as usize, all, seen, key)?;
             all.append(&mut p);
         }
         Ok(())
     }
     let mut all = ast::Program { files: std::mem::take(&mut prog.files), links: vec![Vec::new()], ..Default::default() };
-    let done = load(&prog.uses, 0, &mut all, &mut seen, &key);
+    let done = load(&prog.uses, target, 0, &mut all, &mut seen, &key);
     all.append(prog);
     all.uses = std::mem::take(&mut prog.uses);
     *prog = all;
@@ -182,12 +183,10 @@ fn main() {
             eprintln!("--target=windows is only there on Windows");
             std::process::exit(2);
         }
-        None | Some("windows") => codegen::Target::Windows,
-        Some("linux") => codegen::Target::Linux,
-        Some(t) => {
-            eprintln!("unknown target `{t}`: there are `windows` and `linux`");
+        t => codegen::Target::named(t.unwrap_or("windows")).unwrap_or_else(|e| {
+            eprintln!("{e}");
             std::process::exit(2);
-        }
+        }),
     };
     let linux = target == codegen::Target::Linux;
     if linux && (cmd != "build" || flag("--debug")) {
@@ -228,9 +227,9 @@ fn main() {
         bind::run(path, &mut prog).unwrap_or_else(|e| fail(e, &prog.files));
         return;
     }
-    load_uses(&mut prog, false).unwrap_or_else(|e| fail(e, &prog.files));
+    load_uses(&mut prog, target, false).unwrap_or_else(|e| fail(e, &prog.files));
     // a name that is not there may only be missing from what `koto bind` wrote
-    let bound = prog.uses.iter().any(|u| !u.headers.is_empty());
+    let bound = prog.uses.iter().any(|u| u.is_for(target) && !u.headers.is_empty());
     let fail = |mut e: lexer::CompileError| -> ! {
         if bound && e.msg.starts_with("unknown ") {
             e.msg += &format!(" (if a C header declares it, run `koto bind {path}`)");

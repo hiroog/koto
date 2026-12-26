@@ -91,6 +91,22 @@ fn print_and_format() {
     expected_output("print.k", &[]);
 }
 
+// each target has a file of its own, with the same names in it
+#[test]
+fn files_for_a_target() {
+    let d = dir("files_for_a_target");
+    source(&d, "os_windows.k", "extern \"kernel32\" fn GetCurrentProcessId() -> u32;\nfn number() -> i64 { GetCurrentProcessId() as i64 }\nfn name() -> [u8] { \"windows\" }");
+    source(&d, "os_linux.k", "extern fn getpid() -> i32;\nfn number() -> i64 { getpid() as i64 }\nfn name() -> [u8] { \"linux\" }");
+    source(&d, "os.k", "use \"os_windows.k\" as os for windows;\nuse \"os_linux.k\" as os for linux;\nfn there() -> bool { os::number() > 0 }");
+    let src = source(&d, "main.k", "use \"os.k\";\nuse \"os_windows.k\" for windows;\nuse \"os_linux.k\" for linux;\nfn main() { print(\"{} {}\", name(), there()); }");
+    for o in both(&src, &d) {
+        assert_eq!((text(&o.stdout), text(&o.stderr)), (format!("{} 1\n", std::env::consts::OS), String::new()));
+    }
+    let other = if cfg!(windows) { "linux" } else { "windows" };
+    let e = compile_error(&d, &format!("use \"os_{other}.k\" for {other};\nfn main() {{ name(); }}"));
+    assert!(e.contains("error.k:2:13: error: unknown function `name`"), "{e}");
+}
+
 #[test]
 fn slices() {
     expected_output("slices.k", &[]);

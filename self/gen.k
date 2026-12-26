@@ -55,7 +55,7 @@ fn compile(path: [u8], to: [u8], linux: bool, speed: bool, debug: bool, s: Setti
         let mut a = Arena { .. };
         defer release(&a);
         let mut p = Program { .. };
-        let mut done = read_program(&a, path, text, &p);
+        let mut done = read_program(&a, path, text, if linux { Target::Linux } else { Target::Windows }, &p);
         let start = clock();
         let mut c = Check { a: &a, p: &p, linux: linux, debug: debug, b: cl_open(linux, speed, s.verify), .. };
         defer cl_close(c.b);
