@@ -2863,6 +2863,19 @@ error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
 | 関数呼び出し | 本物の call(インライン化しない)。内部関数は `tail` 呼び出し規約で、整数 8 個と小数 8 個までの値をレジスタで返す。それより大きい値は、隠れた第1引数の場所に書く(v0.46) |
 | 最適化 | Cranelift の命令選択、レジスタ割り当て、局所的な整理だけ。ベクトル化や並べ替えはしない |
 
+### Linux 向けのオブジェクトファイル(v0.50)
+```
+target\release\koto.exe build a.k --target=linux -o a.o     # x86-64、ELF、System V
+```
+コアの言語だけを Linux でも使えるようにする作業の、最初の段階。`.o` を書くところまでで、リンクはまだしない(Linux の `cc a.o` でリンクする)。
+**Linux で実行しての確認はまだしていない。** テスト(`tests/linux.rs`)が見るのは、ELF の中身と、rust-lld で PIE としてリンクできることまで。
+
+- 使えるのは、ランタイム(`rt/`)の要らないものだけ。`print`、`format`、`alloc`、`free`、`Vec`、`clock`、`args` を使うと、リンクのときに `koto_...` が見つからない。`--debug` と `koto run` はエラーになる
+- C の関数との受け渡しは数値とポインタだけ。構造体の値渡しは、System V の規則が Win64 と違うので、まだエラーになる
+- 落ちたときの報告と巻き戻し情報はない(Windows の仕組みを使っているため)
+- コードは PIE 用(`is_pic`)。命令は Windows 向けと同じく、コンパイルした PC の CPU に合わせて選ばれる
+- 対象を書かなければ、これまで通り Windows 向け。koto で書いたコンパイラ(`self/`)には、まだこのオプションがない
+
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
 `src/codegen/matching.rs` は列挙型の値と `match` と `let .. else`、`src/codegen/generic.rs` は型を引数に取る列挙型・構造体・関数、`src/codegen/list.rs` は `Vec` と文字列の比較、`src/codegen/later.rs` は後の使われ方から決まる数の型、`src/format.rs` は書式文字列、`src/debug.rs` は行の表と巻き戻し情報、`rt/crash.rs` は落ちたときの報告、`rt/bounds.rs` は `--debug` の添字の検査、`rt/args.rs` はプログラムの引数、`rt/nested.rs` は `Format` を含む書式

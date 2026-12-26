@@ -26,7 +26,7 @@ fn typed(path: &str) -> String {
         prog = p;
         prog.files = files;
         load_uses(&mut prog, false)?;
-        let opts = codegen::Options { opt_speed: false, verify: false, print_clif: false, print_asm: false, debug: false };
+        let opts = codegen::Options { target: codegen::Target::Windows, opt_speed: false, verify: false, print_clif: false, print_asm: false, debug: false };
         codegen::compile_object(&prog, &opts).map(|_| ())
     });
     let mut out = trace::TRACE.with(|t| t.take());

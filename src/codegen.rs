@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{self, types, AbiParam, BlockArg, InstBuilder, MemFlagsData, SourceLoc, UserFuncName, Value};
-use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -981,8 +981,8 @@ impl Types {
             if !structs {
                 return err(pos, format!("{what}: struct `{}` by value is supported only when calling C (pass a pointer instead)", self.show(t)));
             }
-            if !cfg!(windows) {
-                return err(pos, format!("{what}: structs by value follow the Win64 rules, which this target does not use"));
+            if !for_windows(module) {
+                return err(pos, format!("{what}: struct `{}` by value is not supported for Linux yet (pass a pointer instead)", self.show(t)));
             }
             Ok(())
         };
@@ -1121,7 +1121,20 @@ impl FnInfo {
 
 // ---------------------------------------------------------------- driver
 
+// The system that the code is for. The language is the same on both; what C functions get and
+// give back is not, and neither are the object file and what `main` starts with.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Windows, // Win64, COFF
+    Linux,   // x86-64: System V, ELF. The runtime (rt/) is not there for it yet.
+}
+
+fn for_windows(module: &dyn Module) -> bool {
+    module.target_config().default_call_conv == CallConv::WindowsFastcall
+}
+
 pub struct Options {
+    pub target: Target,
     pub opt_speed: bool,
     pub verify: bool,
     pub print_clif: bool,
@@ -1143,7 +1156,7 @@ pub struct Compiled {
     pub stats: Stats,
 }
 
-// AOT result: a COFF object file, plus the libraries its `extern` declarations name
+// AOT result: an object file (COFF or ELF), plus the libraries its `extern` declarations name
 pub struct Object {
     pub bytes: Vec<u8>,
     pub libs: Vec<String>,
@@ -1175,20 +1188,27 @@ struct Checks {
     heap: DataId,
 }
 
-fn make_isa(opts: &Options) -> cranelift_codegen::isa::OwnedTargetIsa {
+fn make_isa(opts: &Options) -> isa::OwnedTargetIsa {
     let mut flags = settings::builder();
     flags.set("opt_level", if opts.opt_speed { "speed" } else { "none" }).unwrap();
     flags.set("enable_verifier", if opts.verify { "true" } else { "false" }).unwrap();
     flags.set("use_colocated_libcalls", "false").unwrap();
-    flags.set("is_pic", "false").unwrap();
+    // an executable of Linux is loaded anywhere (PIE), so there are no addresses in its code
+    flags.set("is_pic", if opts.target == Target::Linux { "true" } else { "false" }).unwrap();
     // Windows grows the stack one page at a time: a function with a frame larger than a page
     // has to touch every page in order, or it crashes although there is stack left
     flags.set("enable_probestack", "true").unwrap();
     flags.set("probestack_strategy", "inline").unwrap();
-    cranelift_native::builder()
-        .expect("host machine is not supported by Cranelift")
-        .finish(settings::Flags::new(flags))
-        .unwrap()
+    let isa = match opts.target {
+        Target::Windows => cranelift_native::builder().expect("host machine is not supported by Cranelift"),
+        // for a processor like this one, as above
+        Target::Linux => {
+            let mut b = isa::lookup_by_name("x86_64-unknown-linux-gnu").unwrap();
+            cranelift_native::infer_native_flags(&mut b).unwrap();
+            b
+        }
+    };
+    isa.finish(settings::Flags::new(flags)).unwrap()
 }
 
 // libraries named by `extern "lib" fn` declarations, in first-use order
@@ -1281,7 +1301,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
         debug::register_unwind(&module, &out.codes, u);
     }
     let main = module.get_finalized_function(out.main_id);
-    let debug = module.get_finalized_data(out.debug).0;
+    let debug = module.get_finalized_data(out.debug.expect("the JIT is for Windows")).0;
     Ok(Compiled { module, main, debug, main_returns_i64: out.main_returns_i64, stats: out.stats })
 }
 
@@ -1300,7 +1320,9 @@ pub fn compile_object(prog: &Program, opts: &Options) -> R<Object> {
         module.define_data(id, &desc).unwrap();
     }
     let mut product = module.finish();
-    debug::unwind_sections(&mut product, &out.codes);
+    if opts.target == Target::Windows {
+        debug::unwind_sections(&mut product, &out.codes);
+    }
     let bytes = product.emit().map_err(|e| CompileError { pos: Pos { line: 1, col: 1, file: 0 }, msg: format!("cannot write object file: {e}") })?;
     Ok(Object { bytes, libs: extern_libs(prog), stats: out.stats })
 }
@@ -1310,7 +1332,7 @@ struct Lowered {
     main_returns_i64: bool,
     stats: Stats,
     codes: Vec<Code>,
-    debug: DataId,
+    debug: Option<DataId>, // the table for the report of a crash, which only Windows has
     unused: Unused,
 }
 
@@ -1728,11 +1750,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
         }
         table.extend(made.into_iter().flatten().map(|&(name, c)| (name, line, Some(&codes[c]))));
     }
-    let debug = debug::define_table(module, &prog.files, &table);
+    let debug = for_windows(module).then(|| debug::define_table(module, &prog.files, &table));
 
     if c_entry {
         // int main(int argc, char **argv) { koto_start(table); [koto_debug_start();] return (int)koto_main(); }
-        let start = import(module, "koto_start", &[ptr_ty], &[]);
+        // (for Linux without koto_start)
+        let start = debug.map(|table| (import(module, "koto_start", &[ptr_ty], &[]), table));
         let mut sig = module.make_signature();
         sig.params.push(AbiParam::new(types::I32));
         sig.params.push(AbiParam::new(ptr_ty));
@@ -1745,10 +1768,12 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             let blk = b.create_block();
             b.append_block_params_for_function_params(blk);
             b.switch_to_block(blk);
-            let start = module.declare_func_in_func(start, b.func);
-            let table = module.declare_data_in_func(debug, b.func);
-            let table = b.ins().symbol_value(ptr_ty, table);
-            b.ins().call(start, &[table]);
+            if let Some((start, table)) = start {
+                let start = module.declare_func_in_func(start, b.func);
+                let table = module.declare_data_in_func(table, b.func);
+                let table = b.ins().symbol_value(ptr_ty, table);
+                b.ins().call(start, &[table]);
+            }
             if opts.debug {
                 let start = import(module, "koto_debug_start", &[], &[]);
                 let start = module.declare_func_in_func(start, b.func);

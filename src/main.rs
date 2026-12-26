@@ -23,6 +23,8 @@ const USAGE: &str = "usage:
         compile in memory (JIT) and run; what follows `--` is what `args()` gives the program
   koto build <file.k> [-o out.exe] [--gui] [--linker=msvc|lld] [--time] [--opt=..] [--debug] [--verify]
         write a Windows executable (--gui: Windows subsystem, no console window)
+  koto build <file.k> --target=linux [-o out.o] [--time] [--opt=..] [--verify]
+        write an object file for Linux (x86-64, ELF); the runtime (print, alloc, ..) is not there for it yet
   koto bind <file.k>
         write the declarations that a line like  use \"decls.k\" from \"windows.h\";  in file.k asks for:
         those of the C functions, types and constants that file.k uses
@@ -101,7 +103,21 @@ fn main() {
         }
     };
     let flag = |f: &str| args.iter().any(|a| a == f);
+    let target = match args.iter().rev().find_map(|a| a.strip_prefix("--target=")) {
+        None | Some("windows") => codegen::Target::Windows,
+        Some("linux") => codegen::Target::Linux,
+        Some(t) => {
+            eprintln!("unknown target `{t}`: there are `windows` and `linux`");
+            std::process::exit(2);
+        }
+    };
+    let linux = target == codegen::Target::Linux;
+    if linux && (cmd != "build" || flag("--debug")) {
+        eprintln!("--target=linux is only for `koto build`, without --debug: the runtime is not there for Linux yet");
+        std::process::exit(2);
+    }
     let opts = codegen::Options {
+        target,
         opt_speed: !flag("--opt=none"),
         verify: flag("--verify"),
         print_clif: flag("--clif"),
@@ -147,6 +163,21 @@ fn main() {
     if cmd == "build" {
         let obj = codegen::compile_object(&prog, &opts).unwrap_or_else(|e| fail(e));
         let t2 = Instant::now();
+        if linux {
+            // not linked yet: `cc a.o` does that on Linux
+            let to = out.unwrap_or_else(|| PathBuf::from(path).with_extension("o"));
+            if let Err(e) = std::fs::write(&to, &obj.bytes) {
+                eprintln!("cannot write {}: {e}", to.display());
+                std::process::exit(1);
+            }
+            if time {
+                eprintln!(
+                    "[koto build] {} fns, {} bytes machine code, object file {} bytes | parse {:.3} ms, codegen {:.3} ms, write {:.3} ms",
+                    obj.stats.num_fns, obj.stats.code_bytes, obj.bytes.len(), ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed())
+                );
+            }
+            return;
+        }
         let exe = out.unwrap_or_else(|| PathBuf::from(path).with_extension("exe"));
         let obj_path = std::env::temp_dir().join(format!("koto-{}.obj", std::process::id()));
         if let Err(e) = std::fs::write(&obj_path, &obj.bytes) {

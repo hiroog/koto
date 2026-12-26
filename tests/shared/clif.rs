@@ -49,7 +49,7 @@ fn object(path: &str, way: &Way) -> Result<Vec<u8>, String> {
         prog = p;
         prog.files = files;
         load_uses(&mut prog, false)?;
-        codegen::compile_object(&prog, &codegen::Options { opt_speed: way.speed, verify: false, print_clif: false, print_asm: false, debug: way.debug })
+        codegen::compile_object(&prog, &codegen::Options { target: codegen::Target::Windows, opt_speed: way.speed, verify: false, print_clif: false, print_asm: false, debug: way.debug })
     });
     trace::GO_ON.set(false);
     trace::TRACE.with(|t| t.take());
