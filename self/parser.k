@@ -41,7 +41,7 @@ fn shown_tok(a: *Arena, t: Tok) -> [u8] {
     match t {
         Tok::Ident(s) => format(room, a, "Ident(\"{}\")", s),
         Tok::Int(n, num, digits) => format(room, a, "Int({}, {}, {})", n, shown_num(a, num), digits),
-        Tok::Float(x, num) => format(room, a, "Float({}, {})", x, shown_num(a, num)),
+        Tok::Float(x, num) => format(room, a, "Float({}, {})", shown_float(a, x), shown_num(a, num)),
         Tok::Str(s) => {
             let mut all = Vec<u8>::new();
             defer free(all.ptr);
@@ -50,6 +50,22 @@ fn shown_tok(a: *Arena, t: Tok) -> [u8] {
         }
         _ => format(room, a, "{}", t),
     }
+}
+// 5.0, 1.5e-9, 1e16: as `{:?}` in Rust; `{}` has neither the `.0` nor an exponent (a literal is not negative)
+fn shown_float(a: *Arena, x: f64) -> [u8] {
+    let s = format(room, a, "{}", x);
+    if s == "inf" { return s; }
+    if x != 0.0 && (x >= 1e16 || x < 1e-4) {
+        let small = x < 1.0;
+        let mut from = 0;                       // the first digit that is not 0
+        while s[from] == '0' || s[from] == '.' { from += 1; }
+        let mut end = s.len;
+        while !small && s[end - 1] == '0' { end -= 1; }
+        let power = if small { 1 - from } else { s.len - 1 };       // 0.00015: `from` is 5, and it is 1.5e-4
+        return format(room, a, "{}{}{}e{}", s[from..from + 1], if end > from + 1 { "." } else { "" }, s[from + 1..end], power);
+    }
+    for c in s { if c == '.' { return s; } }
+    format(room, a, "{}.0", s)
 }
 fn shown_num(a: *Arena, num: Option<Num>) -> [u8] {
     let Some(n) = num else { return "None"; };
