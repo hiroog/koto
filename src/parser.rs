@@ -1111,7 +1111,7 @@ impl Parser {
     }
 
     // after `ty::name`
-    fn variant(&mut self, ty: String, name: String, ns: bool) -> R<ExprKind> {
+    fn variant(&mut self, ty: String, list: Option<TypeAst>, name: String, ns: bool) -> R<ExprKind> {
         let (form, fields, rest) = if self.eat(&Tok::LParen) {
             let args = self.call_args()?;
             (Form::Tuple, args.into_iter().enumerate().map(|(k, a)| (k.to_string(), a)).collect(), false)
@@ -1121,7 +1121,7 @@ impl Parser {
         } else {
             (Form::Unit, Vec::new(), false)
         };
-        Ok(ExprKind::Variant(Box::new(VariantLit { ty, name, form, fields, rest })))
+        Ok(ExprKind::Variant(Box::new(VariantLit { ty, list, name, form, fields, rest })))
     }
 
     fn primary(&mut self, ns: bool) -> R<Expr> {
@@ -1168,14 +1168,22 @@ impl Parser {
             Tok::Ident(name) if self.peek() == &Tok::ColonColon && matches!(self.peek_at(1), Tok::Ident(_)) => {
                 self.bump();
                 let variant = self.ident()?;
-                self.variant(name, variant, ns)?
+                self.variant(name, None, variant, ns)?
+            }
+            // `Vec<T>::new()`: here, too, `Vec<` starts a type
+            Tok::Ident(name) if name == "Vec" && self.eat(&Tok::Lt) => {
+                let elem = self.ty()?;
+                self.close_angle()?;
+                self.expect(Tok::ColonColon)?;
+                let name = self.ident()?;
+                self.variant("Vec<T>".into(), Some(TypeAst::List(Box::new(elem))), name, true)?
             }
             Tok::Ident(name) if owner(&name).is_some() => {
                 let of = owner(&name).unwrap();
                 if self.peek() == &Tok::ColonColon {
                     return err(pos, format!("`{name}` takes no type here: give the variable one, `let x: {of}<..> = ..`"));
                 }
-                self.variant(of.into(), name, true)?
+                self.variant(of.into(), None, name, true)?
             }
             Tok::Ident(name) => {
                 // call: name(...) or name::<T, U>(...)

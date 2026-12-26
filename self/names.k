@@ -506,7 +506,7 @@ fn expr(w: *Walk, e: *Expr) -> Result<(), Fault> {
         ExprKind::CallPtr(f, args) => { expr(w, f)?; exprs(w, args)?; }
         ExprKind::SliceOf(x, from, to) => { expr(w, x)?; some_expr(w, from)?; some_expr(w, to)?; }
         ExprKind::StructLit { mut name, fields, .. } => { rename(w, w.types, &name, pos)?; for f in fields { expr(w, f.value)?; } }
-        ExprKind::Variant(v) => { rename(w, w.types, &v.ty, pos)?; for f in v.fields { expr(w, f.value)?; } }
+        ExprKind::Variant(v) => { rename(w, w.types, &v.ty, pos)?; if let Some(t) = v.list { ty(w, t)?; } for f in v.fields { expr(w, f.value)?; } }
         ExprKind::Cast(x, t) => { expr(w, x)?; ty(w, t)?; }
         ExprKind::If { cond, mut then, els } => { expr(w, cond)?; block(w, &then)?; some_expr(w, els)?; }
         ExprKind::Chain(x, els) => { expr(w, x)?; some_expr(w, els)?; }

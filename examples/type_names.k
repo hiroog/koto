@@ -49,7 +49,7 @@ inline fn by_name(a: Entry, b: Entry) -> bool { a.name < b.name }
 inline fn by_length(a: Entry, b: Entry) -> bool { a.name.len < b.name.len }
 
 fn list(all: [Entry]) {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     for e in all, i in 0.. {
         if i > 0 { out.append(", "); }

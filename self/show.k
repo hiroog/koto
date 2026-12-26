@@ -163,6 +163,8 @@ fn tree(o: Out, e: *Expr) {
             o.append("Variant(VariantLit(");
             text(o, v.ty);
             sep(o);
+            option(o, v.list, ty_of);
+            sep(o);
             text(o, v.name);
             o.format(", {}, ", v.form);
             list(o, v.fields, field_value);

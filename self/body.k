@@ -987,7 +987,8 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<V, Fault> {
             Ok(V { ty: early.ty, vals: all_values(c, &s.info, got) })
         }
         ExprKind::Variant(x) => {
-            if x.ty == "Vec" { match named(t, "Vec") { Named::Enum(_) => {} _ => return new_list(c, x, exp, e.pos) } }
+            if x.list != None { return new_list(c, x, e.pos); }
+            if x.ty == "Vec" { match named(t, "Vec") { Named::Enum(_) => {} _ => return new_list(c, x, e.pos) } }
             variant_value(c, x, exp, e.pos)
         }
         ExprKind::Match(on, arms) => match_expr(c, on, arms, exp, e.pos),
@@ -1200,11 +1201,11 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
             Which::Open(g, _) => infer(c, g, 0, fields, e.pos),
             Which::No => null,
         },
-        ExprKind::Variant(x) => match variant_named(t, x.ty, x.name, null, e.pos) {
+        ExprKind::Variant(x) => if let Some(list) = x.list { match resolve(c, list) { Ok(ty) => ty, Err(_) => null } } else { match variant_named(t, x.ty, x.name, null, e.pos) {
             Ok(Which::Known(ty, _)) => ty,
             Ok(Which::Open(g, k)) => infer(c, g, k, x.fields, e.pos),
             _ => null,
-        },
+        } },
         // an arm without names of its own
         ExprKind::Match(_, arms) => {
             for mut a in arms {

@@ -25,7 +25,8 @@ struct VariantDef { name: [u8], fields: [Field], value: Option<*Expr>, pos: Pos 
 enum Form { Unit, Tuple, Named }        // how the values of a variant are written: A, C(..), D { .. }
 
 struct FieldValue { name: [u8], value: *Expr }
-struct VariantLit { ty: [u8], name: [u8], form: Form, fields: [FieldValue], rest: bool }        // rest: ends with `..`
+// `Enum::Variant ..`; also `Vec<i32>::new()`: `list` is the `Vec<i32>`, and `ty` is `Vec<T>`, which is the name of no enum
+struct VariantLit { ty: [u8], list: Option<*Type>, name: [u8], form: Form, fields: [FieldValue], rest: bool }        // rest: ends with `..`
 
 struct Arm { pat: Pattern, pos: Pos, body: *Expr }
 

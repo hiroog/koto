@@ -109,7 +109,7 @@ fn read_text(a: *Arena, path: [u8]) -> Result<[u8], [u8]> {
 
 // source text -> tree
 fn read_tree(a: *Arena, text: [u8], file: u32) -> Result<Program, Fault> {
-    let mut tokens: Vec<Token> = Vec::with_capacity(text.len / 3);
+    let mut tokens = Vec<Token>::with_capacity(text.len / 3);
     defer free(tokens.ptr);
     lex(a, text, file, &tokens)?;
     parse(a, tokens[..])

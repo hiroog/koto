@@ -58,10 +58,11 @@ pub enum Form {
     Named,
 }
 
-// `Enum::Variant`, `Enum::Variant(a, b)`, `Enum::Variant { x: a, .. }`
+// `Enum::Variant`, `Enum::Variant(a, b)`, `Enum::Variant { x: a, .. }`; also `Vec<i32>::new()`
 #[derive(Debug, Clone)]
 pub struct VariantLit {
-    pub ty: String,
+    pub ty: String,            // of `Vec<i32>::new()`: `Vec<T>`, which is the name of no enum
+    pub list: Option<TypeAst>, // `Vec<i32>`
     pub name: String,
     pub form: Form,
     pub fields: Vec<(String, Expr)>,

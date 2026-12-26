@@ -22,17 +22,17 @@ pub(super) struct Popped {
 impl FnCx<'_, '_> {
     // ---- Vec<T>
 
-    // `Vec::new()`, `Vec::with_capacity(n)`
-    pub(super) fn new_list(&mut self, x: &VariantLit, exp: Option<&Ty>, pos: Pos) -> R<V> {
+    // `Vec<T>::new()`, `Vec<T>::with_capacity(n)`
+    pub(super) fn new_list(&mut self, x: &VariantLit, pos: Pos) -> R<V> {
         let given = |n: usize| x.form == Form::Tuple && x.fields.len() == n;
-        if !(x.name == "new" && given(0) || x.name == "with_capacity" && given(1)) {
-            return err(pos, "a `Vec` is made by `Vec::new()` or `Vec::with_capacity(n)`");
-        }
-        let Some(ty @ Ty::List(elem)) = exp else {
-            return err(pos, "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`");
+        let good = x.name == "new" && given(0) || x.name == "with_capacity" && given(1);
+        let Some(list) = x.list.as_ref().filter(|_| good) else {
+            return err(pos, "a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`");
         };
+        let ty = self.resolve(list)?;
+        let Ty::List(elem) = &ty else { unreachable!() };
         let zero = self.b.ins().iconst(types::I64, 0);
-        let Some((_, n)) = x.fields.first() else { return Ok(V { ty: ty.clone(), vals: vec![zero; 3] }) };
+        let Some((_, n)) = x.fields.first() else { return Ok(V { ty, vals: vec![zero; 3] }) };
         let v = val!(self, n, Some(&Ty::I64));
         if !v.ty.is_int() {
             return err(n.pos, format!("the capacity must be an integer, found `{}`", self.show(&v.ty)));
@@ -41,7 +41,7 @@ impl FnCx<'_, '_> {
         let (size, _) = self.types.size_align(elem);
         let bytes = self.b.ins().imul_imm_s(n, size as i64);
         let p = self.call_host(self.host.alloc, &[bytes]).unwrap();
-        Ok(V { ty: ty.clone(), vals: vec![p, zero, n] })
+        Ok(V { ty, vals: vec![p, zero, n] })
     }
 
     // Is `base.name(..)` a method of a `Vec`? (Otherwise it calls a function pointer.)

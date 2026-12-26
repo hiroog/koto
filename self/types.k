@@ -156,13 +156,13 @@ fn int_literal(v: i64, ty: *Ty, d: Digits) -> Option<i64> {
 }
 
 fn names_of(t: *Types, all: [*Ty]) -> [u8] {
-    let mut s: Vec<u8> = Vec::new();
+    let mut s = Vec<u8>::new();
     defer free(s.ptr);
     for x in all, i in 0.. { if i > 0 { s.append(", "); } s.append(type_name(t, x)); }
     keep(t.a, s[..])
 }
 fn joined(a: *Arena, all: [[u8]], between: [u8]) -> [u8] {
-    let mut s: Vec<u8> = Vec::new();
+    let mut s = Vec<u8>::new();
     defer free(s.ptr);
     for x in all, i in 0.. { if i > 0 { s.append(between); } s.append(x); }
     keep(a, s[..])

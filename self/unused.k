@@ -133,7 +133,7 @@ fn names_in(n: *Names, e: *Expr) {
         ExprKind::StructLit { name, fields, .. } => { want(n, name, e.pos); for f in fields { names_in(n, f.value); } }
         ExprKind::Cast(x, t) => { names_in(n, x); names_in_type(n, t); }
         ExprKind::If { cond, then, els } => { names_in(n, cond); names_in_block(n, then); names_in_some(n, els); }
-        ExprKind::Variant(v) => { for f in v.fields { names_in(n, f.value); } }
+        ExprKind::Variant(v) => { if let Some(t) = v.list { names_in_type(n, t); } for f in v.fields { names_in(n, f.value); } }
         ExprKind::Match(on, arms) => { names_in(n, on); for mut a in arms { names_in_pattern(n, &a.pat, a.pos); names_in(n, a.body); } }
         ExprKind::Chain(x, els) => { names_in(n, x); names_in_some(n, els); }
         ExprKind::Otherwise => {}

@@ -31,7 +31,7 @@ fn main() -> i64 {
     let mut paths = args();
     let mut times = 0;
     if paths.len > 2 && paths[0] == "--time" { times = number_in(paths[1]); paths = paths[2..]; }
-    let mut sources: Vec<[u8]> = Vec::new();
+    let mut sources = Vec<[u8]>::new();
     defer { for s in sources { free(s.ptr); } free(sources.ptr); }
     for path in paths {
         match read_file(path) {
@@ -39,7 +39,7 @@ fn main() -> i64 {
             Err(why) => { print("cannot read {}: {}", path, why); return 1; }
         }
     }
-    let mut tokens: Vec<Token> = Vec::new();
+    let mut tokens = Vec<Token>::new();
     defer free(tokens.ptr);
     if times > 0 {
         let mut best = 1e9;
@@ -51,7 +51,7 @@ fn main() -> i64 {
             let start = clock();
             let mut b = Arena { .. };
             for s in sources {
-                let mut list: Vec<Token> = Vec::with_capacity(s.len / 3);
+                let mut list = Vec<Token>::with_capacity(s.len / 3);
                 let _ = lex(&b, s, 0, &list);
                 count += list.len;
                 free(list.ptr);
@@ -62,7 +62,7 @@ fn main() -> i64 {
         print("{} bytes, {} tokens, {:.3} ms", bytes, count, best * 1000.0);
         return 0;
     }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     for s in sources, i in 0.. {
         out.format("file {}\n", paths[i]);

@@ -29,11 +29,11 @@ inline fn by_name(a: names::Entry<i64>, b: names::Entry<i64>) -> bool { a.key < 
 
 // the names that occur most often (among equals, the one seen first), and the first ones by the alphabet
 fn show(n: *Counts, lines: i64) {
-    let mut all: Vec<names::Entry<i64>> = Vec::new();      // a copy: the map finds its entries by their places
+    let mut all = Vec<names::Entry<i64>>::new();      // a copy: the map finds its entries by their places
     defer free(all.ptr);
     all.append(n.names.all[..]);
     let lines = min(lines, all.len);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     sort(all[..], more_often);
     for e in all[..lines] { out.format("{:5} {}\n", e.value, e.key); }
@@ -47,7 +47,7 @@ fn main() -> i64 {
     // each `defer` stands next to what it gives back; they run at every `return`, the last one first
     let mut n = Counts { .. };
     defer { names::release(&n.names); release(&n.texts); }
-    let mut paths: Vec<[u8]> = Vec::new();
+    let mut paths = Vec<[u8]>::new();
     defer free(paths.ptr);
     paths.append(args());
     if paths.len == 0 { paths.push("examples/tokens.k"); }
@@ -59,7 +59,7 @@ fn main() -> i64 {
         count(&n, s);
         free(s.ptr);        // the names are kept, not the file
     }
-    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1399 tokens, 77 different names
+    print("{} tokens, {} different names", n.tokens, n.names.all.len);      //= 1393 tokens, 77 different names
     if let Some(c) = names::get(&n.names, "print") { print("`print` occurs {} times", c[0]); }     //= `print` occurs 9 times
     show(&n, 5);
     //=    33 Token

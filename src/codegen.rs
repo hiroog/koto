@@ -1877,7 +1877,13 @@ impl StaticImage<'_> {
                 self.put(off + 8, &(s.len() as i64).to_le_bytes());
                 self.value(e, &Ty::Ptr(t.clone()), off)
             }
-            (ExprKind::Variant(x), Ty::List(_)) if x.ty == "Vec" && x.name == "new" && x.fields.is_empty() => Ok(()),
+            (ExprKind::Variant(x), _) if x.list.is_some() || x.ty == "Vec" && matches!(ty, Ty::List(_)) => match &x.list {
+                Some(t) if x.name == "new" && x.form == Form::Tuple && x.fields.is_empty() => {
+                    let t = self.types.resolve(t)?;
+                    if t == *ty { Ok(()) } else { self.mismatch(e.pos, ty, &t) } // (the bytes are zero already)
+                }
+                _ => err(e.pos, "a `Vec` in a `static` is made by `Vec<T>::new()`"),
+            },
             (ExprKind::Variant(x), _) => self.variant(x, ty, off, e.pos),
             (_, t) if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Enum(_, Some(_))) => {
                 match self.types.constant(e, ty)? {
@@ -3450,7 +3456,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 Ok(V { ty: Ty::Struct(si), vals })
             }
-            ExprKind::Variant(x) if x.ty == "Vec" && !self.types.enum_names.contains_key("Vec") => self.new_list(x, exp, e.pos),
+            ExprKind::Variant(x) if x.list.is_some() || x.ty == "Vec" && !self.types.enum_names.contains_key("Vec") => self.new_list(x, e.pos),
             ExprKind::Variant(x) => self.variant_value(x, exp, e.pos),
             ExprKind::Match(on, arms) => self.match_expr(on, arms, exp, e.pos),
             ExprKind::Try(x) => self.try_expr(x, e.pos),
@@ -3719,6 +3725,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 Which::Known(i, _) => Some(Ty::Struct(i)),
                 Which::Open(g, _) => types.infer(g, 0, fields, |e| self.type_of(e), e.pos),
             },
+            ExprKind::Variant(x) if x.list.is_some() => self.resolve(x.list.as_ref()?).ok(),
             ExprKind::Variant(x) => match types.variant(&x.ty, &x.name, None, e.pos).ok()? {
                 Which::Known(i, _) => Some(types.enum_ty(i)),
                 Which::Open(g, k) => types.infer(g, k, &x.fields, |e| self.type_of(e), e.pos),

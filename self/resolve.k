@@ -28,7 +28,7 @@ fn main() -> i64 {
     let mut binding = false;
     if paths.len > 0 && paths[0] == "--bind" { binding = true; paths = paths[1..]; }
     if paths.len > 2 && paths[0] == "--time" { rounds = number_in(paths[1]); paths = paths[2..]; }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     let mut total = 0.0;
     for path in paths {

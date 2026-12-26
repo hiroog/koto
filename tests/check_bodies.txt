@@ -1,9 +1,9 @@
 let x = print(1);
 let x: i64 = 1.5;
 let x: [u8] = [1u8, 2];
-let v: Vec<i64> = Vec::new(); let s: [i64] = v;
+let v = Vec<i64>::new(); let s: [i64] = v;
 let a = [1, 2]; let p = &a[0]; let s: [i64] = p;
-let mut v: Vec<i64> = Vec::new(); let p = &v; let s: [i64] = p[0..1];
+let mut v = Vec<i64>::new(); let p = &v; let s: [i64] = p[0..1];
 let s = fixed[..]; let p: *i64 = s;
 let x: i64 = Some(1);
 1 + 1 = 2;
@@ -113,25 +113,32 @@ let x = 5; x.y;
 let s = "abc"[0..2]; s.len; s.ptr; s.cap;
 let s: [u8] = "abc"; s.len = 1;
 let s: [u8] = "abc"; s.cap;
-let v: Vec<i64> = Vec::new(); v.len = 0;
-let mut v: Vec<i64> = Vec::new(); v.len = 0; v.ptr = null;
-let mut v: Vec<i64> = Vec::new(); v.size;
-let mut v: Vec<i64> = Vec::new(); v.insert(1);
-let mut v: Vec<i64> = Vec::new(); v.push(1, 2);
-let mut v: Vec<i64> = Vec::new(); v.push(1.5);
-let mut v: Vec<i64> = Vec::new(); v.append("a");
-let mut v: Vec<u8> = Vec::new(); v.append("a"); v.append([1, 2][..]); v.append(1);
-let mut v: Vec<i64> = Vec::new(); v.format("a");
-let mut v: Vec<u8> = Vec::new(); v.format("a {}", 1); v.format(1); v.format();
-let v: Vec<u8> = Vec::new(); v.push(1);
-let mut v: Vec<u8> = Vec::new(); let p = &v; p.push(1); p.pop(); p.pop(1);
-let mut v: Vec<u8> = Vec::new(); while let Some(x) = v.pop() { print(x); } let y: u8 = v.pop();
-let mut v: Vec<Vec<u8>> = Vec::new(); v[0].push(1); v[0].pop(); id(v).push(1);
+let v = Vec<i64>::new(); v.len = 0;
+let mut v = Vec<i64>::new(); v.len = 0; v.ptr = null;
+let mut v = Vec<i64>::new(); v.size;
+let mut v = Vec<i64>::new(); v.insert(1);
+let mut v = Vec<i64>::new(); v.push(1, 2);
+let mut v = Vec<i64>::new(); v.push(1.5);
+let mut v = Vec<i64>::new(); v.append("a");
+let mut v = Vec<u8>::new(); v.append("a"); v.append([1, 2][..]); v.append(1);
+let mut v = Vec<i64>::new(); v.format("a");
+let mut v = Vec<u8>::new(); v.format("a {}", 1); v.format(1); v.format();
+let v = Vec<u8>::new(); v.push(1);
+let mut v = Vec<u8>::new(); let p = &v; p.push(1); p.pop(); p.pop(1);
+let mut v = Vec<u8>::new(); while let Some(x) = v.pop() { print(x); } let y: u8 = v.pop();
+let mut v = Vec<Vec<u8>>::new(); v[0].push(1); v[0].pop(); id(v).push(1);
 let v = Vec::new();
-let v: Vec<u8> = Vec::with_capacity(1.5);
-let v: Vec<u8> = Vec::with_capacity(return);
-let v: Vec<u8> = Vec::empty();
-let v: i64 = Vec::new();
+let v = Vec<u8>::with_capacity(1.5);
+let v = Vec<u8>::with_capacity(return);
+let v = Vec<u8>::empty();
+let v = Vec<u8>::new;
+let v = Vec<u8>::new(1);
+let v = Vec<Nope>::new();
+let v = Vec::with_capacity(1);
+let v: i64 = Vec<u8>::new();
+let v: Vec<i64> = Vec<u8>::new();
+let v: Vec<i64> = Vec::new();
+let mut v = Vec<Vec<u8>>::new(); v.push(Vec<u8>::new()); let n = Vec<u8>::new().len; if Vec<i64>::with_capacity(n).cap > 1 { v.pop(); }
 let x = null;
 let x: i64 = null;
 let x = null as *u8; let y = null as i64;
@@ -515,10 +522,10 @@ inline fn again(x: i64) -> i64 { again(x) }
 inline fn again(x: i64) -> i64 { other(x) } inline fn other(x: i64) -> i64 { again(x) } fn g() { other(1); }
 enum One { X(i64) } fn main() { let y = if let One::X(a) = One::X(1) { a } else { 2 }; print(y); }
 enum One { X(i64) } fn main() { let One::X(a) = One::X(1) else { return; }; match One::X(1) { One::X(b) => b }; }
-enum Option { A } fn main() { let mut v: Vec<i64> = Vec::new(); v.pop(); }
+enum Option { A } fn main() { let mut v = Vec<i64>::new(); v.pop(); }
 enum Vec { A } fn main() { let v = Vec::new(); let w = Vec::A; }
 enum Vec<T> { A(T) } fn main() { let w = Vec::A(1); }
-struct Vec<T> { a: T } fn main() { let w = Vec { a: 1 }; let v: Vec<u8> = Vec::new(); }
+struct Vec<T> { a: T } fn main() { let w = Vec { a: 1 }; let v = Vec<u8>::new(); }
 fn main(x: i64) { }
 fn main() -> i32 { 1 }
 fn main() -> i64 { }
@@ -574,7 +581,15 @@ struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: None, b: None }; }
 struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: null, b: null }; }
 struct T2<T> { a: T, b: T } fn main() { let t = T2 { a: [1, 2], b: [1u8, 2] }; }
 struct T2<T> { a: Option<T>, b: Option<T> } fn main() { let t = T2 { a: Some(1), b: Some(2.5) }; let u = T2 { a: None, b: Some("a") }; }
-struct T2<T> { a: Vec<T>, b: T } fn main() { let t = T2 { a: Vec::new(), b: 1 }; let u = T2 { b: 1.5, a: Vec::new() }; let v = T2 { a: Vec::new(), b: null }; }
+struct T2<T> { a: Vec<T>, b: T } fn main() { let t = T2 { a: Vec<i64>::new(), b: 1 }; let u = T2 { b: 1.5, a: Vec<f64>::new() }; let v = T2 { a: Vec<u8>::new(), b: null };
+struct T2<T> { a: Vec<T>, b: T } fn main() { let t = T2 { a: Vec<u8>::new(), b: 1 }; let u = T2 { b: 1, a: Vec<u8>::new() }; }
+fn of<T>(x: T) -> Vec<T> { let mut v = Vec<T>::new(); v.push(x); v } fn main() { let v = of(1.5); let w = of("a"); }
+enum Vec<T> { A(T) } fn main() { let v = Vec<u8>::new(); let w = Vec<u8>::A(1); }
+static a: Vec<u8> = Vec<u8>::new(); static b: Vec<u8> = Vec::new(); fn main() { }
+static a: Vec<u8> = Vec<i64>::new(); fn main() { }
+static a: Vec<u8> = Vec<u8>::with_capacity(4); fn main() { }
+static a: i64 = Vec<u8>::new(); fn main() { }
+const A = Vec<u8>::new(); fn main() { let a = A; } }
 struct T2<A, B> { a: Option<A>, b: Option<B>, c: fn(A) -> B } extern fn g(x: i32) -> u8 { 1 } fn main() { let t = T2 { a: Some(1), b: Some(2), c: g }; let u = T2 { a: None, b: None, c: g }; let y: i32 = u.b; }
 enum D { X(i8) } fn main() { match D::X(1) { D::X(-128..=127) => 1 }; }
 enum D { X(u8) } fn main() { match D::X(1) { D::X(0..=255) => 1 }; }

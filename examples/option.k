@@ -134,7 +134,7 @@ fn main() {
     //= item 2
     //= item 3
     // `v.pop()` gives the last element of a `Vec`, or None if it is empty
-    let mut left: Vec<i64> = Vec::new();
+    let mut left = Vec<i64>::new();
     left.push(12);
     let mut odd = 0;
     while let Some(n) = left.pop() {                // halves every number until it is odd

@@ -153,7 +153,7 @@ fn show(out: *Vec<u8>, e: *Expr, depth: i64) {
 }
 
 fn print_tree(e: *Expr) {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     show(&out, e, 0);
     print(out[1..]);

@@ -229,7 +229,7 @@ fn make_fn(c: *Check, f: *Func, type_args: [TypeArg], given: [*Func], pos: Pos) 
         new.by_name = missing_fn(new) >= 0;
         if !new.by_name { new.id = declare_fn(c, new); }
         // the way to the first use, up to a few steps
-        let mut s: Vec<u8> = Vec::new();
+        let mut s = Vec<u8>::new();
         defer free(s.ptr);
         s.append(at);
         for i in 0..c.inside.len { let x = c.inside[c.inside.len - 1 - i]; s.append(used_at(c, x.f, x.pos)); }

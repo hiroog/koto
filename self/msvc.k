@@ -145,7 +145,7 @@ fn from_studio(a: *Arena, studio: [u8]) -> Option<Toolchain> {
 // a variable with these directories before those that it has
 fn with_old(a: *Arena, name: [u8], new: [[u8]]) -> Variable {
     let old: [u8] = if let Some(x) = variable(a, name) { x } else { "" };
-    let mut all: Vec<u8> = Vec::new();
+    let mut all = Vec<u8>::new();
     defer free(all.ptr);
     for list in [new, paths_of(a, old)] {
         for dir in list {

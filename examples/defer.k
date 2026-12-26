@@ -5,7 +5,7 @@ fn digit(c: u8) -> Option<i64> { if c >= '0' && c <= '9' { Some((c - '0') as i64
 
 // The sum of the squares of the digits. `?` leaves in the middle, and the memory is still given back.
 fn squares(s: [u8]) -> Option<i64> {
-    let mut all: Vec<i64> = Vec::new();
+    let mut all = Vec<i64>::new();
     defer { print("  free {} numbers", all.len); free(all.ptr); }       // as they are at the end: `push` may move them
     for c in s { all.push(digit(c)?); }
     let mut sum = 0;

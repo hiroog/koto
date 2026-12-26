@@ -293,7 +293,15 @@ fn static_value(c: *Check, e: *Expr, ty: *Ty, at: u32) -> Result<(), Fault> {
             if is_bytes(ty) || is_text_ptr(ty) || ty == ptr_to(t, t.void) { put_text(c, at, s); return Ok(()); }
         }
         ExprKind::Variant(x) => {
-            if let Kind::List(_) = ty.kind && x.ty == "Vec" && x.name == "new" && x.fields.len == 0 { return Ok(()); }
+            let is_list = match ty.kind { Kind::List(_) => true, _ => false };
+            if x.list != None || x.ty == "Vec" && is_list {
+                if let Some(x_ty) = x.list && x.name == "new" && x.form == Form::Tuple && x.fields.len == 0 {
+                    let got = resolve_ty(t, x_ty)?;
+                    if got != ty { return halt(c, e.pos, "static initializer: expected `{}`, found `{}`", show(c, ty), show(c, got)); }
+                    return Ok(());      // (the bytes are zero already)
+                }
+                return fail(e.pos, "a `Vec` in a `static` is made by `Vec<T>::new()`");
+            }
             return static_variant(c, x, ty, e.pos, at);
         }
         _ => {}

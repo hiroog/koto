@@ -730,7 +730,7 @@ fn word(s: [u8]) -> Token {
     }
 }
 
-let mut all: Vec<Token> = Vec::new();
+let mut all = Vec<Token>::new();
 all.push(word(s));
 for t in all { .. }                     // 要素は配列やスライスと同じ書き方: all[i]、all[a..b]、all.len
 free(all.ptr);
@@ -743,7 +743,7 @@ free(all.ptr);
 - `print("{}", s)` は `[u8]` を文字列として表示する
 
 **`Vec<T>`**: 先頭のアドレス、個数、容量の3つの値(24 バイト)。
-- `Vec::new()` は何も確保しない。全部ゼロの値と同じなので、`static mut all: Vec<i32>;` や `S { .. }` の中でも空の `Vec` になる。`Vec::with_capacity(n)` は先に確保する
+- `Vec<i32>::new()`(v0.48 までは `Vec::new()`。下記)は何も確保しない。全部ゼロの値と同じなので、`static mut all: Vec<i32>;` や `S { .. }` の中でも空の `Vec` になる。`Vec<i32>::with_capacity(n)` は先に確保する
 - `v.push(x)`、`v.pop()`(v0.26 からは `Option<T>` を返す。下記)。`*Vec<T>` にも使える(`l.out.push(x)`、`fn f(v: *Vec<i32>) { v.push(1); }`)。変えるには `let mut` が必要
 - `v.len` には代入できる(`v.len = 0` で空にする。容量は残る)。`v.ptr` と `v.cap` は読むだけ
 - 関数に渡すときは、読むだけなら `v[..]`、足すなら `&v`。暗黙の変換はない
@@ -1237,7 +1237,7 @@ scene のコード生成は、測るたびに 6.7〜7.2 ms の間で動く。誤
 `examples/defer.k` が確かめるテスト。
 ```
 fn squares(s: [u8]) -> Option<i64> {
-    let mut all: Vec<i64> = Vec::new();
+    let mut all = Vec<i64>::new();
     defer free(all.ptr);                    // どの出口から抜けても動く
     for c in s { all.push(digit(c)?); }     // ここで None を返しても
     ..
@@ -1416,7 +1416,7 @@ count_words(text, is_long);         // count_words<is_long>
 ### 文字列の組み立て(v0.32)
 `examples/text.k` が確かめるテスト。
 ```
-let mut out: Vec<u8> = Vec::new();
+let mut out = Vec<u8>::new();
 defer free(out.ptr);
 out.append("fn ");                       // スライスの中身を全部、後ろに足す
 out.append(name);
@@ -2246,7 +2246,7 @@ koto のコードは、主に AI が書いて人が読む。型を書く手間�
 | 関数の引数と戻り値 | 必ず書く(今まで通り)。本体から決めることはしない |
 | 今ある推論 | 残す。リテラルが使われる場所の型に合うこと(v0.13)、型引数が引数から決まること(v0.27)、`let mut n = 0;` と `Some(0)` の数が後の使われ方から決まること(v0.41、v0.42) |
 | `let mut b = None;` | 入れない。今まで通りエラーで、`let mut b: Option<i32> = None;` と書く |
-| `let mut v = Vec::new();` | 入れない。要素の型を `Vec<i32>::new()` と書く。この書き方はまだ構文エラーなので、入るまでは `let mut v: Vec<i32> = Vec::new();` と書く |
+| `let mut v = Vec::new();` | 入れない。要素の型を `Vec<i32>::new()` と書く。(v0.49 で入った。下記) |
 | 上の「次に足す候補」の1から3 | やめる。どれも、型を決める範囲を広げるもの |
 
 ### AI が書くなら要らない機能の候補(v0.42 の時点。1 から 5 と 7 は v0.43 で削った)
@@ -2315,7 +2315,7 @@ koto のコードは、主に AI が書いて人が読む。型を書く手間�
 
 **残すもの**(間違いを止める仕組み): `?`、`defer`、使わない `Result` をエラーにする決まり、`--debug` の検査、足りない形を言う `match`、添字を書かない `for x in s`、戻らない関数 `-> !`。`inline fn` と、関数を引数に取る関数は、速さと展開の約束のためのもので、短い書き方ではない。型推論は、上の線引きの通り v0.42 の分を残す。
 
-**先に足すもの**: `Vec<i32>::new()`。今は構文エラーなので、パーサに足す必要がある。`Vec::new()` は 14 か所で、どれも型を書いた `let` にある。足した後に `Vec::new()` を残すと書き方が2つになるので、そのとき一緒に書き換えて、型を書かない方を削る。
+**先に足すもの**(v0.49 で足した。下記): `Vec<i32>::new()`。今は構文エラーなので、パーサに足す必要がある。`Vec::new()` は 14 か所で、どれも型を書いた `let` にある。足した後に `Vec::new()` を残すと書き方が2つになるので、そのとき一緒に書き換えて、型を書かない方を削る。
 
 ### 候補から削った6つ(v0.43)
 上の表の 1、2、3、4、5、7 を削った。6 と 8 から 12 は保留。`let .. else`、引数の型 `Format`、`format(f, x, ..)` は残すと決めた。
@@ -2809,6 +2809,23 @@ koto build self\koto.k -o koto1.exe                                # 隣に koto
 3. **UTF-16 の文字列リテラルがない**(v0.5 から)。`..W` の関数に渡すたびに `wide(a, "..")` で変換する
 4. 型の決まっていない文字列が `*u8` になる(型検査から)。`for x in ["a", "b"]` の `x` もそうで、配列に型を書いた
 5. 小さなこと: 関数の中に `const` を書けない
+
+### 要素の型を書く `Vec<i32>::new()`(v0.49)
+```
+let mut v = Vec<i32>::new();
+let mut tokens = Vec<Token>::with_capacity(text.len / 3);
+v.push(Vec<u8>::new());                              // 引数やフィールドの中でも同じ
+static mut names: Vec<[u8]> = Vec<[u8]>::new();      // `static` には、もとから型が要る
+```
+**`Vec` の作り方は、要素の型を書くこの2つだけ**。型推論を関数の中だけで止めた(v0.42)ときの決めごとの通り、型を書かない `Vec::new()` と `Vec::with_capacity(n)` は削った。残すと、同じことの書き方が2つになるため。
+```
+error: a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`
+```
+- `let` に型は要らない。書いてもよいが、違えばエラーになる
+- 式の中でも、`Vec<` はいつも型の始まり(型を書く所では前から同じ)。`Vec` という名前の変数を `<` で比べることはできない
+- 書いた型から決まるので、`S { all: Vec<u8>::new(), n: 1 }` のように、型を引数に取る構造体の型引数も決まる
+
+**書き換え**: `examples/` の 14 か所と `self/` の全部。`examples/` の機械語は、どれも1バイトも変わらない。ビルド時間も同じ。`tokens.k` の単語が6つ減ったので、それを数える `count_names.k` の答えは 1399 → 1393 になった。
 
 ### inline fn(v0.3)
 - `inline fn f(...)` は、**呼び出し箇所で必ず展開される**。コンパイラが勝手に展開することはなく、`inline` のない関数も展開されない

@@ -72,7 +72,7 @@ fn next(l: *Lexer) -> Token {
 
 // all tokens of a text; the last one is End
 fn tokens_of(source: *u8) -> Vec<Token> {
-    let mut all: Vec<Token> = Vec::new();
+    let mut all = Vec<Token>::new();
     let mut l = Lexer { text: source, at: 0 };
     loop {
         let t = next(&l);
@@ -103,7 +103,7 @@ fn count(tokens: [Token]) -> Count {
 // A name before a `(` is a call, or a definition if there is a `fn` before the name: a line for each
 // function, with those that it calls. This looks at the tokens around one, so it needs all of them.
 fn functions(tokens: [Token]) {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     for i in 1..tokens.len - 1 {
         let Token::Name(name) = tokens[i] else { continue; };
@@ -121,7 +121,7 @@ struct Open { sign: u8, at: i64 }
 enum Fault { NotOpen(i64), NotClosed(i64), Differ(i64, i64) }       // which tokens
 
 fn pairs(tokens: [Token]) -> Result<(), Fault> {
-    let mut open: Vec<Open> = Vec::new();
+    let mut open = Vec<Open>::new();
     defer free(open.ptr);               // at every `return`; where the stack is by then: `push` may move it
     for t in tokens, i in 0.. {
         let Token::Sign(c) = t else { continue; };

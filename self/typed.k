@@ -19,7 +19,7 @@ fn main() -> i64 {
     let mut paths = args();
     let mut rounds = 0;
     if paths.len > 2 && paths[0] == "--time" { rounds = number_in(paths[1]); paths = paths[2..]; }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     let mut total = 0.0;
     for path in paths {

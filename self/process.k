@@ -217,7 +217,7 @@ fn quote(line: *Vec<u8>, arg: [u8], always: bool) {
 
 // Runs `program` (a path), without input, until it ends. Err: why it does not start.
 fn run_program(a: *Arena, program: [u8], args: [[u8]]) -> Result<Ran, [u8]> {
-    let mut line: Vec<u8> = Vec::new();
+    let mut line = Vec<u8>::new();
     defer free(line.ptr);
     quote(&line, program, true);
     for x in args { line.push(' '); quote(&line, x, false); }

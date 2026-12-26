@@ -784,13 +784,13 @@ fn expand_inline(c: *Check, f: *Func, args: [Arg], pos: Pos) -> Result<V, Fault>
 
 // ---- Vec<T>
 
-// `Vec::new()`, `Vec::with_capacity(n)`
-fn new_list(c: *Check, x: *VariantLit, exp: *Ty, pos: Pos) -> Result<V, Fault> {
+// `Vec<T>::new()`, `Vec<T>::with_capacity(n)`
+fn new_list(c: *Check, x: *VariantLit, pos: Pos) -> Result<V, Fault> {
     let n = x.fields.len;
-    if x.form != Form::Tuple || !(x.name == "new" && n == 0 || x.name == "with_capacity" && n == 1) { return fail(pos, "a `Vec` is made by `Vec::new()` or `Vec::with_capacity(n)`"); }
-    let mut elem: *Ty = null;
-    if exp != null && let Kind::List(e) = exp.kind { elem = e; }
-    if elem == null { return fail(pos, "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"); }
+    let good = x.form == Form::Tuple && (x.name == "new" && n == 0 || x.name == "with_capacity" && n == 1);
+    let Some(list) = x.list else { return fail(pos, NEW_LIST); };
+    if !good { return fail(pos, NEW_LIST); }
+    let ty = resolve(c, list)?;
     let zero = int(c, 0);
     let vals = room::<u32>(c.a, 3);
     for mut x in vals { x = zero; }
@@ -799,11 +799,12 @@ fn new_list(c: *Check, x: *VariantLit, exp: *Ty, pos: Pos) -> Result<V, Fault> {
         if c.term { return Ok(never(c)); }
         if !is_int(v.ty) { return needs_int(c, x.fields[0].value.pos, "the capacity", v.ty); }
         vals[2] = widen(c, v.ty, v.vals[0]);
-        let bytes = times(c, vals[2], bytes_of(elem) as i64);
+        let bytes = times(c, vals[2], bytes_of(elem_of(ty)) as i64);
         vals[0] = call_host(c, c.host.alloc, [bytes][..]);
     }
-    Ok(V { ty: exp, vals: vals })
+    Ok(V { ty: ty, vals: vals })
 }
+static NEW_LIST: [u8] = "a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`";
 
 // Is `base.name(..)` a method of a `Vec`? (Otherwise it calls a function pointer.)
 fn is_list(c: *Check, base: *Expr) -> bool {

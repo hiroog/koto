@@ -701,6 +701,8 @@ fn declaration_errors() {
         ("struct X;\nfn f(x: *X) -> *X { &x[1] }\nfn main() {}", "the size of `X` is not known"),
         ("struct X;\nfn f(x: *X) -> i32 { x.a }\nfn main() {}", "the fields of `X` are not known"),
         ("type A = *B;\ntype B = A;\nfn main() {}", "is defined by itself"),
+        ("static a: Vec<u8> = Vec::new();\nfn main() {}", "error.k:1:21: error: a `Vec` in a `static` is made by `Vec<T>::new()`"),
+        ("static a: Vec<u8> = Vec<i64>::new();\nfn main() {}", "static initializer: expected `Vec<u8>`, found `Vec<i64>`"),
         ("type A = i32;\ntype A = i64;\nfn main() {}", "defined twice"),
         ("const T = true;\nfn main() {}", "write the type: `const T: bool = ..`"),
         ("const BIG = 300;\nfn main() { let x: u8 = BIG; }", "error.k:2:"),
@@ -897,7 +899,7 @@ fn main() {
     let mut b = [0u8; 20];
     let n = format(b[..], "{}", t[0].tok);
     print("{} {}", n, b[..n]);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     out.format("{}{}", Tok::Ident("a"), Num::I8);
     print(out[..]);
     free(out.ptr);
@@ -977,7 +979,7 @@ fn main() {
     let mut count = 0;
     print("{} {}", calls(&count) == Some(1), count);
     print("{} {}", calls(&count) == calls(&count), count);
-    let mut v: Vec<i32> = Vec::new();
+    let mut v = Vec<i32>::new();
     v.push(4);
     print("{} {} {}", v.pop() == Some(4), v.pop() == None, v.len);
     free(v.ptr);
@@ -1143,7 +1145,7 @@ struct P { x: f32, y: i64 }
 struct Lex { out: Vec<P>, names: Vec<[u8]>, n: i32 }
 enum Tree { Leaf(i64), Node(Vec<Tree>), Word([u8]) }
 static mut all: Vec<i32>;
-static mut made: Vec<u8> = Vec::new();
+static mut made: Vec<u8> = Vec<u8>::new();
 static title: [u8] = "title";
 static words: [[u8]; 3] = ["a", "", "ccc"];
 fn fill(v: *Vec<i64>, n: i64) { for i in 0..n { v.push(i * i); } }
@@ -1156,21 +1158,21 @@ fn kind(s: [u8]) -> i32 {
     }
 }
 fn cut(s: [u8]) -> i32 { kind(s[0..s.len - 1]) }
-fn make() -> Vec<i64> { let mut v: Vec<i64> = Vec::with_capacity(3); v.push(5); v }
+fn make() -> Vec<i64> { let mut v = Vec<i64>::with_capacity(3); v.push(5); v }
 fn main() {
-    let mut v: Vec<i64> = Vec::new();
+    let mut v = Vec<i64>::new();
     print(v.len); print(v.cap); print(v.ptr as i64);
     for i in 0..100 { v.push(i); }
     print("{} {} {}", v.len, v.cap, total(v[..]));
-    let mut r: Vec<i64> = Vec::new(); fill(&r, 1000); print(total(r[..])); print(r[999]); print(r[10..13].len);
+    let mut r = Vec<i64>::new(); fill(&r, 1000); print(total(r[..])); print(r[999]); print(r[10..13].len);
     if let Some(x) = r.pop() { print(x); } while r.len > 997 { r.pop(); } print(r.len); r[0] = 7; print(r[0]); r.len = 0; print(total(r[..])); r.push(r.cap); print(r[0]); free(r.ptr);
     let mut l = Lex { .. };
     for i in 0..9 { l.out.push(P { x: 1.5, y: i }); l.names.push("n"); } l.names.push("last");
     let q = &l; q.out.push(P { x: 0.25, y: -1 }); print(q.out.len); print(l.out[9].x); print(l.names[9]); print("[{:6}] [{}]", l.names[0], l.names[9]);
     l.out[2].y += 40; print(l.out[2].y);
     for i in 0..20 { all.push(i as i32); made.push('a' + (i as u8)); } print(all[19]); print(made[..]); print(made[..] == "abcdefghijklmnopqrst");
-    let mut ts: Vec<Tree> = Vec::new(); ts.push(Tree::Leaf(5)); ts.push(Tree::Word("ten")); ts.push(Tree::Word("seven")); let mut top: Vec<Tree> = Vec::new(); top.push(Tree::Node(ts)); top.push(Tree::Leaf(1)); let t = Tree::Node(top); print(sum(&t));
-    let mut nested: Vec<Vec<i32>> = Vec::new(); for i in 0..3 { nested.push(Vec::new()); nested[i].push(i as i32); nested[i].push(3); } print(nested[2][0] + nested[1][1]);
+    let mut ts = Vec<Tree>::new(); ts.push(Tree::Leaf(5)); ts.push(Tree::Word("ten")); ts.push(Tree::Word("seven")); let mut top = Vec<Tree>::new(); top.push(Tree::Node(ts)); top.push(Tree::Leaf(1)); let t = Tree::Node(top); print(sum(&t));
+    let mut nested = Vec<Vec<i32>>::new(); for i in 0..3 { nested.push(Vec<i32>::new()); nested[i].push(i as i32); nested[i].push(3); } print(nested[2][0] + nested[1][1]);
     let mut w = make(); w.push(w[0]); w.push(w.len); print(w[1] + w[2]); for mut x in w { x += 1; } print(w[0]);
     let all_words: [[u8]; 18] = ["", "fn", "let", "if", "else", "while", "return", "continue", "constant1", "a text that is longer than thirty-two bytes", "in", "as", "ax", "whilf", "xhile", "constant2", "donstant1", "a text that is longer than thirty-two bytez"]; for s in all_words { print(kind(s)); }
     print(cut("fnx")); print(title == "title"); print("titlf" == title); print(title != "titl"); print(words[2] == "ccc"); print(words[1] == words[1]); print(words[0] == words[2]);
@@ -1187,7 +1189,10 @@ fn vec_and_text_errors() {
         ("v.push(1);", "cannot assign to `v`: declare it with `let mut`"),
         ("w[0].push(1.5);", "argument of `push`: expected `i32`, found `f64`"),
         ("w.insert(1);", "a `Vec` has `.push(x)`, `.append(s)`, `.format(\"..\", ..)` and `.pop()`, no `.insert()`"),
-        ("let x = Vec::new();", "the type of the elements is not known here: write `let mut v: Vec<T> = Vec::new();`"),
+        ("let x: Vec<i32> = Vec::new();", "a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`"),
+        ("let x = Vec::with_capacity(3);", "a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`"),
+        ("let x = Vec<i32>::with(3);", "a `Vec` is made by `Vec<T>::new()` or `Vec<T>::with_capacity(n)`"),
+        ("let x: Vec<i32> = Vec<i64>::new();", "initializer of `x`: expected `Vec<i32>`, found `Vec<i64>`"),
         ("w.cap = 3;", "cannot assign to a temporary value"),
         ("let a = v.size;", "a `Vec` has `.ptr`, `.len` and `.cap`, no `size`"),
         ("let a: [i32] = v;", "initializer of `a`: expected `[i32]`, found `Vec<i32>` (`v[..]` is a slice of the elements of a `Vec`)"),
@@ -1211,7 +1216,7 @@ fn debug_vec() {
         ("v.pop(); v.pop(); print(v[v.len - 1]);", "index -1 is out of bounds: the length is 0"),
         ("let p = &v[0]; for i in 0..20 { v.push(i); } print(p[0]);", "index 0 of memory that was freed (it had 8 elements)"),
     ].into_iter().enumerate() {
-        let code = format!("fn main() {{\n    let mut v: Vec<i64> = Vec::new(); v.push(5);\n    {line}\n}}\n");
+        let code = format!("fn main() {{\n    let mut v = Vec<i64>::new(); v.push(5);\n    {line}\n}}\n");
         crash_with(&format!("debug_vec{k}"), &code, &["--debug"], 3, &format!("koto: {message}\n  at main (t.k:3)\n"));
     }
 }
@@ -1249,7 +1254,7 @@ fn grow(v: *Vec<i64>) -> i64 {      // changes the `Vec` while the element is in
     n
 }
 fn main() {
-    let mut v: Vec<i64> = Vec::new();
+    let mut v = Vec<i64>::new();
     print("{} {}", or(&v, -1), v.len);
     for i in 0..5 { v.push(i); }
     print("{} {}", sum(&v), v.len);
@@ -1268,7 +1273,7 @@ fn main() {
     v.push(9); let n = 1 + match v.pop() { Some(x) => x, None => 0 } * 2; print(n);
     v.push(4); print(grow(&v)); free(v.ptr);
 
-    let mut t: Vec<T> = Vec::new();
+    let mut t = Vec<T>::new();
     t.push(T::A(2)); t.push(T::A(44)); t.push(T::B("ten")); t.push(T::B("word")); t.push(T::C); t.push(T::D { x: 0.5, y: 6 });
     show(&t);
     let mut s = S { k: 1, .. };
@@ -1278,10 +1283,10 @@ fn main() {
     if let Some(T::A(mut n)) = s.ways.pop() { n = 77; }         // through the pointer: `leaf` itself
     match &leaf { T::A(n) => print(n), _ => {} }
     all.push('a'); all.push('b'); while let Some(c) = all.pop() { print(c); } print(all.len);
-    let mut o: Vec<Option<i32>> = Vec::new(); o.push(None); o.push(Some(3));
+    let mut o = Vec<Option<i32>>::new(); o.push(None); o.push(Some(3));
     while let Some(x) = o.pop() { print(match x { Some(n) => n, None => -1 }); }
-    let mut w: Vec<f32x4> = Vec::new(); w.push(f32x4(1.0, 2.0, 3.0, 4.0)); if let Some(x) = w.pop() { print(hsum(x)); }
-    let mut nested: Vec<Vec<i64>> = Vec::new(); nested.push(Vec::new()); nested[0].push(12); nested[0].push(13);
+    let mut w = Vec<f32x4>::new(); w.push(f32x4(1.0, 2.0, 3.0, 4.0)); if let Some(x) = w.pop() { print(hsum(x)); }
+    let mut nested = Vec<Vec<i64>>::new(); nested.push(Vec<i64>::new()); nested[0].push(12); nested[0].push(13);
     print(match nested[0].pop() { Some(x) => x, None => 0 }); if let Some(mut inner) = nested.pop() { inner.push(1); print(inner.len); } print(nested.len);
 }
 "##;
@@ -1364,7 +1369,7 @@ fn main() {
     let l = P::L(f32x4(1.0, 2.0, 3.0, 4.0));
     print("{} {} {} {}", lane(l), lane(P::M(1, splat(7.0))), lane(P::O([1, 2, 3], &l)), lane(P::Q { at: &l, of: [4, 5, 6] }));
     let other = P::M(1, splat(7.0)); print(lane(P::O([1, 2, 3], &other)));
-    let mut v: Vec<E> = Vec::new(); v.push(E::A(9)); v.push(E::Z); v.push(E::A(1)); v.push(E::B(0.5, 2)); print("{} {}", pop(&v), v.len); free(v.ptr);
+    let mut v = Vec<E>::new(); v.push(E::A(9)); v.push(E::Z); v.push(E::A(1)); v.push(E::B(0.5, 2)); print("{} {}", pop(&v), v.len); free(v.ptr);
     print("{} {} {} {}", first(K::Y, K::X), first(K::X, K::Z), first(K::Y, K::Z), first(K::X, K::X));
     let n = Some(7); let u: u8 = match n { Some(k) => k, None => 0 }; print(u);
     let w: Result<i64, i64> = Ok(1); match w { Ok(q) | Err(q) => { let q = q + 1; print(q); } }
@@ -1888,7 +1893,7 @@ extern fn dead_c(x: i32) -> i32 { x }
 fn dead_a(n: i64) -> i64 { print("dead text {}", n); if n == 0 { 0 } else { dead_b(n - 1) } }
 fn dead_b(n: i64) -> i64 { dead_inline(n) + dead_a(n) + twice(n, dead_inc) }    // each other
 inline fn dead_inline(n: i64) -> i64 { print("dead text"); dead_in_inline(n) }
-fn dead_in_inline(n: i64) -> i64 { let v = args(); let mut t: Vec<u8> = Vec::new(); t.format("dead {}", n); n + v.len + t.len }
+fn dead_in_inline(n: i64) -> i64 { let v = args(); let mut t = Vec<u8>::new(); t.format("dead {}", n); n + v.len + t.len }
 fn dead_inc(x: i64) -> i64 { x + 1 }
 inline fn live_inline(n: i64) -> i64 { in_inline(n) + 1 }
 fn in_inline(n: i64) -> i64 { n * 3 }
@@ -2313,9 +2318,9 @@ struct H { n: i64, out: Vec<u8> }
 static mut log: Vec<u8>;
 fn add(v: *Vec<u8>, s: [u8]) { v.append(s); v.append(", "); }
 fn text(n: i64) -> [u8] { if n == 0 { "" } else { "a text that is longer than thirty-two bytes, so it is copied" } }
-fn local(name: [u8]) -> i64 { let mut v: Vec<u8> = Vec::new(); v.append("fn "); v.append(name); v.append("("); let n = v.len; free(v.ptr); n }
+fn local(name: [u8]) -> i64 { let mut v = Vec<u8>::new(); v.append("fn "); v.append(name); v.append("("); let n = v.len; free(v.ptr); n }
 fn main() {
-    let mut v: Vec<u8> = Vec::new();
+    let mut v = Vec<u8>::new();
     v.append(""); print("{} {}", v.len, v.cap);
     v.append(v[..]); print("{} {}", v.len, v.cap);
     v.append("let "); v.append("x"); v.append(" ="); v.append("abc"); v.append("0123456789abcdefg"); v.push(';');
@@ -2324,13 +2329,13 @@ fn main() {
     v.append(v[..]); print("{} {} {}", v[..], v.len, v.cap);
     v.append(v[2..5]); print(v[v.len - 5..]);
     v.len = 0; add(&v, "one"); add(&v, text(1)); add(&v, text(0)); print(v[..]);
-    let mut ps: Vec<P> = Vec::new(); let two = [P { a: 1, b: 1.5 }, P { a: 2, b: 2.5 }];
+    let mut ps = Vec<P>::new(); let two = [P { a: 1, b: 1.5 }, P { a: 2, b: 2.5 }];
     ps.append(two[..]); ps.append(ps[..]); ps.append(ps[1..]);
     print("{} {} {} {}", ps.len, ps.cap, ps[6].a, ps[4].b);
     let mut h = H { .. }; h.out.append("in a field"); h.out.append(h.out[2..]); print(h.out[..]);
     log.append("static"); log.append(log[0..3]); print(log[..]);
     print(local("main"));
-    let mut big: Vec<i64> = Vec::new(); big.push(1); for i in 0..12 { big.append(big[..]); } print("{} {}", big.len, big[4095]);
+    let mut big = Vec<i64>::new(); big.push(1); for i in 0..12 { big.append(big[..]); } print("{} {}", big.len, big[4095]);
     free(v.ptr); free(ps.ptr); free(h.out.ptr); free(log.ptr); free(big.ptr);
 }
 "#;
@@ -2353,12 +2358,12 @@ fn append() {
         ("v.append();", "`append` takes 1 argument(s), 0 given"),
         ("let a = [1i32]; v.append(a[..]);", "argument of `append`: expected `[u8]`, found `[i32]`"),
         ("let w = v; w.append(\"a\");", "`w`"),
-        ("let mut w: Vec<i32> = Vec::new(); w.append(\"a\");", "argument of `append`: expected `[i32]`"),
+        ("let mut w = Vec<i32>::new(); w.append(\"a\");", "argument of `append`: expected `[i32]`"),
     ] {
-        let e = compile_error(&d, &format!("fn main() {{ let mut v: Vec<u8> = Vec::new(); {code} }}\n"));
+        let e = compile_error(&d, &format!("fn main() {{ let mut v = Vec<u8>::new(); {code} }}\n"));
         assert!(e.contains(want), "{code}: {e}");
     }
-    let src = source(&d, "freed.k", "fn main() {\n let mut v: Vec<u8> = Vec::new(); v.append(\"abc\"); let old = v[..]; free(v.ptr);\n let mut w: Vec<u8> = Vec::new();\n w.append(old); }");
+    let src = source(&d, "freed.k", "fn main() {\n let mut v = Vec<u8>::new(); v.append(\"abc\"); let old = v[..]; free(v.ptr);\n let mut w = Vec<u8>::new();\n w.append(old); }");
     for o in both_with(&src, &d, &["--debug"]) {
         let e = text(&o.stderr);
         assert!(e.contains("of memory that was freed") && e.contains("freed.k:4"), "{e}");
@@ -2377,7 +2382,7 @@ struct H { n: i64, out: Vec<u8> }
 static mut log: Vec<u8>;
 fn line(v: *Vec<u8>, name: [u8], n: i64) { v.format("{:4}|{}\n", name, n); }
 fn main() {
-    let mut v: Vec<u8> = Vec::new();
+    let mut v = Vec<u8>::new();
     v.format(""); print("{} {}", v.len, v.cap);
     v.format("{} {:.2} {:04x} {{}} {}", -5, 1.5, 255, "text"); print("{} {} {}", v[..], v.len, v.cap);
     v.format("<{}>", v[..]); print("{} {} {}", v[..], v.len, v.cap);
@@ -2387,9 +2392,9 @@ fn main() {
     v.len = 0; line(&v, "ab", 7); line(&v, "abcde", -7); print(v[..v.len - 1]);
     // more than the 512 bytes that the runtime collects, and exactly full
     v.len = 0; for i in 0..100 { v.format("{:06},", i); } print("{} {}", v.len, v[690..]);
-    let mut w: Vec<u8> = Vec::with_capacity(4); w.format("{}", 1234); print("{} {} {}", w[..], w.len, w.cap);
+    let mut w = Vec<u8>::with_capacity(4); w.format("{}", 1234); print("{} {} {}", w[..], w.len, w.cap);
     w.format("{}{}", v[..], w[..]); print("{} {} {}", w.len, w.cap, w[w.len - 8..]);
-    let mut u: Vec<u8> = Vec::new(); for i in 0..300 { u.format("日本"); } print("{} {}", u.len, u[1794..]);
+    let mut u = Vec<u8>::new(); for i in 0..300 { u.format("日本"); } print("{} {}", u.len, u[1794..]);
     let mut h = H { .. }; h.out.format("{}", h.n); h.out.push('!'); print(h.out[..]);
     log.format("{}{}", 1, 2); print(log[..]);
     free(v.ptr); free(w.ptr); free(u.ptr); free(h.out.ptr); free(log.ptr);
@@ -2424,10 +2429,10 @@ fn append_format() {
         ("v.format();", "the text is a string literal"),
         ("v.format(\"{}\");", "has 1 `{}`, but 0 value(s)"),
         ("v.format(\"{:c}\", 65);", "cannot print `i64` as a character (`{:c}` takes a `u8`)"),
-        ("let mut w: Vec<i32> = Vec::new(); w.format(\"a\");", "`format` writes text into a `Vec<u8>`, found `Vec<i32>`"),
+        ("let mut w = Vec<i32>::new(); w.format(\"a\");", "`format` writes text into a `Vec<u8>`, found `Vec<i32>`"),
         ("let w = v; w.format(\"a\");", "`w`"),
     ] {
-        let e = compile_error(&d, &format!("fn main() {{ let mut v: Vec<u8> = Vec::new(); {code} }}\n"));
+        let e = compile_error(&d, &format!("fn main() {{ let mut v = Vec<u8>::new(); {code} }}\n"));
         assert!(e.contains(want), "{code}: {e}");
     }
 }
@@ -2532,9 +2537,9 @@ extern fn fclose(file: *void) -> i32;       // declared by file.k, too
 fn tell(what: [u8], r: Result<(), *u8>) { match r { Ok(()) => print("{}: ok", what), Err(why) => print("{}: {}", what, why) } }
 fn main() {
     let dir = args()[0];
-    let mut name: Vec<u8> = Vec::new();
+    let mut name = Vec<u8>::new();
     name.format("{}/日本語 é.bin", dir);
-    let mut all: Vec<u8> = Vec::new();
+    let mut all = Vec<u8>::new();
     for i in 0..300000 { all.push((i * 7 % 256) as u8); }
     tell("large", write_file(name[..], all[..]));
     if let Ok(s) = read_file(name[..]) { print("{} {} {}", s.len, s == all[..], s.ptr[s.len]); free(s.ptr); }
@@ -2576,7 +2581,7 @@ inline fn by_key(a: N, b: N) -> bool { a.key < b.key }
 fn main() {
     let mut a = Arena { .. };
     let mut bad = 0;
-    let mut bytes: Vec<[u8]> = Vec::new();
+    let mut bytes = Vec<[u8]>::new();
     for i in 0..5000 {
         let p = keep_one(&a, P { a: 1, b: i as f64, c: 7 });
         let s = keep::<u8>(&a, "abc");
@@ -2912,7 +2917,7 @@ fn main() -> i64 {
     let mut o = Some(4);
     if let Some(mut n) = o { n += 1; }
     if let Some(n) = through(&o) { print(n); }
-    let mut v: Vec<i64> = Vec::new();
+    let mut v = Vec<i64>::new();
     for x in 1..6 { v.push(x); } v.push(200); v.push(7);
     print(sum(&v));
     if let 1..=3 = v[1] { print("range"); }
@@ -2972,7 +2977,7 @@ fn main() {
     print("{} {} {}", risky(Some(1), Some(Some(2))) == Some(2), risky(Some(1), None) == None, risky(None, None) == Some(0));
     print("{} {} {}", area(Shape::Rect { w: 4, h: 3 }), area(Shape::Pair(2, 3)), area(Shape::Dot));
     if bigger(Some(3), 2) && !bigger(Some(3), 3) && let None = get(0) { print("bigger"); }
-    let mut v: Vec<i64> = Vec::new(); v.push(1); v.push(7); v.push(4); print(last(&v)); print(v.len);
+    let mut v = Vec<i64>::new(); v.push(1); v.push(7); v.push(4); print(last(&v)); print(v.len);
     print("{} {} {}", text("b", Some("xy")), text("b", Some("x")), text("c", Some("xy")));
     let mut o = Some(5);
     if let Some(mut n) = o && n > 4 { n += 10; }
@@ -3096,7 +3101,7 @@ fn early(n: i64) -> i64 {
 }
 fn chk(n: i64) -> Result<i64, F> { if n > 3 { Err(F::Bad(n)) } else { Ok(n) } }
 fn tries(n: i64) -> Result<i64, F> {
-    let mut v: Vec<i64> = Vec::new();
+    let mut v = Vec<i64>::new();
     defer free(v.ptr);
     for i in 0..100 { v.push(i); }
     defer print("len {}", v.len);
@@ -3396,7 +3401,7 @@ fn main() {
     let t = format(arena::room, &a, "{:.2} {:c} {:08x} {}", 1.5, 'x', 255, s);
     print("{}|{}|{}", s, t, t.ptr as i64 - s.ptr as i64 - s.len);
     print("[{}] [{}]", format(arena::room, &a, ""), format(arena::room, &a, "plain {{}}"));
-    let mut all: Vec<[u8]> = Vec::new(); defer free(all.ptr);
+    let mut all = Vec<[u8]>::new(); defer free(all.ptr);
     for i in 0..3000 { all.push(format(arena::room, &a, "name {}", i)); }
     let mut bad = 0;
     for x in all, i in 0.. { let mut b = [0u8; 32]; let n = format(b[..], "name {}", i); if x != b[..n] { bad += 1; } }
@@ -3407,7 +3412,7 @@ fn main() {
     print("{} {}", f.used, b[9]);
     let mut c = [0u8; 20];
     print("{}", format(long, &c[0], "{}!", "long"));
-    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut v = Vec<u8>::new(); defer free(v.ptr);
     v.append("first ");
     print("{}|{}", format(at_end, &v, "{}.", 1), v[..]);
     print("{} {}", line(arena::room, &a, 3), show(arena::room, &a, 4)); let mut n = 0;
@@ -3416,7 +3421,7 @@ fn main() {
 }
 fn more() {
     let mut a = arena::Arena { .. }; defer arena::release(&a);
-    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut v = Vec<u8>::new(); defer free(v.ptr);
     let mut bad = 0;
     for i in 0..300 {
         let t = format(arena::room, &a, "{}é", v[..]);
@@ -3477,7 +3482,7 @@ fn main() {
     print("{} {} {} {}", names(["a", p][..]), names(["a", "b"][..]), names::<[u8]>(["a", "b"][..]), sum([5i16; 4][..]));
     print("{} {}", first([0; 3][..]), down(10));
     print(total([G { t: "ab", k: 1 }, G { t: "c", k: 2 }][..]));
-    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut v = Vec<u8>::new(); defer free(v.ptr);
     v.append(['a', 'b', 'c'][..]); v.append([100, 101][1..]); print(v[..]);
     let mut t = 0;
     for i in 0..1000 { let s = same([i, i * 2][..]); t += s[0] + s[1]; }
@@ -3549,7 +3554,7 @@ fn main() {
     let s = made(&a, "{}-{}", name, 12); let long = made(&a, "{}{}{}", l.out[..100], s, l.out[..100]);
     print("{} {} {}", s, long.len, long[100..107]);
     let mut b = [0u8; 12]; print("{} {}", into(b[..], "{}", "0123456789"), b[..]);
-    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut v = Vec<u8>::new(); defer free(v.ptr);
     print(count(&v, "{}", 123)); print(count(&v, "{}{}", v[..], v[..])); print(v[..]);
     print(need(Some(4), "x")); need(None, "y");
 }
@@ -3605,10 +3610,10 @@ fn sum<T>(l: [T], none: T) -> T { let mut n = none; for x in l { n += x; } n }
 fn all(v: *Vec<i32>) -> i32 { let mut n = 0i32; for x in v[0] { n += x; } for x in v[0][1..] { n += x * 100; } n }
 fn grow(v: *Vec<i32>) { for mut x in v[0] { x += 1; } v.append(v[0][..]); }
 fn main() {
-    let mut v: Vec<u8> = Vec::new(); defer free(v.ptr);
+    let mut v = Vec<u8>::new(); defer free(v.ptr);
     v.append("some text"); let p = &v;
     print("{}|{}|{}", tail(p, 5), p[0][..], p[0][4..].len);
-    let mut n: Vec<i32> = Vec::new(); defer free(n.ptr);
+    let mut n = Vec<i32>::new(); defer free(n.ptr);
     n.append([1, 2, 3][..]); print(all(&n)); grow(&n); print("{} {}", n.len, sum(n[..], 0));
     print(sum((&n)[0][3..], 0));
     let mut s = v[..4]; let b = B { all: &n, s: &s };
@@ -3638,10 +3643,10 @@ fn main() {
         ("let v = &n; for x in v { }", "this is a pointer to a `Vec<i32>`: go over what it points to (`p[0]`)"),
         ("let v = &a; for x in v { }", "this is a pointer to a `[i64; 3]`: go over"),
     ] {
-        let e = compile_error(&d, &format!("fn main() {{ let mut a = [1, 2, 3]; let mut n: Vec<i32> = Vec::new(); {line} }}"));
+        let e = compile_error(&d, &format!("fn main() {{ let mut a = [1, 2, 3]; let mut n = Vec<i32>::new(); {line} }}"));
         assert!(e.contains(want), "{line}: {e}");
     }
-    let src = source(&d, "range.k", "fn main() { let mut n: Vec<i32> = Vec::new(); n.push(1);\n let v = &n; print(v[0][9..].len); }");
+    let src = source(&d, "range.k", "fn main() { let mut n = Vec<i32>::new(); n.push(1);\n let v = &n; print(v[0][9..].len); }");
     for o in both_with(&src, &d, &["--debug"]) {
         let e = text(&o.stderr);
         assert!(e.contains("range 9..1 is out of bounds") && e.contains("range.k:2"), "{e}");

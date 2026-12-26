@@ -540,6 +540,7 @@ impl<'a> Walk<'a> {
             }
             ExprKind::Variant(v) => {
                 self.rename(self.types, &mut v.ty, pos)?;
+                v.list.iter_mut().try_for_each(|t| self.ty(t))?;
                 v.fields.iter_mut().try_for_each(|f| self.expr(&mut f.1))
             }
             ExprKind::Cast(x, t) => {

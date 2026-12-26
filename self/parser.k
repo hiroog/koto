@@ -43,7 +43,7 @@ fn shown_tok(a: *Arena, t: Tok) -> [u8] {
         Tok::Int(n, num, digits) => format(room, a, "Int({}, {}, {})", n, shown_num(a, num), digits),
         Tok::Float(x, num) => format(room, a, "Float({}, {})", x, shown_num(a, num)),
         Tok::Str(s) => {
-            let mut all: Vec<u8> = Vec::new();
+            let mut all = Vec<u8>::new();
             defer free(all.ptr);
             for c in s, i in 0.. { if i > 0 { all.append(", "); } all.format("{}", c); }
             format(room, a, "Str([{}])", all[..])
@@ -1000,8 +1000,8 @@ fn fields(p: *Parser) -> Result<Fields, Fault> {
 }
 
 // after `ty::name`
-fn variant(p: *Parser, of: [u8], name: [u8], pos: Pos, ns: bool) -> Result<*Expr, Fault> {
-    let mut v = VariantLit { ty: of, name: name, .. };
+fn variant(p: *Parser, of: [u8], list: Option<*Type>, name: [u8], pos: Pos, ns: bool) -> Result<*Expr, Fault> {
+    let mut v = VariantLit { ty: of, list: list, name: name, .. };
     if eat(p, Tok::LParen) {
         v.form = Form::Tuple;
         for x in call_args(p)? { add(p.a, &v.fields, FieldValue { name: nth(p, v.fields.len), value: x }); }
@@ -1037,11 +1037,18 @@ fn named(p: *Parser, name: [u8], pos: Pos, ns: bool) -> Result<*Expr, Fault> {
     let path = at(p, Tok::ColonColon);
     if path && let Tok::Ident(_) = peek_at(p, 1) {
         bump(p);
-        return variant(p, name, ident(p)?, pos, ns);
+        return variant(p, name, None, ident(p)?, pos, ns);
+    }
+    // `Vec<T>::new()`: here, too, `Vec<` starts a type
+    if name == "Vec" && eat(p, Tok::Lt) {
+        let elem = ty(p)?;
+        close_angle(p)?;
+        expect(p, Tok::ColonColon)?;
+        return variant(p, "Vec<T>", Some(keep_one(p.a, Type::List(elem))), ident(p)?, pos, true);
     }
     if let Some(of) = owner(name) {
         if path { return stop(p, pos, "`{}` takes no type here: give the variable one, `let x: {}<..> = ..`", name, of); }
-        return variant(p, of, name, pos, true);
+        return variant(p, of, None, name, pos, true);
     }
     // call: name(...) or name::<T, U>(...)
     let mut types: [*Type] = none();

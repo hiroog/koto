@@ -228,7 +228,10 @@ impl Names {
                 self.block(then);
                 els.iter().for_each(|x| self.expr(x));
             }
-            ExprKind::Variant(v) => v.fields.iter().for_each(|f| self.expr(&f.1)),
+            ExprKind::Variant(v) => {
+                v.list.iter().for_each(|t| self.ty(t));
+                v.fields.iter().for_each(|f| self.expr(&f.1));
+            }
             ExprKind::Match(on, arms) => {
                 self.expr(on);
                 for a in arms {

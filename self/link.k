@@ -70,7 +70,7 @@ fn load_cached(a: *Arena) -> Option<Toolchain> {
 }
 
 fn save_cached(a: *Arena, t: Toolchain) {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     out.format("link={}\n", t.link);
     if t.lld.len > 0 { out.format("lld={}\n", t.lld); }

@@ -38,7 +38,7 @@ fn names_of(out: *Vec<u8>, name: [u8], variants: [[u8]]) {
 }
 
 fn main() {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     names_of(&out, "Op", ["Add", "Sub", "Mul"][..]);
     print(out[..]);

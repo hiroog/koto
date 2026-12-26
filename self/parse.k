@@ -14,7 +14,7 @@ fn number_in(s: [u8]) -> i64 { let mut n = 0; for c in s { n = n * 10 + (c - '0'
 // lexes and parses it: the two times are added to `times`
 fn read(a: *Arena, source: [u8], times: *[f64; 2]) -> Result<Program, Fault> {
     let start = clock();
-    let mut tokens: Vec<Token> = Vec::with_capacity(source.len / 3);
+    let mut tokens = Vec<Token>::with_capacity(source.len / 3);
     defer free(tokens.ptr);
     lex(a, source, 0, &tokens)?;
     let between = clock();
@@ -30,7 +30,7 @@ fn main() -> i64 {
     let mut paths = args();
     let mut rounds = 0;
     if paths.len > 2 && paths[0] == "--time" { rounds = number_in(paths[1]); paths = paths[2..]; }
-    let mut sources: Vec<[u8]> = Vec::new();
+    let mut sources = Vec<[u8]>::new();
     defer { for s in sources { free(s.ptr); } free(sources.ptr); }
     for path in paths {
         match read_file(path) {
@@ -50,7 +50,7 @@ fn main() -> i64 {
         print("lexer {:.3} ms, parser {:.3} ms", best[0] * 1000.0, best[1] * 1000.0);
         return 0;
     }
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     let mut times = [0.0; 2];
     for s in sources, i in 0.. {

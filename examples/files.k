@@ -9,7 +9,7 @@ extern fn remove(path: *u8) -> i32;
 
 // The lines of a text; they are parts of it. After a `\n` at the end there is no other line.
 fn lines_of(text: [u8]) -> Vec<[u8]> {
-    let mut all: Vec<[u8]> = Vec::new();
+    let mut all = Vec<[u8]>::new();
     let mut start = 0;
     for c in text, i in 0.. {
         if c == '\n' { all.push(text[start..i]); start = i + 1; }
@@ -25,7 +25,7 @@ fn sort_file(path: [u8]) -> Result<i64, *u8> {
     let lines = lines_of(text);
     defer free(lines.ptr);
     sort(lines[..], less);
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec<u8>::new();
     defer free(out.ptr);
     for l in lines { out.append(l); out.push('\n'); }
     write_file(path, out[..])?;
@@ -43,7 +43,7 @@ fn main() -> i64 {
     // a file of our own in the directory for such files
     let temp = getenv("TEMP");
     if temp == null { print("there is no TEMP"); return 1; }
-    let mut path: Vec<u8> = Vec::new();
+    let mut path = Vec<u8>::new();
     defer free(path.ptr);
     path.format("{}\\koto files example.txt\0", temp);
     let name = path[..path.len - 1];        // the 0 is for `remove`
