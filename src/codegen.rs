@@ -940,16 +940,67 @@ impl Types {
         matches!(t, Ty::FnPtr(ps, r) if self.c_sig(module, ps, r, true, Pos { line: 1, col: 1, file: 0 }, "").is_err())
     }
 
-    // What a C function gets of a value, or gives back (see c_sig): a register, or the address
-    // of so many bytes
-    fn passed(&self, t: &Ty) -> (Option<ir::Type>, u32) {
+    // What a C function gets of a value, or gives back (see c_sig): registers, or so many bytes
+    // in memory
+    fn passed(&self, module: &dyn Module, t: &Ty) -> (Vec<ir::Type>, u32) {
         match t {
-            Ty::Struct(_) => match self.size_align(t).0 {
-                size @ (1 | 2 | 4 | 8) => (ir::Type::int(size as u16 * 8), 0),
-                size => (None, size),
+            Ty::Struct(_) if !for_windows(module) => match self.sysv_parts(t) {
+                Some(parts) => (parts.into_iter().map(|p| p.1).collect(), 0),
+                None => (Vec::new(), self.size_align(t).0),
             },
-            _ => (Self::scalar_ir(t), 0),
+            Ty::Struct(_) => match self.size_align(t).0 {
+                size @ (1 | 2 | 4 | 8) => (ir::Type::int(size as u16 * 8).into_iter().collect(), 0),
+                size => (Vec::new(), size),
+            },
+            _ => (Self::scalar_ir(t).into_iter().collect(), 0),
         }
+    }
+
+    // The numbers in a value as C sees them, by offset. Not the same as `leaves`, where one
+    // place that several variants of an enum share is an integer if their types differ.
+    fn c_leaves(&self, t: &Ty, base: u32, out: &mut Vec<(u32, ir::Type)>) {
+        match t {
+            Ty::Struct(i) => self.struct_info(*i).fields.iter().for_each(|f| self.c_leaves(&f.ty, base + f.offset, out)),
+            Ty::Array(e, n) => (0..*n).for_each(|k| self.c_leaves(e, base + k * self.size_align(e).0, out)),
+            Ty::Enum(i, None) => {
+                self.c_leaves(&self.tag(*i).ty, base, out);
+                let fields = self.info(*i).variants.iter().flat_map(|v| &v.fields);
+                fields.for_each(|f| self.c_leaves(&f.ty, base + f.offset, out));
+            }
+            _ => self.leaves(t, base, out),
+        }
+    }
+
+    // System V: the registers that a struct travels in, each with the offset of what it holds.
+    // None: in memory, as everything larger than 16 bytes. Each 8 bytes are one register: for
+    // floats if there are only floats in them, else for integers. A vector is one register.
+    fn sysv_parts(&self, t: &Ty) -> Option<Vec<(u32, ir::Type)>> {
+        let (size, _) = self.size_align(t);
+        if size > 16 {
+            return None;
+        }
+        let mut leaves = Vec::new();
+        self.c_leaves(t, 0, &mut leaves);
+        if let Some(&v) = leaves.iter().find(|l| l.1.is_vector()) {
+            return Some(vec![v]); // nothing else has room
+        }
+        let mut parts = Vec::new();
+        for at in (0..size).step_by(8) {
+            let mut here = leaves.iter().filter(|l| l.0 / 8 == at / 8).peekable();
+            if here.peek().is_none() {
+                continue; // there are only empty structs in it
+            }
+            let floats = here.all(|l| l.1.is_float());
+            parts.push((at, match (floats, size - at) {
+                (true, 4) => types::F32,
+                (true, _) => types::F64,
+                (false, 1) => types::I8,
+                (false, 2) => types::I16,
+                (false, 4) => types::I32,
+                (false, _) => types::I64,
+            }));
+        }
+        Some(parts)
     }
 
     // Signature of a function with the platform C calling convention, and how each koto
@@ -957,7 +1008,7 @@ impl Types {
     // 1, 2, 4 or 8 bytes travels as one integer register (argument or return value);
     // any other struct argument is copied to the caller's stack and passed by address;
     // any other struct return value is written to a caller buffer whose address is a
-    // hidden first argument.
+    // hidden first argument. For Linux see sysv_sig.
     fn c_sig(&self, module: &dyn Module, params: &[Ty], ret: &Ty, structs: bool, pos: Pos, what: &str) -> R<(ir::Signature, CAbi)> {
         let mut sig = module.make_signature();
         let ptr = module.target_config().pointer_type();
@@ -983,11 +1034,14 @@ impl Types {
             if !structs {
                 return err(pos, format!("{what}: struct `{}` by value is supported only when calling C (pass a pointer instead)", self.show(t)));
             }
-            if !for_windows(module) {
-                return err(pos, format!("{what}: struct `{}` by value is not supported for Linux yet (pass a pointer instead)", self.show(t)));
-            }
             Ok(())
         };
+        if !for_windows(module) {
+            for t in params.iter().chain([ret]).filter(|t| matches!(t, Ty::Struct(_))) {
+                check_struct(t)?;
+            }
+            return self.sysv_sig(sig, params, ret, &scalar, pos, what);
+        }
         let mut abi = CAbi { params: Vec::new(), ret: RetAbi::Unit };
         match ret {
             Ty::Unit | Ty::Never => {}
@@ -1029,6 +1083,86 @@ impl Types {
         }
         Ok((sig, abi))
     }
+
+    // The same for Linux, by the rules of System V: a struct of up to 16 bytes travels in one or
+    // two registers (see sysv_parts). A larger argument, or one for which there are not enough
+    // registers left, is copied to the stack; a larger return value is written to a buffer of
+    // the caller, whose address is a hidden first argument.
+    fn sysv_sig(&self, mut sig: ir::Signature, params: &[Ty], ret: &Ty, scalar: &dyn Fn(&Ty) -> R<AbiParam>, pos: Pos, what: &str) -> R<(ir::Signature, CAbi)> {
+        let is_struct = |t: &Ty| matches!(t, Ty::Struct(_));
+        // An `f32x8` and nothing else: with AVX (-mavx), C has it in one register of 32 bytes,
+        // which Cranelift does not know, and without AVX in memory.
+        let only_vector = |t: &Ty| {
+            let mut leaves = Vec::new();
+            self.c_leaves(t, 0, &mut leaves);
+            self.size_align(t) == (32, 32) && leaves.len() == 2 && leaves.iter().all(|l| l.1.is_vector())
+        };
+        for t in params.iter().chain([ret]).filter(|t| is_struct(t)) {
+            if only_vector(t) {
+                return err(pos, format!("{what}: struct `{}` by value is not supported for Linux: how C passes a single vector of 32 bytes depends on its compiler options (pass a pointer instead)", self.show(t)));
+            }
+        }
+        // C may read such an argument with instructions that need its alignment, and Cranelift
+        // keeps the stack only at a multiple of 16
+        if let Some(t) = params.iter().find(|t| is_struct(t) && self.size_align(t).1 > 16) {
+            return err(pos, format!("{what}: struct `{}` as an argument by value is not supported for Linux: it has to be at a multiple of {} on the stack (pass a pointer instead)", self.show(t), self.size_align(t).1));
+        }
+        let mut abi = CAbi { params: Vec::new(), ret: RetAbi::Unit };
+        let (mut ints, mut floats, mut stack) = (6usize, 8usize, 0u32); // registers left; bytes on the stack
+        match ret {
+            Ty::Unit | Ty::Never => {}
+            Ty::Struct(_) => match self.sysv_parts(ret) {
+                Some(parts) => {
+                    sig.returns.extend(parts.iter().map(|p| AbiParam::new(p.1)));
+                    abi.ret = RetAbi::Parts(parts);
+                }
+                None => {
+                    sig.params.push(AbiParam::new(types::I64));
+                    ints -= 1;
+                    abi.ret = RetAbi::Sret;
+                }
+            },
+            t => {
+                sig.returns.push(scalar(t)?);
+                abi.ret = RetAbi::Scalar;
+            }
+        }
+        for p in params {
+            if !is_struct(p) {
+                let to = scalar(p)?;
+                let left = if to.value_type.is_int() { &mut ints } else { &mut floats };
+                match *left {
+                    0 => stack += 8,
+                    _ => *left -= 1,
+                }
+                sig.params.push(to);
+                abi.params.push(ArgAbi::Scalar);
+                continue;
+            }
+            // all of it in registers, or nothing
+            if let Some(parts) = self.sysv_parts(p) {
+                let n = parts.iter().filter(|p| p.1.is_int()).count();
+                if n <= ints && parts.len() - n <= floats {
+                    ints -= n;
+                    floats -= parts.len() - n;
+                    sig.params.extend(parts.iter().map(|p| AbiParam::new(p.1)));
+                    abi.params.push(ArgAbi::Parts(parts));
+                    continue;
+                }
+            }
+            let (size, align) = self.size_align(p);
+            let on_stack = |size: u32| AbiParam::special(types::I64, ir::ArgumentPurpose::StructArgument(size));
+            let gap = stack.next_multiple_of(align.max(8)) != stack;
+            if gap {
+                sig.params.push(on_stack(8)); // Cranelift puts one right after the other
+                stack += 8;
+            }
+            sig.params.push(on_stack(size.next_multiple_of(8)));
+            stack += size.next_multiple_of(8);
+            abi.params.push(ArgAbi::OnStack { gap });
+        }
+        Ok((sig, abi))
+    }
 }
 
 // How koto values are passed to / returned from a C-convention function (see Types::c_sig).
@@ -1037,6 +1171,9 @@ enum ArgAbi {
     Scalar,
     InReg(ir::Type), // small struct, packed into one integer
     ByRef,           // struct copied to a stack slot; its address is passed
+    // for Linux:
+    Parts(Vec<(u32, ir::Type)>), // struct in registers: what is at these offsets
+    OnStack { gap: bool }, // struct copied to where the arguments are on the stack; after 8 unused bytes?
 }
 
 #[derive(Clone, Debug)]
@@ -1045,6 +1182,7 @@ enum RetAbi {
     Scalar,
     InReg, // small struct in one integer register
     Sret,  // hidden first argument: where the callee writes the struct
+    Parts(Vec<(u32, ir::Type)>), // for Linux: struct in registers, as in ArgAbi
 }
 
 #[derive(Clone, Debug)]
@@ -1534,7 +1672,7 @@ fn lower_program(module: &mut dyn Module, prog: &Program, opts: &Options, c_entr
             Some(&x) => {
                 let x = &prog.externs[x];
                 let f = &fns[&x.name];
-                let passed = |ps: &[Ty], r: &Ty| ps.iter().chain([r]).map(|t| types.passed(t)).collect::<Vec<_>>();
+                let passed = |ps: &[Ty], r: &Ty| ps.iter().chain([r]).map(|t| types.passed(&*module, t)).collect::<Vec<_>>();
                 if passed(&params, &ret) != passed(&f.params, &f.ret) {
                     return differs(x, f, "; C would get different values from these, so one of them is wrong");
                 }
@@ -4230,6 +4368,16 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     flat.push(self.b.ins().stack_load(types::I64, *t, ss, 0));
                 }
                 ArgAbi::ByRef => flat.push(self.put_in_slot(a.clone())),
+                ArgAbi::Parts(parts) => {
+                    let ss = self.spill(a);
+                    flat.extend(parts.iter().map(|&(off, t)| self.b.ins().stack_load(types::I64, t, ss, off as i32)));
+                }
+                ArgAbi::OnStack { gap } => {
+                    let ss = self.spill(a);
+                    let from = self.b.ins().stack_addr(types::I64, ss, 0);
+                    flat.extend(gap.then_some(from)); // whatever is there
+                    flat.push(from);
+                }
             }
         }
         let inst = match callee {
@@ -4237,13 +4385,20 @@ impl<'a, 'f> FnCx<'a, 'f> {
             Callee::Indirect(sig, addr) => self.b.ins().call_indirect(sig, addr, &flat),
         };
         let res = self.b.inst_results(inst).to_vec();
-        match abi.ret {
+        match &abi.ret {
             RetAbi::Unit if *ret == Ty::Never => self.no_return(),
             RetAbi::Unit => V::unit(),
             RetAbi::Scalar => V::one(ret.clone(), res[0]),
             RetAbi::InReg => {
                 let ss = self.slot(8, 8);
                 self.b.ins().stack_store(types::I64, res[0], ss, 0);
+                self.unspill(ret, ss)
+            }
+            RetAbi::Parts(parts) => {
+                let ss = self.slot(16, 16);
+                for (&(off, _), &x) in parts.iter().zip(&res) {
+                    self.b.ins().stack_store(types::I64, x, ss, off as i32);
+                }
                 self.unspill(ret, ss)
             }
             RetAbi::Sret => self.read(&Place::Mem { ty: ret.clone(), addr: sret.unwrap(), off: 0, ro: None }),

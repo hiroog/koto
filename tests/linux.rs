@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(not(windows))]
+#[path = "linux/structs.rs"]
+mod structs;
+
 const KOTO: &str = env!("CARGO_BIN_EXE_koto");
 
 const PROGRAM: &str = "extern fn puts(s: *u8) -> i32;
@@ -141,6 +145,52 @@ mod run {
         }
     }
 
+    fn cc(args: &[&str], from: &[&Path], to: &Path) {
+        let o = Command::new("cc").args(args).args(from).arg("-o").arg(to).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    // Structs by value, as arguments and as return values: both sides check what they get.
+    #[test]
+    fn structs_by_value() {
+        let (k, c) = structs::program();
+        std::fs::create_dir_all(to("structs")).unwrap();
+        let (from_k, from_c) = (to("structs/a.k"), to("structs/a.c"));
+        std::fs::write(&from_k, k).unwrap();
+        std::fs::write(&from_c, c).unwrap();
+        let others: PathBuf = program("values.c");
+        let objs = [("speed", "--opt=speed"), ("none", "--opt=none")].map(|(name, flag)| {
+            ["structs/a.k", "values.k"].map(|p| {
+                let obj = to(&format!("structs/{name}_{}.o", p.len()));
+                let o = koto(&if p == "values.k" { program(p) } else { to(p) }, &obj, &[flag]);
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+                obj
+            })
+        });
+        // with AVX, C uses instructions that need vectors at a multiple of 32
+        let mut levels = vec![("O0", vec!["-O0"]), ("O2", vec!["-O2"])];
+        if std::arch::is_x86_feature_detected!("avx2") {
+            levels.push(("avx2", vec!["-O2", "-mavx2"]));
+        }
+        std::thread::scope(|s| {
+            for (level, flags) in &levels {
+                for (n, source) in [&from_c, &others].into_iter().enumerate() {
+                    let objs = &objs;
+                    s.spawn(move || {
+                        let c = to(&format!("structs/c{n}_{level}.o"));
+                        cc(&[&flags[..], &["-c", "-Wno-psabi"]].concat(), &[source], &c);
+                        for (k, of) in objs.iter().enumerate() {
+                            let exe = to(&format!("structs/{n}_{level}_{k}"));
+                            cc(&[], &[&c, &of[n]], &exe);
+                            let o = Command::new(&exe).output().unwrap();
+                            assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stdout)), (Some(42), "".into()), "{}", exe.display());
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     #[test]
     fn no_executable() {
         for (name, code, want) in [
@@ -189,7 +239,23 @@ fn errors() {
         let s = String::from_utf8(o.stderr).unwrap();
         assert!(o.status.code() == Some(code) && s.contains(want), "{s}");
     };
-    says(build("by_value", "struct P { x: i32, y: i32 } extern fn f(p: P); fn main() { f(P { x: 1, y: 2 }); }", &[]).1, 1, "extern fn `f`: struct `P` by value is not supported for Linux yet");
+    for (k, (code, want)) in [
+        // only an f32x8: C has it in a register or in memory
+        ("struct P { v: f32x8 } extern fn f(p: P); fn main() { }", "extern fn `f`: struct `P` by value is not supported for Linux: how C passes"),
+        ("struct O { v: [i32x8; 1] } struct P { v: O } extern fn f() -> P; fn main() { }", "extern fn `f`: struct `P` by value is not supported for Linux: how C passes"),
+        // on the stack at a multiple of 32
+        ("struct P { v: f32x8, x: i32 } extern fn f(p: P); fn main() { }", "extern fn `f`: struct `P` as an argument by value is not supported for Linux: it has to be at a multiple of 32"),
+        ("struct P { v: f32x8, x: i32 } fn main() { let f: fn(P) = null; f(P { v: splat(1.0), x: 1 }); }", "call through `f`: struct `P` as an argument by value is not supported for Linux"),
+        // the other way round, as on Windows
+        ("struct P { x: i32 } extern fn f(p: P) { } fn main() { }", "extern fn `f`: struct `P` by value is supported only when calling C"),
+    ].into_iter().enumerate() {
+        says(build(&format!("by_value{k}"), code, &[]).1, 1, want);
+    }
+    // declared by two files: what C gets is the same from two floats as from an array of them, but not from two integers
+    build("two_floats", "struct P { x: f32, y: f32 } extern fn f(p: P); fn g() { f(P { x: 1.0, y: 2.0 }); }", &[]);
+    let with = |field: &str, value: &str| build("two_files", &format!("use \"two_floats.k\" as other; struct P {{ {field} }} extern fn f(p: P); fn main() {{ other::g(); f(P {{ {value} }}); }}"), &[]).1;
+    says(with("x: i32, y: i32", "x: 1, y: 2"), 1, "C would get different values from these");
+    assert!(with("all: [f32; 2]", "all: [1.0, 2.0]").status.success());
     says(build("debug", "fn main() { }", &["--debug"]).1, 2, "for Linux, there is only `koto build`, without --debug");
     says(build("other", "fn main() { }", &["--target=lin"]).1, 2, "unknown target `lin`");
 }
