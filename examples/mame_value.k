@@ -14,13 +14,17 @@ enum Value {
     Unset,                      // a global before its `let` has run; no program sees it
 }
 
+// Each thing that a value points to starts with this, for the garbage collector (mame_heap.k).
+struct Head { kind: Kind, marked: bool }
+enum Kind { Unused, Str, List, Dict, Closure, Cell }
+
 // a function, with the variables of the functions around it that it uses
-struct Closure { proto: *Proto, ups: [*Cell] }
-struct Cell { value: Value }
+struct Closure { head: Head, proto: *Proto, ups: [*Cell] }
+struct Cell { head: Head, value: Value }
 // A string never changes. Its bytes come right after it; the hash is 0 while nobody needed it.
-struct Str { len: i64, hash: u64 }
-struct List { items: Vec<Value> }
-struct Dict { slots: [u32], all: Vec<Pair>, live: i64 }         // see mame_dict.k
+struct Str { head: Head, len: i64, hash: u64 }
+struct List { head: Head, items: Vec<Value> }
+struct Dict { head: Head, slots: [u32], all: Vec<Pair>, live: i64 }         // see mame_dict.k
 struct Pair { key: Value, value: Value, hash: u64 }
 
 inline fn text_of(s: *Str) -> [u8] { (&s[1] as *u8)[0..s.len] }
@@ -100,6 +104,9 @@ fn kind_of(v: Value) -> [u8] {
 // only `nil` and `false` are not true
 inline fn is_true(v: Value) -> bool { match v { Value::Nil => false, Value::Bool(b) => b, _ => true } }
 
+// a number that an i64 shows as well, and faster (-0 is 0 then)
+inline fn is_whole(x: f64) -> bool { abs(x) < 1e15 && x as i64 as f64 == x }
+
 // a value as `print` shows it
 fn show(out: *Vec<u8>, v: Value) {
     if let Value::Str(s) = v { out.append(text_of(s)); } else { show_in(out, v, null); }
@@ -112,7 +119,7 @@ fn show_in(out: *Vec<u8>, v: Value, around: *Around) {
     match v {
         Value::Nil | Value::Unset | Value::Cell(_) => out.append("nil"),
         Value::Bool(b) => out.append(if b { "true" } else { "false" }),
-        Value::Num(x) => out.format("{}", x),
+        Value::Num(x) => if is_whole(x) { out.format("{}", x as i64); } else { out.format("{}", x); },
         Value::Builtin(b) => out.format("<fn {}>", name_of(b)),
         Value::Fn(f) => if f.proto.name.len == 0 { out.append("<fn>"); } else { out.format("<fn {}>", f.proto.name); },
         Value::Str(s) => quoted(out, text_of(s)),

@@ -49,8 +49,11 @@ fn scripts() {
         let want: String = code.lines().filter_map(|l| l.split_once("//= ")).map(|(_, t)| format!("{t}\n")).collect();
         assert!(!want.is_empty(), "{path:?}");
         for exe in programs() {
-            let o = run(exe, &[path.to_str().unwrap()], "");
-            assert_eq!((text(&o.stdout), text(&o.stderr), o.status.code()), (want.clone(), String::new(), Some(0)), "{path:?} with {exe:?}");
+            // (and with the garbage collector at every chance, which writes over what it takes)
+            for args in [&[][..], &["--stress"]] {
+                let o = run(exe, &[args, &[path.to_str().unwrap()]].concat(), "");
+                assert_eq!((text(&o.stdout), text(&o.stderr), o.status.code()), (want.clone(), String::new(), Some(0)), "{path:?} with {exe:?} {args:?}");
+            }
         }
         n += 1;
     }
@@ -172,4 +175,16 @@ fn lines_from_the_input() {
     }
     let o = run(&programs()[0], &["no.mame"], "");
     assert_eq!((text(&o.stderr), o.status.code()), ("cannot read no.mame: No such file or directory\n".to_string(), Some(2)));
+}
+
+// What is not used any more makes room: 300 MB go through 10.
+#[test]
+fn memory_is_used_again() {
+    let code = "let s = \"\"\nfor i in 0..1000 { s = s + \"x\" }\nfor i in 0..1500000 { let l = [i, {}] }\nfor i in 0..100000 { let t = s + \"y\" }\nprint(len(s))";
+    std::fs::write(folder().join("much.mame"), code).unwrap();
+    let o = run(&programs()[0], &["--stats", "much.mame"], "");
+    assert_eq!(text(&o.stdout), "1000\n");
+    let said = text(&o.stderr);
+    let numbers: Vec<f64> = said.split(|c: char| !c.is_ascii_digit() && c != '.').filter_map(|w| w.parse().ok()).collect();
+    assert!(said.contains(" KB in blocks") && numbers[0] > 20.0 && *numbers.last().unwrap() < 10240.0, "{said}");
 }

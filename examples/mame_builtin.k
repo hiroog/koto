@@ -99,7 +99,7 @@ fn split(vm: *Vm, args: [Value], s: [u8]) -> Option<Value> {
             if i == s.len { return Some(Value::List(l)); }
             let start = i;
             while i < s.len && !is_blank(s[i]) { i += 1; }
-            l.items.push(new_str(&vm.heap, s[start..i]));
+            add_item(&vm.heap, l, new_str(&vm.heap, s[start..i]));
         }
     }
     let by = text_at(vm, Builtin::Split, args, 1)?;
@@ -108,10 +108,10 @@ fn split(vm: *Vm, args: [Value], s: [u8]) -> Option<Value> {
     loop {
         let i = find(s, by, start);
         if i < 0 { break; }
-        l.items.push(new_str(&vm.heap, s[start..i]));
+        add_item(&vm.heap, l, new_str(&vm.heap, s[start..i]));
         start = i + by.len;
     }
-    l.items.push(new_str(&vm.heap, s[start..]));
+    add_item(&vm.heap, l, new_str(&vm.heap, s[start..]));
     Some(Value::List(l))
 }
 
@@ -149,7 +149,7 @@ fn text_function(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
             let mut i = 0;
             while i < s.len {
                 let n = char_len(s[i..]);
-                l.items.push(new_str(&vm.heap, s[i..i + n]));
+                add_item(&vm.heap, l, new_str(&vm.heap, s[i..i + n]));
                 i += n;
             }
             return Some(Value::List(l));
@@ -196,7 +196,11 @@ fn comes_first(a: Value, b: Value) -> bool {
 
 // a new list with the same values in order
 fn sorted(vm: *Vm, l: *List, by: Value) -> Option<Value> {
+    // It is on the stack while functions of the script run, and they cannot change it: so the values in it stay.
     let new = new_list(&vm.heap, l.items[..]);
+    let top = vm.top;
+    top[0] = Value::List(new);
+    vm.top = &top[1];
     let old = before;               // (`by` can call `sort`, too)
     sorting = vm;
     before = by;
@@ -204,6 +208,7 @@ fn sorted(vm: *Vm, l: *List, by: Value) -> Option<Value> {
     let all = copied(l.items[..]);
     defer free(all.ptr);
     sort(all, comes_first);
+    vm.top = top;
     let bad = stopped;
     before = old;
     stopped = false;
@@ -228,7 +233,7 @@ fn has(vm: *Vm, args: [Value]) -> Option<bool> {
 
 fn all_of(vm: *Vm, d: *Dict, keys: bool) -> Value {
     let l = new_list(&vm.heap, args_none());
-    for p in d.all { if p.key != Value::Unset { l.items.push(if keys { p.key } else { p.value }); } }
+    for p in d.all { if p.key != Value::Unset { add_item(&vm.heap, l, if keys { p.key } else { p.value }); } }
     Value::List(l)
 }
 fn args_none() -> [Value] { (null as *Value)[0..0] }
@@ -270,6 +275,11 @@ fn call_builtin(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
         }
         Builtin::Str => {
             if let Value::Str(_) = args[0] { return Some(args[0]); }
+            if let Value::Num(x) = args[0] && is_whole(x) {
+                let mut digits = [0u8; 24];
+                let n = format(digits[..], "{}", x as i64);
+                return Some(new_str(&vm.heap, digits[..n]));
+            }
             show(&out, args[0]);
             return Some(new_str(&vm.heap, out[..]));
         }
@@ -285,12 +295,12 @@ fn call_builtin(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
             Value::Dict(d) => d.live,
             _ => { wrong(vm, which, "string, list or dict", args[0])?; 0 }
         } as f64),
-        Builtin::Push => { let l = list_at(vm, which, args, 0)?; l.items.append(args[1..]); args[0] }
+        Builtin::Push => { let l = list_at(vm, which, args, 0)?; add_items(&vm.heap, l, args[1..]); args[0] }
         Builtin::Pop => { let l = list_at(vm, which, args, 0)?; match l.items.pop() { Some(x) => x, None => Value::Nil } }
         Builtin::Insert => {
             let l = list_at(vm, which, args, 0)?;
             let at = if args[1] == Value::Num(l.items.len as f64) { l.items.len } else { place(vm, "list", args[1], l.items.len)? };
-            l.items.push(Value::Nil);
+            add_item(&vm.heap, l, Value::Nil);
             for rev i in at + 1..l.items.len { l.items[i] = l.items[i - 1]; }
             l.items[at] = args[2];
             args[0]
@@ -370,7 +380,7 @@ fn call_builtin(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
         }
         Builtin::Args => {
             let l = new_list(&vm.heap, args[0..0]);
-            for s in vm.args { l.items.push(new_str(&vm.heap, s)); }
+            for s in vm.args { add_item(&vm.heap, l, new_str(&vm.heap, s)); }
             Value::List(l)
         }
         Builtin::Error => { show(&out, args[0]); return stop(vm, "{}", out[..]); }

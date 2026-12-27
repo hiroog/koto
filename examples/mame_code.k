@@ -15,7 +15,8 @@ enum Op {
     Eq, Ne, Lt, Le, Gt, Ge,
     Neg, Not,
     AndJump, OrJump,            // if the top decides the result, go n further and leave it there; or else take it
-    Jump, JumpIfNot,            // go n further (or back); JumpIfNot takes a value
+    Jump, JumpIfNot,            // go n further; JumpIfNot takes a value
+    Again,                      // go back (n is negative), for the next round of a loop
     RangeStart,                 // are these two numbers?
     RangeNext,                  // the next number and the end are on the stack: puts the number there, or goes n further
     EachNext,                   // The same for a list, a string or a dict (its keys), and the place in it.

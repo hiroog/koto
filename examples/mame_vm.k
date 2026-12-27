@@ -9,7 +9,7 @@ use "mame_builtin.k";
 
 extern fn fmod(a: f64, b: f64) -> f64;
 
-const STACK = 1 << 18;              // so many values
+const STACK = 1 << 18;              // so many values (and a few more for `call_value` and `sort`)
 const FRAMES = 1 << 14;             // so many calls inside of each other
 const NESTED = 100;                 // so many calls of `run_fn` inside of each other: a built-in function calls one that calls ..
 
@@ -101,13 +101,13 @@ fn operate(vm: *Vm, op: Op, a: Value, b: Value) -> Option<Value> {
     }
     if let Value::List(x) = a && let Value::List(y) = b && op == Op::Add {
         let l = new_list(&vm.heap, x.items[..]);
-        l.items.append(y.items[..]);
+        add_items(&vm.heap, l, y.items[..]);
         return Some(Value::List(l));
     }
     stop(vm, "`{}` does not work with a {} and a {}", name_of_op(op), kind_of(a), kind_of(b))
 }
 
-// ---- the machine
+// ---- functions and their variables
 
 inline fn cell_at(place: *Value) -> *Cell { match place[0] { Value::Cell(c) => c, _ => null } }
 
@@ -138,12 +138,19 @@ fn get_index(vm: *Vm, x: Value, i: Value) -> Option<Value> {
     }
 }
 
+// (A dict grows only here, so that its memory is counted.)
+fn put(vm: *Vm, d: *Dict, key: Value, value: Value) {
+    let old = dict_bytes(d);
+    dict_set(d, key, value);
+    vm.heap.used += dict_bytes(d) - old;
+}
+
 fn set_index(vm: *Vm, x: Value, i: Value, value: Value) -> Option<()> {
     match x {
         Value::List(l) => { let k = place(vm, "list", i, l.items.len)?; l.items[k] = value; Some(()) }
         Value::Dict(d) => {
             if !can_be_key(i) { return stop(vm, "a {} cannot be a key", kind_of(i)); }
-            dict_set(d, i, value);
+            put(vm, d, i, value);
             Some(())
         }
         _ => stop(vm, "nothing can be put into a {}", kind_of(x)),
@@ -172,7 +179,7 @@ fn dict_of(vm: *Vm, all: [Value]) -> Option<Value> {
     let mut i = 0;
     while i < all.len {
         if !can_be_key(all[i]) { return stop(vm, "a {} cannot be a key", kind_of(all[i])); }
-        dict_set(d, all[i], all[i + 1]);
+        put(vm, d, all[i], all[i + 1]);
         i += 2;
     }
     Some(Value::Dict(d))
@@ -209,11 +216,24 @@ fn next_of(vm: *Vm, x: *Value, to: *Value) -> Option<bool> {
     Some(true)
 }
 
+// ---- the garbage collector
+
+// `top` is where the stack ends now. What is in use is on it, or can be reached from there, or from the global variables.
+// (The constants of the program are not in the heap, and a function that runs lies on the stack below its arguments.)
+fn collect(vm: *Vm, top: *Value) {
+    let h = &vm.heap;
+    let start = clock();
+    let n = (top as i64 - vm.stack as i64) / size_of::<Value>();
+    for v in vm.stack[0..n] { mark(h, v); }
+    for v in vm.globals.values { mark(h, v); }
+    finish_collection(h, start);
+}
+
 // ---- the machine
 
 // Runs a program. None: it stopped, and `why` says why.
 fn run(vm: *Vm, program: *Proto) -> Option<Value> {
-    if vm.stack == null { vm.stack = alloc::<Value>(STACK); vm.frames = alloc::<Frame>(FRAMES + 1); }
+    if vm.stack == null { vm.stack = alloc::<Value>(STACK + 16); vm.frames = alloc::<Frame>(FRAMES + 1); }
     vm.depth = 0;
     vm.nested = 0;
     vm.told = false;
@@ -318,6 +338,7 @@ fn run_fn(vm: *Vm, first: *Closure, args: *Value) -> Option<Value> {
             Op::AndJump => { if is_true(top[-1]) { top = &top[-1]; } else { at = &at[n]; } continue; }
             Op::OrJump => { if is_true(top[-1]) { at = &at[n]; } else { top = &top[-1]; } continue; }
             Op::Jump => { at = &at[n]; continue; }
+            Op::Again => { at = &at[n]; if vm.heap.used >= vm.heap.limit { collect(vm, top); } continue; }
             Op::JumpIfNot => { top = &top[-1]; if !is_true(top[0]) { at = &at[n]; } continue; }
             Op::RangeStart => {
                 if let Value::Num(_) = top[-2] && let Value::Num(_) = top[-1] { continue; }
@@ -354,6 +375,7 @@ fn run_fn(vm: *Vm, first: *Closure, args: *Value) -> Option<Value> {
             Op::Closure => { top[0] = closure_here(vm, f.proto.inner[n], base, f); top = &top[1]; continue; }
             Op::Call => {
                 let args = &top[-n];
+                if vm.heap.used >= vm.heap.limit { collect(vm, top); }
                 match args[-1] {
                     Value::Fn(g) => {
                         if can_call(vm, g, n, args) {

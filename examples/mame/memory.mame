@@ -1,0 +1,40 @@
+// Much that is made and not used any more. What follows `//=` on a line is the expected output.
+fn tree(n) { if n == 0 { return nil } return {left: tree(n - 1), right: tree(n - 1)} }
+fn size(t) { if t == nil { return 0 } return size(t.left) + size(t.right) + 1 }
+let kept = tree(6)
+let sum = 0
+for i in 0..30 { sum += size(tree(5)) }
+print(sum, size(kept))                  //= 930 63
+
+// things that point to each other, and that nobody else points to
+for i in 0..200 {
+    let a = {}
+    let b = [a, fn() { return [a, i] }]
+    a.b = b
+    if i == 199 { kept = b }
+}
+print(kept[1]()[1], kept[0].b == kept)  //= 199 true
+
+// large strings, and a list that grows and becomes empty again
+let s = "豆"
+for i in 0..10 { s = s + s }
+print(len(s), s[-3..])                  //= 3072 豆
+let queue = []
+for i in 0..300 { push(queue, str(i) + s[0..300]) }
+let n = 0
+while len(queue) > 0 { n += len(pop(queue)) }
+print(n)                                //= 90790
+
+// values that only a waiting function has, while others make new ones
+fn deep(n, mine) {
+    let more = mine + str(n)
+    if n > 0 { deep(n - 1, "x" + str(n)) }
+    for i in 0..3 { [i, more] }
+    return more
+}
+print(deep(50, "top"))                  //= top50
+// what a function returns while `sort` waits for it
+fn key(x) { return "k" + str(x % 7) + "/" + str(x) }
+let numbers = []
+for i in 0..60 { push(numbers, i * 37 % 60) }
+print(join(sort(numbers, fn(a, b) { return key(a) < key(b) })[..12], " "))      //= 0 14 21 28 35 42 49 56 7 1 15 22

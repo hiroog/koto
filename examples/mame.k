@@ -1,5 +1,6 @@
 // mame ("bean"), a small script language: numbers, strings, lists, dicts, and functions that keep the variables around them.
 //   koto examples\mame.k -- examples\mame\numbers.mame     runs a script
+//   (--stats before the name: what the garbage collector did; --stress: it runs as often as it can, for tests)
 //   koto examples\mame.k                                   reads lines from the keyboard, and shows what each gives
 // The way of a program: text -> tokens (mame_lexer.k) -> tree (mame_parser.k, mame_ast.k) -> code (mame_code.k, mame_compile.k) ->
 // mame_vm.k, which runs it. mame_value.k, mame_heap.k and mame_dict.k have the values, and mame_builtin.k the functions that are always there.
@@ -10,6 +11,7 @@ use "mame_parser.k";
 use "mame_compile.k";
 use "mame_value.k";
 use "mame_vm.k";
+use "mame_heap.k";
 use "mame_builtin.k";
 use "mame_windows.k" for windows;
 use "mame_linux.k" for linux;
@@ -61,11 +63,19 @@ fn talk(a: *Arena, vm: *Vm) {
 fn main() -> i64 {
     let mut a = Arena { .. };
     defer release(&a);
-    let mut vm = Vm { .. };
+    let mut args = args();
+    let stress = args.len > 0 && args[0] == "--stress";
+    if stress { args = args[1..]; }
+    let stats = args.len > 0 && args[0] == "--stats";
+    if stats { args = args[1..]; }
+    let mut vm = Vm { heap: new_heap(stress), .. };
     defer release_vm(&vm);
     declare_builtins(&vm.globals, &a);
-    let args = args();
-    if args.len > 0 { vm.args = args[1..]; return run_file(&a, &vm, args[0]); }
-    talk(&a, &vm);
-    0
+    let mut code = 0;
+    if args.len > 0 { vm.args = args[1..]; code = run_file(&a, &vm, args[0]); } else { talk(&a, &vm); }
+    if stats {
+        let h = &vm.heap;
+        complain(&vm, "{} collections, {:.1} ms, the longest {:.2} ms; {} KB in blocks", h.count, h.time * 1000.0, h.longest * 1000.0, h.blocks.len * BLOCK / 1024);
+    }
+    code
 }
