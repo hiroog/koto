@@ -15,6 +15,9 @@ const COT_HALF_FOV: f32 = 2.3652;                   // 1 / tan(0.4): the camera 
 // the camera is always in the same place, seen from the player
 const EYE_UP: f32 = 23.0;
 const EYE_BACK: f32 = 12.0;
+// so it sees this much of the floor (in x, see `sees_x`)
+const SEES_BACK: f32 = -10.2;
+const SEES_FRONT: f32 = 16.0;
 
 struct Vec3 { x: f32, y: f32, z: f32 }
 struct Mat4 { r: [f32x4; 4] }
@@ -239,6 +242,9 @@ fn init(hwnd: HWND, w: i32, h: i32) {
 }
 
 fn ready() -> bool { swap != null }
+
+// how far the camera sees to each side, at the far end
+fn sees_x() -> f32 { 33.4 / COT_HALF_FOV * width as f32 / height as f32 }
 
 fn resize(w: i32, h: i32) {
     width = w;
