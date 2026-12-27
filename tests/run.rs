@@ -208,6 +208,53 @@ fn main() {
     }
 }
 
+// which lanes of a mask are true
+#[test]
+fn lanes_of_a_mask() {
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        expected_output("mask_lanes.k", flags);
+    }
+    let d = dir("lanes_of_a_mask");
+    // every mask of 8 lanes and of 4, against one lane at a time; and a function of the program with the same name
+    let code = r#"
+fn lowest(k: i32, n: i64) -> Option<i64> { for i in 0..n { if k >> i as i32 & 1 == 1 { return Some(i); } } None }
+fn main() {
+    let mut wrong = 0;
+    let by = i32x8(1, 2, 4, 8, 16, 32, 64, 128);
+    let by4 = i32x4(1, 2, 4, 8);
+    for k in 0..256i32 {
+        let m = (by & k) != 0;
+        if bits(m) != k as u32 || first(m) != lowest(k, 8) { wrong += 1; }
+        if any(m) != (first(m) != None) || all(m) != (bits(m) == 255) { wrong += 1; }
+        let m = (by4 & k) != 0;
+        if bits(m) != (k & 15) as u32 || first(m) != lowest(k & 15, 4) { wrong += 1; }
+    }
+    print(wrong);
+}
+"#;
+    let own = "fn first(s: [u8]) -> u8 { s[0] }\nfn bits(x: i64) -> i64 { x * 2 }\nfn main() { print(first(\"a\")); print(bits(4)); }";
+    for (name, code, want) in [("all.k", code, "0\n"), ("own.k", own, "97\n8\n")] {
+        let src = source(&d, name, code);
+        for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+            for o in both_with(&src, &d, flags) {
+                assert_eq!(text(&o.stdout), want, "{flags:?} {}", text(&o.stderr));
+            }
+        }
+    }
+    for (line, want) in [
+        ("first(v);", "`first` needs a mask, found `f32x8`"),
+        ("bits(true);", "`bits` needs a mask, found `bool`"),
+        ("first(v < 1.0, 2);", "`first` takes 1 argument(s), 2 given"),
+        ("let k: i64 = bits(v < 1.0);", "expected `i64`, found `u32`"),
+        ("let k: i64 = first(v < 1.0);", "expected `i64`, found `Option<i64>`"),
+    ] {
+        let said = compile_error(&d, &format!("fn main() {{\n    let v = splat::<f32x8>(1.0);\n    {line}\n}}\n"));
+        assert!(said.contains(want), "{line}: {said}");
+    }
+    let said = compile_error(&d, "enum Option { A }\nfn main() { first(splat::<f32x4>(1.0) < 2.0); }");
+    assert!(said.contains("`first` gives the `Option<T>` that every program has"), "{said}");
+}
+
 // the crowd of the game in swarm.k: what the grid says is what loops over all enemies say
 #[test]
 fn swarm() {

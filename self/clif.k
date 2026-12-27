@@ -18,7 +18,7 @@ enum Linkage { Local, Import, Export }
 
 enum Bin { Iadd, Isub, Imul, Sdiv, Udiv, Srem, Urem, Band, Bor, Bxor, Ishl, Sshr, Ushr, Smin, Smax, Umin, Umax, Fadd, Fsub, Fmul, Fdiv, Fmin, Fmax }
 enum Imm { Iadd, Imul, Bxor, Ishl, Ushr, Band }
-enum Un { Ineg, Bnot, Iabs, Fneg, Fabs, Sqrt, Floor, AnyTrue, AllTrue }
+enum Un { Ineg, Bnot, Iabs, Fneg, Fabs, Sqrt, Floor, AnyTrue, AllTrue, HighBits, Ctz }
 enum Conv { Ireduce, Uextend, Sextend, FromSint, FromUint, ToSint, ToUint, Fpromote, Fdemote, Bitcast, BitcastLittle, Splat, ToVector }
 enum Cmp { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge }
 enum Fcmp { Eq, Ne, Lt, Le, Gt, Ge }

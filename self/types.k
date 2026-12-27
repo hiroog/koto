@@ -314,10 +314,10 @@ fn add_enum(t: *Types, e: EnumTag) -> *Ty {
     tag.ty
 }
 
-// `Option<T>`, which `v.pop()` gives
-fn option_of(t: *Types, x: *Ty, pos: Pos) -> Result<*Ty, Fault> {
+// `Option<T>`, which `what` gives: `v.pop()`, `first(m)`
+fn option_of(t: *Types, x: *Ty, what: [u8], pos: Pos) -> Result<*Ty, Fault> {
     if let Named::Generic(g) = named(t, "Option") && g.ours { return instance(t, g, keep(t.a, [x][..]), pos); }
-    fail(pos, "`pop` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that")
+    fail(pos, format(room, t.a, "`{}` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that", what))
 }
 
 // `x` is the type of a value in a definition and `got` the one that was given for it: what do the

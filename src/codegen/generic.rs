@@ -186,11 +186,11 @@ impl Types {
         g.ours.then_some((g.name(), args))
     }
 
-    // `Option<T>`, which `v.pop()` gives
-    pub(super) fn option_of(&self, t: Ty, pos: Pos) -> R<Ty> {
+    // `Option<T>`, which `what` gives: `v.pop()`, `first(m)`
+    pub(super) fn option_of(&self, t: Ty, what: &str, pos: Pos) -> R<Ty> {
         match self.generic_names.get("Option") {
             Some(&g) if self.generics[g].ours => self.instance(g, vec![t], pos),
-            _ => err(pos, "`pop` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that"),
+            _ => err(pos, format!("`{what}` gives the `Option<T>` that every program has, but this one defines an `Option` of its own: rename that")),
         }
     }
 

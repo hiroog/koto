@@ -574,6 +574,8 @@ pub extern "C" fn cl_un(c: &mut Clif, op: u8, x: u32) -> u32 {
         6 => ins.floor(x),
         7 => ins.vany_true(x),
         8 => ins.vall_true(x),
+        9 => ins.vhigh_bits(types::I32, x),
+        10 => ins.ctz(x),
         _ => panic!("cl_un: {op}"),
     };
     r.as_u32()

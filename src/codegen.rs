@@ -3979,7 +3979,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     l => l,
                 };
                 let Ty::List(t) = elem else { unreachable!("see is_list") };
-                types.option_of(*t, e.pos).ok()
+                types.option_of(*t, "pop", e.pos).ok()
             }
             ExprKind::CallPtr(f, _) => match self.type_of(f)? {
                 Ty::FnPtr(_, r) => Some(*r),
@@ -4006,6 +4006,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "args" => Some(Self::args_type()),
                     "format" => Some(if self.gives_room(args) { Ty::Slice(Box::new(Ty::U8)) } else { Ty::I64 }),
                     "any" | "all" => Some(Ty::Bool),
+                    "first" => types.option_of(Ty::I64, name, e.pos).ok(),
+                    "bits" => Some(Ty::U32),
                     "hsum" => arg(0)?.lane_ty(),
                     "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
                     "min" | "max" | "select" => {
@@ -4588,7 +4590,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
             return Ok(V { ty: vt, vals });
         }
         match name {
-            "splat" | "select" | "hsum" | "any" | "all" | "shuffle" => return self.vec_builtin(name, type_arg, args, exp, pos),
+            "splat" | "select" | "hsum" | "any" | "all" | "first" | "bits" | "shuffle" => return self.vec_builtin(name, type_arg, args, exp, pos),
             _ => {}
         }
 
@@ -5067,9 +5069,28 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
     }
 
+    // `bits(m)`: a u32 with bit k set where lane k is true. `first(m)`: the number of the lowest one, as an `Option<i64>`
+    // without a branch: the tag is whether there is one (what is beside a `None` is never looked at).
+    fn mask_bits(&mut self, m: &V, first: bool, pos: Pos) -> R<V> {
+        let mut bits = self.b.ins().vhigh_bits(types::I32, m.vals[0]);
+        for (k, &x) in m.vals.iter().enumerate().skip(1) {
+            let more = self.b.ins().vhigh_bits(types::I32, x);
+            let more = self.b.ins().ishl_imm_u(more, 4 * k as i64);
+            bits = self.b.ins().bor(bits, more);
+        }
+        if !first {
+            return Ok(V::one(Ty::U32, bits));
+        }
+        let ty = self.types.option_of(Ty::I64, "first", pos)?;
+        let found = self.b.ins().icmp_imm_u(IntCC::NotEqual, bits, 0);
+        let k = self.b.ins().ctz(bits);
+        let k = self.b.ins().uextend(types::I64, k);
+        Ok(V { ty, vals: vec![found, k] })
+    }
+
     fn vec_builtin(&mut self, name: &str, type_arg: Option<&TypeAst>, args: &[Expr], exp: Option<&Ty>, pos: Pos) -> R<V> {
         let want = match name {
-            "splat" | "hsum" | "any" | "all" => 1,
+            "splat" | "hsum" | "any" | "all" | "first" | "bits" => 1,
             "select" => 3,
             _ => 5, // shuffle(v, i0, i1, i2, i3)
         };
@@ -5134,10 +5155,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 Ok(V::one(lty, acc.unwrap()))
             }
-            "any" | "all" => {
+            "any" | "all" | "first" | "bits" => {
                 let m = val!(self, &args[0], None);
                 if !matches!(m.ty, Ty::Vec(Lane::Mask, _)) {
                     return err(args[0].pos, format!("`{name}` needs a mask, found `{}`", self.show(&m.ty)));
+                }
+                if name == "first" || name == "bits" {
+                    return self.mask_bits(&m, name == "first", pos);
                 }
                 let mut c = m.vals[0];
                 for &x in &m.vals[1..] {

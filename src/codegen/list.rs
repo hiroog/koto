@@ -264,7 +264,7 @@ impl FnCx<'_, '_> {
     // What `v.pop()` gives. Nothing is taken yet: see `branch_popped`.
     pub(super) fn popped(&mut self, v: &Expr, pos: Pos) -> R<Option<Popped>> {
         let Some((place, elem)) = self.list_place(v, "pop", pos)? else { return Ok(None) };
-        let ty = self.types.option_of(elem.clone(), pos)?;
+        let ty = self.types.option_of(elem.clone(), "pop", pos)?;
         let (size, _) = self.types.size_align(&elem);
         let [ptr, len] = [0, 1].map(|k| Self::list_part(&place, k));
         let n = self.read(&len).vals[0];

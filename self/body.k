@@ -1279,7 +1279,7 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
             if v != null {
                 let mut ty = type_of(c, v);
                 if let Kind::Ptr(x) = ty.kind { ty = x; }
-                return match option_of(t, elem_of(ty), e.pos) { Ok(x) => x, Err(_) => null };
+                return match option_of(t, elem_of(ty), "pop", e.pos) { Ok(x) => x, Err(_) => null };
             }
             let ty = type_of(c, f);
             if ty == null { return null; }
@@ -1310,6 +1310,8 @@ fn type_of_named(c: *Check, local: [u8], name: [u8], type_args: [*Type], args: [
         "args" => slice_of_ty(t, slice_of_ty(t, t.u8)),
         "format" => if gives_room(c, args) { slice_of_ty(t, t.u8) } else { t.i64 },
         "any" | "all" => t.bool,
+        "first" => match option_of(t, t.i64, name, pos) { Ok(x) => x, Err(_) => null },
+        "bits" => t.u32,
         "hsum" => { let ty = type_of_arg(c, args, 0); if ty != null { lane_ty(t, ty) } else { null } }
         "sqrt" | "abs" | "floor" | "shuffle" => type_of_arg(c, args, 0),
         "min" | "max" | "select" => {

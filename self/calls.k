@@ -377,7 +377,7 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
         return Ok(V { ty: vt, vals: vals });
     }
     match name {
-        "splat" | "select" | "hsum" | "any" | "all" | "shuffle" => return vec_builtin(c, name, to, args, exp, pos),
+        "splat" | "select" | "hsum" | "any" | "all" | "first" | "bits" | "shuffle" => return vec_builtin(c, name, to, args, exp, pos),
         "size_of" => {
             if to == null { return fail(pos, "write `size_of::<T>()`"); }
             if args.len > 0 { return fail(pos, "`size_of` takes no arguments"); }
@@ -656,9 +656,21 @@ fn vec_math(c: *Check, name: [u8], v: V, w: V, at: Pos, pos: Pos) -> Result<V, F
     Ok(V { ty: ty, vals: vals })
 }
 
+// bits(m): bit k is set where lane k is true. first(m): the number of the lowest one; the tag is whether there is one.
+fn mask_bits(c: *Check, m: V, first: bool, pos: Pos) -> Result<V, Fault> {
+    let t = c.t;
+    let mut bits = cl_un(c.b, Un::HighBits, m.vals[0]);
+    for y in m.vals[1..], k in 1.. { bits = bin(c, Bin::Bor, bits, cl_imm(c.b, Imm::Ishl, cl_un(c.b, Un::HighBits, y), 4 * k)); }
+    if !first { return Ok(one(c, t.u32, bits)); }
+    let ty = option_of(t, t.i64, "first", pos)?;
+    let found = cl_icmp_imm_u(c.b, Cmp::Ne, bits, 0);
+    let k = cl_convert(c.b, Conv::Uextend, Mach::I64, cl_un(c.b, Un::Ctz, bits));
+    Ok(V { ty: ty, vals: keep(c.a, [found, k][..]) })
+}
+
 fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: Pos) -> Result<V, Fault> {
     let t = c.t;
-    let count = match name { "splat" | "hsum" | "any" | "all" => 1, "select" => 3, _ => 5 };
+    let count = match name { "splat" | "hsum" | "any" | "all" | "first" | "bits" => 1, "select" => 3, _ => 5 };
     if args.len != count { return halt(c, pos, "`{}` takes {} argument(s), {} given", name, count, args.len); }
     match name {
         "splat" => {
@@ -706,12 +718,13 @@ fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: P
             } }
             Ok(one(c, lane, sum))
         }
-        "any" | "all" => {
+        "any" | "all" | "first" | "bits" => {
             let m = expr(c, args[0], null)?;
             if c.term { return Ok(never(c)); }
             let mut mask = false;
             if let Kind::Vec(l, _) = m.ty.kind { mask = l == Lane::Mask; }
             if !mask { return halt(c, args[0].pos, "`{}` needs a mask, found `{}`", name, show(c, m.ty)); }
+            if name == "first" || name == "bits" { return mask_bits(c, m, name == "first", pos); }
             let mut x = m.vals[0];
             for y in m.vals[1..] { x = bin(c, if name == "any" { Bin::Bor } else { Bin::Band }, x, y); }
             Ok(truth(c, cl_un(c.b, if name == "any" { Un::AnyTrue } else { Un::AllTrue }, x)))
@@ -986,7 +999,7 @@ fn popped(c: *Check, v: *Expr, pos: Pos) -> Result<Place, Fault> {
     let p = list_place(c, v, "pop", pos)?;
     if p.at == At::Gone { return Ok(p); }
     let elem = elem_of(p.ty);
-    let ty = option_of(c.t, elem, pos)?;
+    let ty = option_of(c.t, elem, "pop", pos)?;
     let len = list_part(c, p, 1);
     let n = read_one(c, len);
     let ptr = read_one(c, list_part(c, p, 0));

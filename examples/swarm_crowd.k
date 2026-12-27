@@ -204,13 +204,7 @@ fn find_enemy(c: *Crowd, x: f32, z: f32, r: f32) -> Option<i64> {
             let dx = load(e.x, k) - x;
             let dz = load(e.z, k) - z;
             // (it may be one after the end of the row, but it is one that is there)
-            if any((dx * dx + dz * dz < r * r) & (load(e.life, k) > 0.0)) {
-                for i in k..k + 8 {
-                    let dx = e.x[i] - x;
-                    let dz = e.z[i] - z;
-                    if dx * dx + dz * dz < r * r && e.life[i] > 0.0 { return Some(i); }
-                }
-            }
+            if let Some(lane) = first((dx * dx + dz * dz < r * r) & (load(e.life, k) > 0.0)) { return Some(k + lane); }
             k += 8;
         }
     }

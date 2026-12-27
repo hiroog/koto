@@ -326,6 +326,10 @@ let w = splat::<i32x4>(1); let i = 2i32; let n = 1i64; w + i; i - w; w << i; i >
 let v = splat::<f32x8>(1.0); let x = 1.5f32; let k = 2.0; v * k; let j = 0.5; max(j, v); let l = 3.0; v + l * 2.0; let y = [l, 2.0f64];
 let v = splat::<f32x8>(1.0); let x = 1.5f32; let k = 2; v * k; let mut j = 1.0; j += 1.5f64; v * j;
 let w = splat::<i32x4>(1); let i = 2i32; let n = 1i64; let mut k = 0; w + k; k += 1; let j = 5; select(w < j, j, w); let l = 7; w += l;
+let v = splat::<f32x8>(1.0); first(v < 2.0); bits(v < 2.0); first(v); bits(true); first(); bits(v < 1.0, 2); first::<i32>(v < 1.0);
+let v = splat::<f32x4>(1.0); let k: i64 = bits(v < 2.0); let k: i64 = first(v < 2.0); let k: Option<i32> = first(v < 2.0); let mut b = bits(v < 2.0); b = 1i64;
+let v = splat::<f32x4>(1.0); if let Some(k) = first(v < 2.0) && k > 1 { print(k); } let mut n = 0; n += first(v < 2.0)?; let first = 5; first(v < 2.0); let x = [bits(v < 2.0), 1, 2i64];
+enum Option { A } fn main() { let v = splat::<f32x4>(1.0); let x = first(v < 2.0); v.pop(); }
 fn mixed<T>(a: T, b: f32, c: T) -> T { let d = a * b; min(d, c) + b } fn main() { mixed(splat::<f32x8>(1.0), 2.0, splat(3.0)); mixed(1.0f32, 2.0, 3.0); mixed(1i32, 2.0, 3); }
 size_of(); size_of::<P>();
 size_of::<P>(1);
