@@ -11,6 +11,7 @@ const PLAYER_HEALTH: f32 = 100.0;
 const BULLET_SPEED: f32 = 30.0;
 const BULLET_REACH: f32 = 24.0;                     // how far one flies
 const BULLET_RADIUS: f32 = 0.15;
+const POWER_OF_LEVEL: f32 = 0.1;                    // for each level after the first; a bullet of level 1 has 1
 const BLAST_WAIT: f32 = 10.0;                       // seconds from one blast to the next
 const BLAST_RADIUS: f32 = 9.0;
 const MAX_SPARKS: i64 = 8192;
@@ -29,7 +30,8 @@ struct Player {
     blast: f32,                                     // seconds until it can blast again
 }
 
-struct Bullet { x: f32, z: f32, vx: f32, vz: f32, left: f32 }       // left: how far it still flies
+// left: how far it still flies; power: how much life it still takes, from one enemy or from several
+struct Bullet { x: f32, z: f32, vx: f32, vz: f32, left: f32, power: f32 }
 
 // a piece of an enemy that is no more; only to look at
 struct Spark { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, left: f32 }
@@ -41,7 +43,7 @@ struct World {
     bullets: Vec<Bullet>,
     sparks: Vec<Spark>,
     kills: i32,
-    level: i32,                                     // more bullets at a time, and more often
+    level: i32,                                     // more bullets at a time, more often, and with more power
     late: f32,                                      // enemies that should be there by now: less than 1, after a step
     seed: u32,                                      // for `random`
 }
@@ -146,6 +148,9 @@ fn move_player(p: *Player, input: Input, dt: f32) {
 }
 
 // ---------------------------------------------------------------- bullets
+// how much life one bullet takes
+inline fn power(w: *World) -> f32 { 1.0 + (w.level - 1) as f32 * POWER_OF_LEVEL }
+
 // at the closest enemy, without being asked: a fan of bullets
 fn shoot(w: *World, dt: f32) {
     let p = &w.player;
@@ -165,7 +170,7 @@ fn shoot(w: *World, dt: f32) {
         let vx = p.face_x + p.face_z * side;
         let vz = p.face_z - p.face_x * side;
         let speed = BULLET_SPEED / sqrt(1.0 + side * side);
-        w.bullets.push(Bullet { x: p.x + p.face_x * 0.6, z: p.z + p.face_z * 0.6, vx: vx * speed, vz: vz * speed, left: BULLET_REACH });
+        w.bullets.push(Bullet { x: p.x + p.face_x * 0.6, z: p.z + p.face_z * 0.6, vx: vx * speed, vz: vz * speed, left: BULLET_REACH, power: power(w) });
     }
 }
 
@@ -179,8 +184,11 @@ fn move_bullets(w: *World, dt: f32) {
         let mut gone = b.left < 0.0 || abs(b.x) > HALF || abs(b.z) > HALF;
         if !gone {
             if let Some(k) = find_enemy(&w.crowd, b.x, b.z, ENEMY_RADIUS + BULLET_RADIUS) {
-                hit(w, k, 1.0, b.vx * 0.25, b.vz * 0.25);
-                gone = true;
+                // what is left of its power after the last life of this one is for the next
+                let life = w.crowd.now.life[k];
+                hit(w, k, b.power, b.vx * 0.25, b.vz * 0.25);
+                b.power -= life;
+                gone = b.power <= 0.0;
             }
         }
         if gone {                                   // the last one takes its place
@@ -236,7 +244,7 @@ fn blast(w: *World) {
             let d = sqrt(dx * dx + dz * dz);
             if d < BLAST_RADIUS && e.life[k] > 0.0 {
                 let push = 14.0 * (1.2 - d / BLAST_RADIUS) / max(d, 0.1);
-                hit(w, k, 3.0, dx * push, dz * push);
+                hit(w, k, 2.0 + power(w), dx * push, dz * push);
             }
         }
     }

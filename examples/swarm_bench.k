@@ -75,8 +75,8 @@ fn play() {
         step(w, play_alone(w), DT);
         if s % 100 == 0 { compare(&w.crowd, w.player, &sum); }
     }
-    print("{} enemies, {} kills, level {}, health {:.1}", w.crowd.count, w.kills, w.level, w.player.health);      //= 1400 enemies, 306 kills, level 6, health 95.1
-    print("{} touches, {} found, {} wrong", sum.touches, sum.found, sum.wrong);                                    //= 9018 touches, 201 found, 0 wrong
+    print("{} enemies, {} kills, level {}, health {:.1}", w.crowd.count, w.kills, w.level, w.player.health);      //= 1490 enemies, 216 kills, level 5, health 96.8
+    print("{} touches, {} found, {} wrong", sum.touches, sum.found, sum.wrong);                                    //= 9806 touches, 230 found, 0 wrong
 }
 
 // Microseconds for sorting, for the pushes, and for a whole step of the crowd (both, and the move): each the median of 101 steps: when the enemies are on their way (after 1 second), and when
