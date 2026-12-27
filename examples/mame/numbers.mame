@@ -1,0 +1,25 @@
+// Numbers and variables. What follows `//=` on a line is the expected output.
+print(1 + 2 * 3)                        //= 7
+print((1 + 2) * 3, 7 / 2, 2 - 3 - 4)    //= 9 3.5 -5
+print(-7 % 3, 7 % -3, 7.5 % 2)          //= 2 -2 1.5
+print(0.1 + 0.2, 1e3, 2.5e-1)           //= 0.30000000000000004 1000 0.25
+
+let x = 10; let y = x
+x += 5
+x = x * 2 - y
+print(x, y)                             //= 20 10
+let x = x + 1       // a new one, made from the old one
+print(x)                                //= 21
+
+// a line end counts only outside of ( )
+print(1
+    + 2)                                //= 3
+let 半径 = 2
+print(半径 * 半径 * 3.14)               //= 12.56
+
+print(1 < 2, 2 <= 1, 1 == 1.0, 1 != 1)  //= true false true false
+// && and || give one of their sides, and look at the right one only if they have to
+print(1 && 2, nil && 1 / 0, false || 3) //= 2 nil 3
+print(!nil, !0, 1 == true)              //= true false false
+print(min(3, 1, 2), max(1, 2), abs(-4), floor(-2.5), sqrt(16))  //= 1 2 4 -3 4
+print(print, nil)                       //= <fn print> nil
