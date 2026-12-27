@@ -15,10 +15,10 @@ fn main() -> i64 {
     print(v[0]); print(v[3]); print(v[4]); print(v[7]);     // 256 32 16 2
     print(hsum(v));                                 // 510
 
-    // one amount for all lanes: a literal or `splat`
+    // one amount for all lanes: a number
     show(i32x4(1, 2, 3, 4) << 4);                   // 16 32 48 64
     let n = v[7] + 1;
-    show(i32x4(-8, 8, 80, 800) >> splat::<i32x4>(n));       // -1 1 10 100
+    show(i32x4(-8, 8, 80, 800) >> n);                       // -1 1 10 100
 
     // the same as the scalar shift, lane by lane
     let mut wrong = 0;

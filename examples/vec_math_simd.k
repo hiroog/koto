@@ -1,7 +1,7 @@
 // vec_math.k with Vec3 held in one f32x4 register (w lane = 0).
 // Same operation order as the scalar version, so the result is identical.
 fn v3(x: f32, y: f32, z: f32) -> f32x4 { f32x4(x, y, z, 0.0) }
-fn scale(a: f32x4, s: f32) -> f32x4 { a * splat::<f32x4>(s) }
+fn scale(a: f32x4, s: f32) -> f32x4 { a * s }
 fn dot(a: f32x4, b: f32x4) -> f32 { hsum(a * b) }       // ((x + y) + z) + 0
 fn cross(a: f32x4, b: f32x4) -> f32x4 {
     shuffle(a, 1, 2, 0, 3) * shuffle(b, 2, 0, 1, 3) - shuffle(a, 2, 0, 1, 3) * shuffle(b, 1, 2, 0, 3)

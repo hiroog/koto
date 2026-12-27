@@ -27,7 +27,7 @@ inline fn cross(a: Vec3, b: Vec3) -> Vec3 { vec3(a.y * b.z - a.z * b.y, a.z * b.
 inline fn float4(a: Vec3, w: f32) -> f32x4 { f32x4(a.x, a.y, a.z, w) }
 
 inline fn mul_row(v: f32x4, m: Mat4) -> f32x4 {
-    splat::<f32x4>(v.x) * m.r[0] + splat::<f32x4>(v.y) * m.r[1] + splat::<f32x4>(v.z) * m.r[2] + splat::<f32x4>(v.w) * m.r[3]
+    v.x * m.r[0] + v.y * m.r[1] + v.z * m.r[2] + v.w * m.r[3]
 }
 fn mul(a: Mat4, b: Mat4) -> Mat4 {
     Mat4 { r: [mul_row(a.r[0], b), mul_row(a.r[1], b), mul_row(a.r[2], b), mul_row(a.r[3], b)] }
@@ -246,10 +246,9 @@ fn update_particles(dt: f32) {
             let s2 = next_seed(s1);
             let s3 = next_seed(s2);
             seed = next_seed(s3);
-            let zero = splat::<f32x8>(0.0);
-            x = select(dead, zero, x);
-            y = select(dead, zero, y);
-            z = select(dead, zero, z);
+            x = select(dead, 0.0, x);
+            y = select(dead, 0.0, y);
+            z = select(dead, 0.0, z);
             vx = select(dead, unit(s1) * 1.8, vx);
             vy = select(dead, unit(s2) * 0.9 + 6.6, vy);
             vz = select(dead, unit(s3) * 1.8, vz);

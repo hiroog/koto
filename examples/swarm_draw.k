@@ -107,7 +107,7 @@ inline fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x: x, y: y, z: z } }
 inline fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
 
 inline fn mul_row(v: f32x4, m: Mat4) -> f32x4 {
-    splat::<f32x4>(v.x) * m.r[0] + splat::<f32x4>(v.y) * m.r[1] + splat::<f32x4>(v.z) * m.r[2] + splat::<f32x4>(v.w) * m.r[3]
+    v.x * m.r[0] + v.y * m.r[1] + v.z * m.r[2] + v.w * m.r[3]
 }
 fn mul(a: Mat4, b: Mat4) -> Mat4 {
     Mat4 { r: [mul_row(a.r[0], b), mul_row(a.r[1], b), mul_row(a.r[2], b), mul_row(a.r[3], b)] }

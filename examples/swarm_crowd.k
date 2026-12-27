@@ -73,9 +73,9 @@ fn sort_by_cell(c: *Crowd) {
     let first = c.first;
     let n = c.count;
     for mut f in first { f = 0; }
-    let to_grid = splat::<f32x8>(HALF + 2.0);
+    let to_grid = HALF + 2.0;
     for x in vectors(e.x, n), z in vectors(e.z, n), mut k in (cell.ptr as *i32x8)[0..(n + 7) / 8] {
-        k = (z + to_grid) as i32x8 * splat::<i32x8>(GRID) + (x + to_grid) as i32x8;     // as in cell_of
+        k = (z + to_grid) as i32x8 * GRID + (x + to_grid) as i32x8;     // as in cell_of
     }
     let mut alive = 0i64;
     for i in 0..n {
@@ -119,14 +119,14 @@ fn find_pushes(c: *Crowd, to_x: f32, to_z: f32) {
     let touch = splat::<f32x8>(TOUCH);
     let lanes = i32x8(0, 1, 2, 3, 4, 5, 6, 7);
     for i in 0..c.count {
-        let x = splat::<f32x8>(xs[i]);
-        let z = splat::<f32x8>(zs[i]);
-        let cell = cell_of(xs[i], zs[i]);
-        let way_x = to_x - xs[i];
-        let way_z = to_z - zs[i];
+        let x = xs[i];
+        let z = zs[i];
+        let cell = cell_of(x, z);
+        let way_x = to_x - x;
+        let way_z = to_z - z;
         let near = 1.0 / sqrt(max(way_x * way_x + way_z * way_z, 0.01));
-        let ux = splat::<f32x8>(way_x * near);
-        let uz = splat::<f32x8>(way_z * near);
+        let ux = way_x * near;
+        let uz = way_z * near;
         let zero = splat::<f32x8>(0.0);
         let mut px = zero;
         let mut pz = zero;
@@ -139,7 +139,7 @@ fn find_pushes(c: *Crowd, to_x: f32, to_z: f32) {
                 let dz = z - load(zs, k);
                 let d2 = dx * dx + dz * dz;
                 // not itself, and nothing after the end of the row
-                let touches = (d2 < touch * touch) & (d2 > 0.0) & (lanes < splat::<i32x8>((end - k) as i32));
+                let touches = (d2 < touch * touch) & (d2 > 0.0) & (lanes < (end - k) as i32);
                 let w = select(touches, touch / sqrt(d2) - 1.0, zero);
                 let ax = dx * w;
                 let az = dz * w;
@@ -161,33 +161,30 @@ fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, keep_off: f32, dt: f32) {
     find_pushes(c, to_x, to_z);
     let e = c.now;
     let n = c.count;
-    let d = splat::<f32x8>(dt);
-    let blend = splat::<f32x8>(min(dt * 5.0, 1.0));     // how fast they turn
+    let blend = min(dt * 5.0, 1.0);                     // how fast they turn
     let edge = splat::<f32x8>(HALF - ENEMY_RADIUS);
-    let to_x8 = splat::<f32x8>(to_x);
-    let to_z8 = splat::<f32x8>(to_z);
     for mut e_x in vectors(e.x, n), mut e_z in vectors(e.z, n), mut e_vx in vectors(e.vx, n), mut e_vz in vectors(e.vz, n),
         speed in vectors(e.speed, n), px in vectors(c.push_x, n), pz in vectors(c.push_z, n), stop in vectors(c.stop, n) {
-        let dx = to_x8 - e_x;
-        let dz = to_z8 - e_z;
-        let near = 1.0 / sqrt(max(dx * dx + dz * dz, splat::<f32x8>(0.01)));
+        let dx = to_x - e_x;
+        let dz = to_z - e_z;
+        let near = 1.0 / sqrt(max(dx * dx + dz * dz, 0.01));
         // slower with others in front: if all went on running, those in the middle would be pressed together
-        let free = max(stop * 4.0 + 1.0, splat::<f32x8>(0.0));
+        let free = max(stop * 4.0 + 1.0, 0.0);
         let s = speed * near * free;
         let vx = e_vx + (dx * s - e_vx) * blend;
         let vz = e_vz + (dz * s - e_vz) * blend;
         // Exactly 0 for those that stand: halved again and again, a number gets so small (below 1e-38) that the CPU needs many
         // times as long for it.
         let moves = vx * vx + vz * vz > 0.000001;
-        e_vx = select(moves, vx, splat::<f32x8>(0.0));
-        e_vz = select(moves, vz, splat::<f32x8>(0.0));
+        e_vx = select(moves, vx, 0.0);
+        e_vz = select(moves, vz, 0.0);
         // each of two goes a part of the way that is missing between them; the rest comes with the next steps
-        let x = e_x + vx * d + px * 0.25;
-        let z = e_z + vz * d + pz * 0.25;
-        let off_x = x - to_x8;
-        let off_z = z - to_z8;
-        let off = sqrt(max(off_x * off_x + off_z * off_z, splat::<f32x8>(0.0001)));
-        let out = max(splat::<f32x8>(keep_off) / off - 1.0, splat::<f32x8>(0.0));
+        let x = e_x + vx * dt + px * 0.25;
+        let z = e_z + vz * dt + pz * 0.25;
+        let off_x = x - to_x;
+        let off_z = z - to_z;
+        let off = sqrt(max(off_x * off_x + off_z * off_z, 0.0001));
+        let out = max(keep_off / off - 1.0, 0.0);
         e_x = max(min(x + off_x * out, edge), -edge);
         e_z = max(min(z + off_z * out, edge), -edge);
     }
@@ -204,10 +201,10 @@ fn find_enemy(c: *Crowd, x: f32, z: f32, r: f32) -> Option<i64> {
         let end = c.first[row + 2] as i64;
         let mut k = c.first[row - 1] as i64;
         while k < end {
-            let dx = load(e.x, k) - splat::<f32x8>(x);
-            let dz = load(e.z, k) - splat::<f32x8>(z);
+            let dx = load(e.x, k) - x;
+            let dz = load(e.z, k) - z;
             // (it may be one after the end of the row, but it is one that is there)
-            if any((dx * dx + dz * dz < splat::<f32x8>(r * r)) & (load(e.life, k) > 0.0)) {
+            if any((dx * dx + dz * dz < r * r) & (load(e.life, k) > 0.0)) {
                 for i in k..k + 8 {
                     let dx = e.x[i] - x;
                     let dz = e.z[i] - z;
@@ -243,8 +240,8 @@ fn closest_enemy(c: *Crowd, x: f32, z: f32, r: f32) -> Option<Place> {
     let mut best_x = splat::<f32x8>(0.0);
     let mut best_z = best_x;
     for e_x in vectors(c.now.x, c.count), e_z in vectors(c.now.z, c.count), life in vectors(c.now.life, c.count) {
-        let dx = e_x - splat::<f32x8>(x);
-        let dz = e_z - splat::<f32x8>(z);
+        let dx = e_x - x;
+        let dz = e_z - z;
         let d2 = dx * dx + dz * dz;
         let closer = (d2 < best) & (life > 0.0);
         best = select(closer, d2, best);

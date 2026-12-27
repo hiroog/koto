@@ -6,7 +6,7 @@ fn twice(v: f32x8) -> f32x8 { v + v }
 fn main() -> i64 {
     let a = f32x4(1.0, 2.0, 3.0, 4.0);
     let b = splat::<f32x4>(0.5);
-    let c = a * b + 1.0;                  // literal 1.0 is splatted
+    let c = a * b + 1.0;                  // a number is in all lanes
     print(hsum(c));                       // 9
     print(c.y + c[3]);                    // 5
 
@@ -19,7 +19,7 @@ fn main() -> i64 {
     print(any(m));                        // 1
     print(all(m));                        // 0
     print(hsum(select(m, a, -a)));        // 4
-    print(hsum(min(a, splat::<f32x4>(2.0))));  // 7
+    print(hsum(min(a, 2.0)));                 // 7
     print(hsum(sqrt(a * a)));             // 10
 
     let s = shuffle(a, 3, 2, 1, 0);

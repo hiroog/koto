@@ -28,7 +28,7 @@ fn main() -> i64 {
             // same math as vec3_batch_simd.k, with every function call written out by hand
             let ax_ = a_x[i]; let ay_ = a_y[i]; let az_ = a_z[i];
             let bx_ = b_x[i]; let by_ = b_y[i]; let bz_ = b_z[i];
-            let k1 = splat::<f32x8>(0.001);
+            let k1 = 0.001;
             let ux = (ay_ * bz_ - az_ * by_) + ax_ * k1;
             let uy = (az_ * bx_ - ax_ * bz_) + ay_ * k1;
             let uz = (ax_ * by_ - ay_ * bx_) + az_ * k1;

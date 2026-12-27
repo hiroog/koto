@@ -17,8 +17,8 @@ fn main() -> i64 {
     let pyv = py as *f32x8;
     let vxv = vx as *f32x8;
     let vyv = vy as *f32x8;
-    let dt = splat::<f32x8>(0.016);
-    let gdt = splat::<f32x8>(-9.8 * 0.016);
+    let dt = 0.016;
+    let gdt = -9.8 * 0.016;
     let t0 = clock();
     for s in 0..steps {
         for i in 0..n / 8 {

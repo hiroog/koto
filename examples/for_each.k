@@ -94,7 +94,7 @@ fn main() -> i64 {
     // vectors, and their lanes
     let v = [f32x4(1.0, 2.0, 3.0, 4.0), splat::<f32x4>(0.5)];
     let mut total = splat::<f32x4>(0.0);
-    for q in v { total += q * splat::<f32x4>(q.x); }
+    for q in v { total += q * q.x; }
     print("{} {}", total.x, total.w);               //= 1.25 4.25
     let f = [1.0, 2.0, 3.0];
     print(dot(f[..], f[1..].ptr[-1..2]));           //= 14
