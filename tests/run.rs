@@ -898,11 +898,15 @@ fn bind_errors() {
 fn bound_examples() {
     let d = dir("bound_examples");
     std::thread::scope(|s| {
-        for name in ["scene", "triangle", "window"] {
+        // each with the files that it uses
+        for (name, others) in [("scene", &[][..]), ("triangle", &[]), ("window", &[]), ("swarm", &["swarm_world.k", "swarm_draw.k"])] {
             let d = &d;
             s.spawn(move || {
                 let src = d.join(format!("{name}.k"));
                 std::fs::copy(example(&format!("{name}.k")), &src).unwrap();
+                for other in others {
+                    std::fs::copy(example(other), d.join(other)).unwrap();
+                }
                 let o = bind(&src);
                 assert!(o.status.success(), "{}", text(&o.stderr));
                 let read = |p: PathBuf| std::fs::read_to_string(p).unwrap().replace("\r\n", "\n").split_once('\n').unwrap().1.to_string();

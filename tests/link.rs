@@ -168,7 +168,7 @@ fn all_examples() {
         }
         Ok(())
     });
-    assert_eq!((ran.into_inner(), windows.into_inner()), (programs.len() - 3, 3));
+    assert_eq!((ran.into_inner(), windows.into_inner()), (programs.len() - 4, 4));
 }
 
 // The compiler in koto makes itself, and that one makes itself again.

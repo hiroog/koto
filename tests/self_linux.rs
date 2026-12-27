@@ -144,9 +144,9 @@ fn all_programs() {
         }
         Ok(())
     });
-    // as executables, 6 examples need functions of Windows, and calls.k and values.k those of a C file
+    // as executables, 7 examples need functions of Windows, and calls.k and values.k those of a C file
     let good = good.into_inner();
-    assert_eq!(good, jobs.len() - 2 * 8);
+    assert_eq!(good, jobs.len() - 2 * 9);
     let [rust, koto] = files("programs");
     assert!(rust.len() == good && rust.iter().map(|f| &f.0).eq(koto.iter().map(|f| &f.0)), "a file is left");
 }
