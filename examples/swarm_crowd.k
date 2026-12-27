@@ -176,8 +176,11 @@ fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, keep_off: f32, dt: f32) {
         let s = speed * near * free;
         let vx = e_vx + (dx * s - e_vx) * blend;
         let vz = e_vz + (dz * s - e_vz) * blend;
-        e_vx = vx;
-        e_vz = vz;
+        // Exactly 0 for those that stand: halved again and again, a number gets so small (below 1e-38) that the CPU needs many
+        // times as long for it.
+        let moves = vx * vx + vz * vz > 0.000001;
+        e_vx = select(moves, vx, splat::<f32x8>(0.0));
+        e_vz = select(moves, vz, splat::<f32x8>(0.0));
         // each of two goes a part of the way that is missing between them; the rest comes with the next steps
         let x = e_x + vx * d + px * 0.25;
         let z = e_z + vz * d + pz * 0.25;

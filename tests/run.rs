@@ -125,6 +125,13 @@ fn expected_output(name: &str, flags: &[&str]) {
     }
 }
 
+// the crowd of the game in swarm.k: what the grid says is what loops over all enemies say
+#[test]
+fn swarm() {
+    expected_output("swarm_bench.k", &["--verify"]);
+    expected_output("swarm_bench.k", &["--debug"]);
+}
+
 #[test]
 fn format_string_errors() {
     let d = dir("format_errors");

@@ -10,6 +10,7 @@ target\release\koto.exe examples\basics.k --time               # JITで実行(ko
 target\release\koto.exe build examples\ffi.k -o ffi.exe --time  # Windows の exe を出力
 target\release\koto.exe build examples\window.k --gui -o window.exe  # ウィンドウを開く GUI プログラム
 target\release\koto.exe build examples\scene.k --gui -o scene.exe   # 3D シーンのデモ
+target\release\koto.exe build examples\swarm.k --gui -o swarm.exe   # 数千体の敵から逃げるゲーム(v0.59)
 target\release\koto.exe bind examples\scene.k                 # C ヘッダーから、使う宣言を作る(v0.18)
 target\release\koto.exe examples\nbody.k --asm                 # 生成された機械語を見る
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
@@ -2899,7 +2900,7 @@ Linux(x86-64)でも、ランタイム(`print`、`format`、`alloc`、`Vec`、`cl
 ```
 cargo build --release                       # Linux で。gcc か clang(`cc`)も要る
 target/release/koto build a.k -o a          # 実行ファイル。`-o a.o` ならオブジェクトファイル
-cargo test --release                        # tests/linux.rs、tests/self_linux.rs と、tests/run.rs のうち Linux で動く 68 本
+cargo test --release                        # tests/linux.rs、tests/self_linux.rs と、tests/run.rs のうち Linux で動く 69 本
 ```
 Windows からは `koto build a.k --target=linux -o a.o` で、同じ `.o` を作れる(リンクは Linux で `cc a.o`)。
 
@@ -2975,6 +2976,56 @@ OS ごとに違う所は、`use .. for`(v0.56)で次のファイルに分けた�
 - `cargo test --release --test gen -- --ignored` は、koto 版の `.o` を WSL の gcc で C とリンクして動かす(`-O0`、`-O2`、`-O2 -mavx2`)
 - Linux の上の Rust 版が作る `.o` とも同じ。違うのは、同じ名前が2つのファイルにあるときのローカルなシンボル名の中の、パスの区切り(`\` と `/`)だけ(`self/` の4本)
 - `sysv.k` を1か所ずつ壊した 24 通りのうち、23 がテストで見つかる。残りは結果の変わらない壊し方(空の構造体しかない8バイトは、ベクトルなしでは作れない)
+
+### 群れから逃げるゲーム `swarm.k`(v0.59)
+![examples/swarm.k](docs/swarm.png)
+
+「ゲームエンジンのような、性能が大事なものを koto で書ける」という目標を試すために書いた、遊べるゲーム。言語には何も足していない。
+```
+koto build examples\swarm.k --gui -o swarm.exe
+swarm.exe                       # 遊ぶ。W A S D か矢印で移動、弾は一番近い敵へ自動で出る、Space で周りを吹き飛ばす(10 秒に1回)
+swarm.exe 20000                 # 最初から 20000 体
+swarm.exe 0 alone               # 放っておいても自分で遊ぶ
+koto examples\swarm_bench.k -- time    # ウィンドウなしで、群れの1歩の時間を測る(Linux でも動く)
+```
+敵は時間とともに速く増え、倒した数でレベルが上がり、弾の数と速さが増える。触られると体力が減り、0 で終わり。R でやり直し、V で vsync、Esc で終了。
+
+| ファイル | 行 | 中身 |
+|---|---|---|
+| `swarm_crowd.k` | 259 | 敵の群れ: 格子、押し合い、移動、「近くに敵がいるか」 |
+| `swarm_world.k` | 298 | ゲームの決まり: 自機、弾、爆発、破片、レベル、自分で遊ぶ動き |
+| `swarm_draw.k` | 330 | Direct3D 11。全部が箱で、1フレーム分を1つのバッファに書き、2回の描画命令で出す |
+| `swarm.k` | 302 | ウィンドウ、キー、見た目 |
+| `swarm_text.k` | 44 | 画面の文字(3 x 5 の点。点も箱) |
+| `swarm_bench.k` | 120 | 計測と、総当たりとの照合 |
+
+`swarm_crowd.k` と `swarm_world.k` は OS の関数を使わない。
+
+**群れの1歩**: 敵の数値は1つずつ別の配列(SoA)にある。
+1. 敵を、大きさ 1 の格子のマスの順に並べ替える(数えて置く。倒れた敵はここで抜ける)。近くの敵が、メモリの上でも近くなる
+2. 1体ごとに、周りの 3 x 3 マスとの重なりを足す。横に並ぶ3マスは配列の続いた1か所なので、`f32x8` で8体ずつ読む
+3. 自機へ向かって動かす。前がふさがっている敵は歩みを緩める。これがないと、外からの力で中心が潰れる(20000 体のとき、自機の近くで面積 1 あたり 16 体。入れた後は 2 体)
+
+**時間**(µs。Pコアに固定、101 回の中央値。「遠い」は向かってくる途中、「密集」は自機の周りに詰まったとき):
+
+| 敵の数 | 並べ替え | 押し合い | 1歩の全部(遠い / 密集) | 押し合いをスカラーで書いた1歩(遠い / 密集) |
+|---|---|---|---|---|
+| 1000 | 87 | 24 | 105 / 109 | |
+| 10000 | 116 | 246 | 381 / 381 | |
+| 20000 | 164 | 494 | 688 / 687 | 955 / 1651 |
+| 65536(上限) | 482 | 1636 | 2106 / 2107 | 5147 / 5095 |
+
+- 60 fps の1フレームは 16700 µs。上限の 65536 体でも、群れの計算は 13% で済む
+- ウィンドウでは(1120 x 700、vsync なし、固定なし)、1000 体で 1.2 ms、10000 体で 2.8 ms、65536 体で 4.6 ms(約 220 fps)。どれも GPU を待つ時間を含む
+- 30 体から自分で遊ばせると 125 秒もった(最後は 9228 体)。1歩の全部は中央値 113 µs、99.9% が 473 µs 以下、最長 1.3 ms
+
+**確かめたこと**: 押し合い、弾の当たり、触っている数、一番近い敵は、全部の敵を見るループと同じ答え(`swarm_bench.k`。押し合いは丸めの差だけ)。`tests/run.rs` の `swarm` が、JIT、exe、`--debug`、Linux で同じ出力になることを見る。
+
+**書いて困った所**(足りなくて書けなかったものはない。組 `(a, b)`、構造体の `==`、`Vec3` の演算子は、SoA で書くと要る所がほとんどなかった):
+1. **ベクトルと数の定数を混ぜられない**。`v * 0.25` は書けるが、`v + HALF` や、引数の `x` との `v - x` は `splat::<f32x8>(..)` が要る。`swarm_crowd.k` では 27 行にある
+2. **8レーンのうち、どれが当たったかを取り出せない**。`any(m)` で「どれか」は分かるが、番号は8体をもう一度1つずつ見る
+3. **とても小さい数で遅くなる**。止まった敵の速度が毎歩小さくなり、1e-38 を下回ると、密集した 65536 体の1歩が 2.1 → 3.5 ms になった。小さい速度を 0 にして直した。CPU にはこれを 0 とみなす設定があるが、koto からは変えられない
+4. 後ろから前へ進む `for` がない(`n - back` と書いた)。2進のリテラル `0b101` がない(文字の形は `"###..#"` のような文字列にした)
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
