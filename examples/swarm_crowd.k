@@ -90,8 +90,7 @@ fn sort_by_cell(c: *Crowd) {
         sum += f;
         f = sum;
     }
-    for back in 1..n + 1 {                          // the last one first, so that those of a cell stay in order
-        let i = n - back;
+    for rev i in 0..n {                             // the last one first, so that those of a cell stay in order
         if e.life[i] > 0.0 {
             let k = first[cell[i]] - 1;
             first[cell[i]] = k;

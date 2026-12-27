@@ -469,11 +469,20 @@ impl Parser {
     }
 
     // after `for`: one range `i in a..b`, or names for the elements of slices and arrays that
-    // are gone over side by side, with `i in a..` for a number that goes along
+    // are gone over side by side, with `i in a..` for a number that goes along. `rev` before all of it: the
+    // last one comes first. (It is a name anywhere else, and also in `for rev in ..`.)
     fn for_loop(&mut self, pos: Pos) -> R<Stmt> {
+        let is_rev = |p: &Self| matches!(p.peek(), Tok::Ident(n) if n == "rev") && matches!(p.peek_at(1), Tok::Ident(_) | Tok::Mut);
+        let rev = is_rev(self);
+        if rev {
+            self.bump();
+        }
         let mut items: Vec<ForItem> = Vec::new();
         loop {
             let at = self.pos();
+            if !items.is_empty() && is_rev(self) {
+                return err(at, "`rev` turns all of the loop around: write it once, after `for`");
+            }
             let mutable = self.eat(&Tok::Mut);
             let name = self.new_name()?;
             self.expect(Tok::In)?;
@@ -487,7 +496,7 @@ impl Parser {
                 if !items.is_empty() || self.peek() == &Tok::Comma {
                     return err(at, format!("next to other names, a range has no end: `{name} in a..` (the elements decide how many there are)"));
                 }
-                return Ok(Stmt::For { var: name, start: over, end, body: self.loop_body()?, pos });
+                return Ok(Stmt::For { rev, var: name, start: over, end, body: self.loop_body()?, pos });
             }
             if items.iter().any(|x| x.name == name) {
                 return err(at, format!("`{name}` is there twice in this `for`"));
@@ -502,7 +511,7 @@ impl Parser {
         if items.iter().all(|x| x.number) {
             return err(pos, "this `for` has no end: write `a..b`, or go over a slice or an array as well");
         }
-        Ok(Stmt::ForEach { items, body: self.loop_body()?, pos })
+        Ok(Stmt::ForEach { rev, items, body: self.loop_body()?, pos })
     }
 
     // after `match`

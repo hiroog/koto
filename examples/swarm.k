@@ -126,8 +126,9 @@ fn rectangle(b: *Boxes, x: f32, y: f32, w: f32, h: f32, z: f32, color: u32) {
 // `dot` is the size of a dot: a letter has 3 x 5 of them, and there is one between two letters
 fn write(b: *Boxes, text: [u8], x: f32, y: f32, dot: f32, color: u32) {
     for c in text, i in 0.. {
-        for on in letter(c), k in 0.. {
-            if on == '#' {
+        let dots = letter(c);
+        for k in 0..15 {
+            if dots >> (14 - k) as u32 & 1 == 1 {
                 rectangle(b, x + (i * 4 + k % 3) as f32 * dot, y + (4 - k / 3) as f32 * dot, dot, dot, 1.0, color);
             }
         }

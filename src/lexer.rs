@@ -11,7 +11,7 @@ pub struct Pos {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Digits {
     Decimal,
-    Hex,
+    Hex, // also 0b1100: both are the bits of the number
     Char, // 'a'
 }
 
@@ -44,6 +44,13 @@ pub fn err<T>(pos: Pos, msg: impl Into<String>) -> Result<T, CompileError> {
 }
 
 const INT_SUFFIXES: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+
+// the type at the end of a hex or binary number, after which `i` is then
+fn int_suffix(src: &str, i: &mut usize) -> Option<String> {
+    let s = INT_SUFFIXES.into_iter().find(|s| src[*i..].starts_with(s) && !src[*i + s.len()..].starts_with(|ch: char| ch.is_ascii_alphanumeric()))?;
+    *i += s.len();
+    Some(s.to_string())
+}
 
 pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
     let b = src.as_bytes();
@@ -116,18 +123,29 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
                 i += 1;
             }
             let digits: String = src[start + 2..i].chars().filter(|&ch| ch != '_').collect();
-            let mut suffix = None;
-            for s in INT_SUFFIXES {
-                if src[i..].starts_with(s) && !src[i + s.len()..].starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
-                    suffix = Some(s.to_string());
-                    i += s.len();
-                    break;
-                }
-            }
+            let suffix = int_suffix(src, &mut i);
             col += (i - start) as u32;
             match u64::from_str_radix(&digits, 16) {
                 Ok(v) => out.push((Tok::Int(v as i64, suffix, Digits::Hex), pos)),
                 Err(_) => return err(pos, format!("hex literal `0x{digits}` does not fit in 64 bits")),
+            }
+            continue;
+        }
+        if c == b'0' && i + 2 < b.len() && (b[i + 1] == b'b' || b[i + 1] == b'B') && b[i + 2].is_ascii_digit() {
+            // binary literal: 0b101, 0b1010_0000u8 (a bit pattern, as a hex one is)
+            i += 2;
+            while i < b.len() && matches!(b[i], b'0' | b'1' | b'_') {
+                i += 1;
+            }
+            if i < b.len() && b[i].is_ascii_digit() {
+                return err(pos, format!("a binary literal has only the digits 0 and 1, found `{}`", b[i] as char));
+            }
+            let digits: String = src[start + 2..i].chars().filter(|&ch| ch != '_').collect();
+            let suffix = int_suffix(src, &mut i);
+            col += (i - start) as u32;
+            match u64::from_str_radix(&digits, 2) {
+                Ok(v) => out.push((Tok::Int(v as i64, suffix, Digits::Hex), pos)),
+                Err(_) => return err(pos, format!("binary literal `0b{digits}` does not fit in 64 bits")),
             }
             continue;
         }

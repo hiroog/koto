@@ -2697,10 +2697,11 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     self.term = true; // infinite loop: code after it is unreachable
                 }
             }
-            Stmt::For { var, start, end, body, pos } => {
+            Stmt::For { rev, var, start, end, body, pos } => {
                 // for i in a..b  ==  let i = a; let end = b; while i < end { body; i += 1 }
                 // `0..n`: an untyped literal start takes the type of the end (a literal has
                 // no side effects, so evaluating the end first changes nothing)
+                // for rev i in a..b  ==  let a = a; let i = b; while a < i { i -= 1; body }
                 let (number, known) = self.open_number();
                 let (s, e) = if let Some(t) = &known {
                     let s = self.expr(start, Some(t)).map_err(|e| self.first_value_error(e, number, &known))?;
@@ -2731,13 +2732,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let ity = s.ty.clone();
                 let open = self.opened(number, &[start, end], &ity);
                 let iv = self.b.declare_var(Types::scalar_ir(&ity).unwrap());
-                self.b.def_var(iv, s.vals[0]);
+                let (first, last) = if *rev { (e.vals[0], s.vals[0]) } else { (s.vals[0], e.vals[0]) };
+                self.b.def_var(iv, first);
                 let cc = if ity.is_unsigned() { IntCC::UnsignedLessThan } else { IntCC::SignedLessThan };
-                self.count(&[iv], cc, e.vals[0], body, |_| {
+                self.count(*rev, &[iv], cc, last, body, |_| {
                     HashMap::from([(var.clone(), Local { ty: ity, vars: vec![iv], mutable: false, mem: None, element: false, func: None, open })])
                 })?;
             }
-            Stmt::ForEach { items, body, .. } => self.for_each(items, body)?,
+            Stmt::ForEach { rev, items, body, .. } => self.for_each(*rev, items, body)?,
             Stmt::Break(pos) | Stmt::Continue(pos) => {
                 let is_break = matches!(s, Stmt::Break(_));
                 let Some(lc) = self.loops.last_mut() else {
@@ -2774,7 +2776,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // while counters[0] < end { names(); body; add 1 to all counters }
-    fn count(&mut self, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local>) -> R<()> {
+    // rev: while end < counters[0] { take 1 from all counters; names(); body }
+    fn count(&mut self, rev: bool, counters: &[Variable], cc: IntCC, end: Value, body: &Block, names: impl FnOnce(&mut Self) -> HashMap<String, Local>) -> R<()> {
         let header = self.b.create_block();
         let body_b = self.b.create_block();
         let inc = self.b.create_block();
@@ -2782,9 +2785,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
         self.b.ins().jump(header, &[]);
         self.enter(header);
         let i = self.b.use_var(counters[0]);
-        let c = self.b.ins().icmp(cc, i, end);
+        let c = if rev { self.b.ins().icmp(cc, end, i) } else { self.b.ins().icmp(cc, i, end) };
         self.b.ins().brif(c, body_b, &[], exit, &[]);
         self.enter(body_b);
+        if rev {
+            self.step(counters, -1);
+        }
         let scope = names(self);
         self.scopes.push(scope);
         self.round(body, inc, exit)?;
@@ -2793,14 +2799,20 @@ impl<'a, 'f> FnCx<'a, 'f> {
             self.b.ins().jump(inc, &[]);
         }
         self.enter(inc);
-        for &v in counters {
-            let i = self.b.use_var(v);
-            let i1 = self.b.ins().iadd_imm_s(i, 1);
-            self.b.def_var(v, i1);
+        if !rev {
+            self.step(counters, 1);
         }
         self.b.ins().jump(header, &[]);
         self.enter(exit);
         Ok(())
+    }
+
+    fn step(&mut self, counters: &[Variable], by: i64) {
+        for &v in counters {
+            let i = self.b.use_var(v);
+            let i1 = self.b.ins().iadd_imm_s(i, by);
+            self.b.def_var(v, i1);
+        }
     }
 
     // `for x in xs, mut y in ys, i in 0.. { body }`  ==
@@ -2808,7 +2820,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
     // The slices are evaluated once, in written order. The first one says how many times;
     // with --debug the others must have the same length. The elements need no check then.
     // An array without a name, like `[a, b]`, is kept in memory as a local one would be.
-    fn for_each(&mut self, items: &[ForItem], body: &Block) -> R<()> {
+    // rev: k goes from xs.len - 1 to 0, and what i means is the same for each k.
+    fn for_each(&mut self, rev: bool, items: &[ForItem], body: &Block) -> R<()> {
         let mut over = Vec::new(); // in the order of the items; numbers: type, variable, does it start at 0
         let mut count: Option<(Option<i64>, Value)> = None;
         let k = self.b.declare_var(types::I64);
@@ -2862,8 +2875,19 @@ impl<'a, 'f> FnCx<'a, 'f> {
             over.push((Ok(e), open));
         }
         let zero = self.b.ins().iconst(types::I64, 0);
-        self.b.def_var(k, zero);
-        self.count(&counters, IntCC::SignedLessThan, count.unwrap().1, body, |s| {
+        let len = count.unwrap().1;
+        let (first, last) = if rev { (len, zero) } else { (zero, len) };
+        self.b.def_var(k, first);
+        if rev {
+            for &v in &counters[1..] {
+                let start = self.b.use_var(v);
+                let t = self.b.func.dfg.value_type(start);
+                let n = if t == types::I64 { len } else { self.b.ins().ireduce(t, len) };
+                let end = self.b.ins().iadd(start, n);
+                self.b.def_var(v, end);
+            }
+        }
+        self.count(rev, &counters, IntCC::SignedLessThan, last, body, |s| {
             let k = s.b.use_var(k);
             let mut names = HashMap::new();
             for (it, (e, open)) in items.iter().zip(over) {

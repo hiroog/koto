@@ -418,7 +418,7 @@ fn stmt(c: *Check, s: Stmt) -> Result<(), Fault> {
             if !c.term { jump(c, inside, none()); }
             if breaks > 0 { enter(c, exit); } else { c.term = true; }
         }
-        Stmt::For { var, start, end, body, pos } => {
+        Stmt::For { rev, var, start, end, body, pos } => {
             // an untyped literal start takes the type of the end
             let o = open_number(c);
             let mut s = never(c);
@@ -440,14 +440,14 @@ fn stmt(c: *Check, s: Stmt) -> Result<(), Fault> {
             expect_ty(c, end.pos, s.ty, e.ty, "range end")?;
             let open = opened(c, o.k, [start, end][..], s.ty);
             let i = list1(c, cl_var(c.b, mach(s.ty)));
-            cl_set(c.b, i[0], s.vals[0]);
-            let k = count(c, i[0], if is_unsigned(s.ty) { Cmp::Ult } else { Cmp::Slt }, e.vals[0]);
+            cl_set(c.b, i[0], if rev { e.vals[0] } else { s.vals[0] });
+            let k = count(c, rev, i, if is_unsigned(s.ty) { Cmp::Ult } else { Cmp::Slt }, if rev { s.vals[0] } else { e.vals[0] });
             let outer = c.locals;
             add_local(c, keep_one(c.a, Local { name: var, ty: s.ty, vars: i, open: open, .. }));
             count_on(c, k, i, body)?;
             c.locals = outer;
         }
-        Stmt::ForEach { items, body, .. } => for_each(c, items, body)?,
+        Stmt::ForEach { rev, items, body, .. } => for_each(c, rev, items, body)?,
         Stmt::Break(pos) | Stmt::Continue(pos) => {
             if c.loops.len == 0 { return fail(pos, "`break`/`continue` outside of a loop"); }
             let l = &c.loops[c.loops.len - 1];
@@ -469,23 +469,26 @@ fn stmt(c: *Check, s: Stmt) -> Result<(), Fault> {
 }
 
 // while counter < end { body; add 1 to all counters }: `count` starts the body, `count_on` makes it
-struct Counting { header: u32, inc: u32, exit: u32 }
-fn count(c: *Check, counter: u32, cc: Cmp, end: u32) -> Counting {
+// rev: while end < counter { take 1 from all counters; body }
+struct Counting { rev: bool, header: u32, inc: u32, exit: u32 }
+fn step_all(c: *Check, counters: [u32], by: i64) { for v in counters { cl_set(c.b, v, plus(c, cl_get(c.b, v), by)); } }
+fn count(c: *Check, rev: bool, counters: [u32], cc: Cmp, end: u32) -> Counting {
     let header = cl_block(c.b);
     let inside = cl_block(c.b);
-    let k = Counting { header: header, inc: cl_block(c.b), exit: cl_block(c.b) };
+    let k = Counting { rev: rev, header: header, inc: cl_block(c.b), exit: cl_block(c.b) };
     jump(c, header, none());
     enter(c, header);
-    let i = cl_get(c.b, counter);
-    branch(c, cl_icmp(c.b, cc, i, end), inside, k.exit);
+    let i = cl_get(c.b, counters[0]);
+    branch(c, if rev { cl_icmp(c.b, cc, end, i) } else { cl_icmp(c.b, cc, i, end) }, inside, k.exit);
     enter(c, inside);
+    if rev { step_all(c, counters, -1); }
     k
 }
 fn count_on(c: *Check, k: Counting, counters: [u32], body: Block) -> Result<(), Fault> {
     round(c, body, k.inc, k.exit)?;
     if !c.term { jump(c, k.inc, none()); }
     enter(c, k.inc);
-    for v in counters { cl_set(c.b, v, plus(c, cl_get(c.b, v), 1)); }
+    if !k.rev { step_all(c, counters, 1); }
     jump(c, k.header, none());
     enter(c, k.exit);
     Ok(())
@@ -494,7 +497,7 @@ fn count_on(c: *Check, k: Counting, counters: [u32], body: Block) -> Result<(), 
 // what one name of a `for` stands for: an element, or (e.elem is null) a number that is counted in `var`
 struct Over { ty: *Ty, var: u32, from_zero: bool, e: Elements, open: Open }
 
-fn for_each(c: *Check, items: [ForItem], body: Block) -> Result<(), Fault> {
+fn for_each(c: *Check, rev: bool, items: [ForItem], body: Block) -> Result<(), Fault> {
     let mut over: [Over] = none();
     let mut first: Option<Elements> = None;
     let mut length = 0u32;                      // of the first
@@ -530,8 +533,14 @@ fn for_each(c: *Check, items: [ForItem], body: Block) -> Result<(), Fault> {
         let open = opened(c, o.k, [base][..], e.elem);
         add(c.a, &over, Over { ty: e.elem, e: e, open: open, .. });
     }
-    cl_set(c.b, k, int(c, 0));
-    let counting = count(c, k, Cmp::Slt, length);
+    let zero = int(c, 0);
+    cl_set(c.b, k, if rev { length } else { zero });
+    if rev { for v in counters[1..] {
+        let start = cl_get(c.b, v);
+        let m = cl_mach_of(c.b, start);
+        cl_set(c.b, v, bin(c, Bin::Iadd, start, if m == Mach::I64 { length } else { cl_convert(c.b, Conv::Ireduce, m, length) }));
+    } }
+    let counting = count(c, rev, counters, Cmp::Slt, if rev { zero } else { length });
     let i = cl_get(c.b, k);
     let outer = c.locals;
     let mut names: [*Local] = none();

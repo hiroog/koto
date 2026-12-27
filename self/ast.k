@@ -88,8 +88,9 @@ enum Stmt {
     Ended(*Expr),                       // if, match or { .. } before a statement that starts with -, & or [: no value
     While { cond: *Expr, body: Block },
     Loop { body: Block },
-    For { var: [u8], start: *Expr, end: *Expr, body: Block, pos: Pos },
-    ForEach { items: [ForItem], body: Block, pos: Pos },
+    // rev: `for rev ..`, from the last one to the first
+    For { rev: bool, var: [u8], start: *Expr, end: *Expr, body: Block, pos: Pos },
+    ForEach { rev: bool, items: [ForItem], body: Block, pos: Pos },
     Break(Pos),
     Continue(Pos),
     Return(Option<*Expr>, Pos),

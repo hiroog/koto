@@ -440,7 +440,7 @@ fn stmt(w: *Walk, s: *Stmt) -> Result<(), Fault> {
         Stmt::While { cond, mut body } => { expr(w, cond)?; block(w, &body)?; }
         Stmt::Loop { mut body } => block(w, &body)?,
         Stmt::Defer(body, _) => block(w, body)?,
-        Stmt::For { mut var, start, end, mut body, pos } => {
+        Stmt::For { mut var, start, end, mut body, pos, .. } => {
             expr(w, start)?;
             expr(w, end)?;
             local(w, &var, pos);

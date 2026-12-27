@@ -332,6 +332,10 @@ let v = splat::<f32x4>(1.0); if let Some(k) = first(v < 2.0) && k > 1 { print(k)
 enum Option { A } fn main() { let v = splat::<f32x4>(1.0); let x = first(v < 2.0); v.pop(); }
 flush_denormals(); flush_denormals(1); flush_denormals(true, false); flush_denormals::<f32>(true); let old: i64 = flush_denormals(true);
 let old = flush_denormals(true); defer flush_denormals(old); let mut n = flush_denormals(old && 1 < 2); n = 5; flush_denormals(return);
+for rev i in 0..5 { let x: u8 = i; } for rev i in 0..5u8 { i = 3; } for rev i in 1.5..2.5 { } for rev i in 0..more(1) { let y: i32 = i; } for rev i in 1i32..more(1) { }
+let mut a = [1, 2, 3]; let b = [1.5, 2.5]; for rev x in a, i in 0.. { x = 1; } for rev mut x in a, i in 5u8.. { x = 2; let y: i64 = i; } for rev x in a, y in b { } for rev x in &a[0] { } for rev x in 5 { }
+let mut n = 0; for rev i in 0..10 { if i == n { break; } n += i; } let k: i32 = n; for rev i in 0..stop() { } let z: u8 = 1.5;
+let a = 0b1111_1111u8; let b: i8 = 0b1000_0000; let c: u8 = 0b1_0000_0000; let d = -0b1i32; let e: i64 = 0b11u8; let f: f32 = 0b1;
 fn mixed<T>(a: T, b: f32, c: T) -> T { let d = a * b; min(d, c) + b } fn main() { mixed(splat::<f32x8>(1.0), 2.0, splat(3.0)); mixed(1.0f32, 2.0, 3.0); mixed(1i32, 2.0, 3); }
 size_of(); size_of::<P>();
 size_of::<P>(1);

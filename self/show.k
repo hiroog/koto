@@ -115,8 +115,8 @@ fn statement(o: Out, s: Stmt) {
         Stmt::Ended(e) => { o.append("Ended("); tree(o, e); o.push(')'); }
         Stmt::While { cond, body } => { o.append("While("); tree(o, cond); sep(o); block_of(o, body); o.push(')'); }
         Stmt::Loop { body } => { o.append("Loop("); block_of(o, body); o.push(')'); }
-        Stmt::For { var, start, end: last, body, pos } => {
-            o.append("For(");
+        Stmt::For { rev, var, start, end: last, body, pos } => {
+            o.format("For({}, ", rev);
             text(o, var);
             sep(o);
             tree(o, start);
@@ -126,7 +126,7 @@ fn statement(o: Out, s: Stmt) {
             block_of(o, body);
             end(o, pos);
         }
-        Stmt::ForEach { items, body, pos } => { o.append("ForEach("); list(o, items, for_item); sep(o); block_of(o, body); end(o, pos); }
+        Stmt::ForEach { rev, items, body, pos } => { o.format("ForEach({}, ", rev); list(o, items, for_item); sep(o); block_of(o, body); end(o, pos); }
         Stmt::Break(pos) => { o.append("Break("); place(o, pos); o.push(')'); }
         Stmt::Continue(pos) => { o.append("Continue("); place(o, pos); o.push(')'); }
         Stmt::Return(e, pos) => { o.append("Return("); option(o, e, tree); end(o, pos); }

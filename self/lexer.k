@@ -6,7 +6,7 @@ extern fn strtod(s: *u8, end: *void) -> f64;
 
 struct Pos { line: u32, col: u32, file: u32 }       // file 0: the program, n: the n-th file it uses
 
-enum Digits { Decimal, Hex, Char }                  // how an integer is written: 12, 0x0C, 'a'
+enum Digits { Decimal, Hex, Char }                  // how an integer is written: 12, 0x0C or 0b1100, 'a'
 enum Num { I8, I16, I32, I64, U8, U16, U32, U64, F32, F64 }
 
 // The text in a token is a part of the source, or in the arena: good while both are there.
@@ -166,6 +166,29 @@ fn hex_number(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
     let mut num = suffix(l);
     if is_letter(byte(t, l.at)) { num = None; l.at = end; }
     if !fits { return fail(pos, format(room, l.a, "hex literal `0x{}` does not fit in 64 bits", plain(l.a, t[start..end]))); }
+    Ok(Tok::Int(value as i64, num, Digits::Hex))
+}
+
+fn binary_number(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
+    let t = l.text;
+    let start = l.at + 2;
+    l.at = start;
+    let mut value = 0u64;
+    let mut fits = true;
+    while l.at < t.len {
+        let c = t[l.at];
+        if c == '0' || c == '1' {
+            if value >> 63 != 0 { fits = false; }
+            value = value << 1 | (c - '0') as u64;
+        } else if c != '_' { break; }
+        l.at += 1;
+    }
+    let end = l.at;
+    if is_digit(byte(t, end)) { return fail(pos, format(room, l.a, "a binary literal has only the digits 0 and 1, found `{:c}`", t[end])); }
+    let mut num = suffix(l);
+    if let Some(Num::F32 | Num::F64) = num { num = None; l.at = end; }
+    if is_letter(byte(t, l.at)) { num = None; l.at = end; }
+    if !fits { return fail(pos, format(room, l.a, "binary literal `0b{}` does not fit in 64 bits", plain(l.a, t[start..end]))); }
     Ok(Tok::Int(value as i64, num, Digits::Hex))
 }
 
@@ -397,8 +420,9 @@ fn next(l: *Lexer) -> Result<Token, Fault> {
             keyword_or_name(t[start..l.at])
         }
         '0'..='9' => {
-            let hex = t[start] == '0' && (byte(t, start + 1) == 'x' || byte(t, start + 1) == 'X') && is_hex(byte(t, start + 2));
-            if hex { hex_number(l, pos)? } else { number(l, pos)? }
+            let base = if t[start] == '0' { byte(t, start + 1) | 0x20 } else { 0 };
+            let next = byte(t, start + 2);
+            if base == 'x' && is_hex(next) { hex_number(l, pos)? } else if base == 'b' && is_digit(next) { binary_number(l, pos)? } else { number(l, pos)? }
         }
         '"' => {
             if starts_with(t[start..], "\"\"\"") { return Ok(Token { tok: long_string(l, pos)?, pos: pos }); }

@@ -488,12 +488,19 @@ fn only(p: *Parser, s: Stmt, pos: Pos) -> *Expr {
 }
 
 // after `for`: one range `i in a..b`, or names for the elements of slices and arrays that
-// are gone over side by side, with `i in a..` for a number that goes along
+// are gone over side by side, with `i in a..` for a number that goes along. `rev` before all of it: the
+// last one comes first. (It is a name anywhere else, and also in `for rev in ..`.)
+fn at_rev(p: *Parser) -> bool {
+    if let Tok::Ident(n) = peek(p)[0] && n == "rev" { match peek_at(p, 1)[0] { Tok::Ident(_) | Tok::Mut => true, _ => false } } else { false }
+}
 fn for_loop(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
     let mut items: [ForItem] = none();
     let mut endless = true;
+    let rev = at_rev(p);
+    if rev { bump(p); }
     loop {
         let start = here(p);
+        if items.len > 0 && at_rev(p) { return fail(start, "`rev` turns all of the loop around: write it once, after `for`"); }
         let mutable = eat(p, Tok::Mut);
         let name = new_name(p)?;
         expect(p, Tok::In)?;
@@ -505,7 +512,7 @@ fn for_loop(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
             if items.len > 0 || at(p, Tok::Comma) {
                 return stop(p, start, "next to other names, a range has no end: `{} in a..` (the elements decide how many there are)", name);
             }
-            return Ok(Stmt::For { var: name, start: over, end: end, body: loop_body(p)?, pos: pos });
+            return Ok(Stmt::For { rev: rev, var: name, start: over, end: end, body: loop_body(p)?, pos: pos });
         }
         for x in items { if x.name == name { return stop(p, start, "`{}` is there twice in this `for`", name); } }
         if !number {
@@ -517,7 +524,7 @@ fn for_loop(p: *Parser, pos: Pos) -> Result<Stmt, Fault> {
         if !eat(p, Tok::Comma) { break; }
     }
     if endless { return fail(pos, "this `for` has no end: write `a..b`, or go over a slice or an array as well"); }
-    Ok(Stmt::ForEach { items: items, body: loop_body(p)?, pos: pos })
+    Ok(Stmt::ForEach { rev: rev, items: items, body: loop_body(p)?, pos: pos })
 }
 
 // after `match`

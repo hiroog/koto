@@ -450,7 +450,7 @@ impl<'a> Walk<'a> {
             }
             Stmt::Loop { body } => self.block(body),
             Stmt::Defer(body, _) => self.block(Rc::make_mut(body)),
-            Stmt::For { var, start, end, body, pos } => {
+            Stmt::For { var, start, end, body, pos, .. } => {
                 self.expr(start)?;
                 self.expr(end)?;
                 self.local(var, *pos)?;

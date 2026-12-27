@@ -21,11 +21,8 @@ inline fn sift<T>(v: [T], from: i64, n: i64, less: fn(T, T) -> bool) {
 }
 // one function for each `T` and `less`: `sort<Word, more_often>` in --asm
 fn sort<T>(v: [T], less: fn(T, T) -> bool) {
-    let mut k = v.len / 2;
-    while k > 0 { k -= 1; sift(v, k, v.len, less); }
-    k = v.len;
-    while k > 1 {
-        k -= 1;
+    for rev k in 0..v.len / 2 { sift(v, k, v.len, less); }
+    for rev k in 1..v.len {
         let top = v[0];
         v[0] = v[k];
         v[k] = top;

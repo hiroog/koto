@@ -264,8 +264,9 @@ pub enum Stmt {
     Ended(Expr), // `if`, `match` or `{ .. }`, and the next statement starts with `-`, `&` or `[`: no value
     While { cond: Expr, body: Block },
     Loop { body: Block },
-    For { var: String, start: Expr, end: Expr, body: Block, pos: Pos },
-    ForEach { items: Vec<ForItem>, body: Block, pos: Pos }, // `for x in xs, mut y in ys, i in 0.. {}`
+    // rev: `for rev ..`, from the last one to the first
+    For { rev: bool, var: String, start: Expr, end: Expr, body: Block, pos: Pos },
+    ForEach { rev: bool, items: Vec<ForItem>, body: Block, pos: Pos }, // `for x in xs, mut y in ys, i in 0.. {}`
     Break(Pos),
     Continue(Pos),
     Return(Option<Expr>, Pos),

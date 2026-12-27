@@ -292,6 +292,37 @@ fn main() {
     }
 }
 
+// from the last one to the first, and binary literals
+#[test]
+fn loops_from_the_end() {
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        expected_output("for_rev.k", flags);
+    }
+    let d = dir("loops_from_the_end");
+    // against the same loop forwards: the bounds are evaluated once and in the same order, in all types
+    let mut code = String::from("fn at(n: *i64, x: i64) -> i64 { n[0] = n[0] * 10 + x; x }\nfn main() {\n    let mut wrong = 0; let mut seen = [0i64; 600];\n");
+    for (t, from, to) in [("i8", -128i64, 127i64), ("u8", 0, 255), ("i16", -5, 300), ("u16", 65000, 65535), ("i32", -2147483648, -2147483600), ("u32", 4294967290, 4294967295), ("i64", -3, 3), ("u64", 0, 9)] {
+        code += &format!("    let mut n = 0; for i in {from}{t}..{to} {{ seen[n] = i as i64; n += 1; }} for rev i in {from}{t}..{to} {{ n -= 1; if seen[n] != i as i64 {{ wrong += 1; }} }} if n != 0 {{ wrong += 1; }}\n");
+    }
+    code += "    let mut n = 0; for rev i in at(&n, 1)..at(&n, 4) { at(&n, i); }\n    print(\"{} {}\", wrong, n);\n}\n";
+    let src = source(&d, "t.k", &code);
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stdout), "0 14321\n", "{flags:?} {}", text(&o.stderr));
+        }
+    }
+    for (line, want) in [
+        ("for x in a, rev y in a { }", "`rev` turns all of the loop around: write it once, after `for`"),
+        ("for rev i in 0.. { }", "this `for` has no end"),
+        ("for rev x in a { x = 1; }", "cannot assign to `x`"),
+        ("0b12;", "a binary literal has only the digits 0 and 1, found `2`"),
+        ("let x: u8 = 0b1_0000_0000;", "256 does not fit in u8"),
+    ] {
+        let said = compile_error(&d, &format!("fn main() {{\n    let mut a = [1, 2];\n    {line}\n}}\n"));
+        assert!(said.contains(want), "{line}: {said}");
+    }
+}
+
 // the crowd of the game in swarm.k: what the grid says is what loops over all enemies say
 #[test]
 fn swarm() {
