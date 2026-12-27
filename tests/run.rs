@@ -899,7 +899,7 @@ fn bound_examples() {
     let d = dir("bound_examples");
     std::thread::scope(|s| {
         // each with the files that it uses
-        for (name, others) in [("scene", &[][..]), ("triangle", &[]), ("window", &[]), ("swarm", &["swarm_world.k", "swarm_crowd.k", "swarm_draw.k"])] {
+        for (name, others) in [("scene", &[][..]), ("triangle", &[]), ("window", &[]), ("swarm", &["swarm_world.k", "swarm_crowd.k", "swarm_text.k", "swarm_draw.k"])] {
             let d = &d;
             s.spawn(move || {
                 let src = d.join(format!("{name}.k"));

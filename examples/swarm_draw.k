@@ -1,7 +1,10 @@
 // Drawing for swarm.k with Direct3D 11: everything is a box, and all boxes of a frame go to the GPU in one buffer.
 //   let boxes = begin();                           // the buffer of this frame, as a slice
 //   boxes[0] = Box { .. };
-//   finish(count, camera_x, camera_z, vsync);
+//   finish(count, on_glass, camera_x, camera_z, vsync);
+//
+// The last `on_glass` boxes are not in the world but on the screen: x goes from -50 * width / height to 50 * width / height, y from
+// -50 (bottom) to 50, and one with a smaller z is in front of the others.
 //
 // How COM objects are declared and called is explained in triangle.k. A call that fails ends the program with the number of the
 // step (see `check`).
@@ -72,6 +75,7 @@ static hlsl: *u8 = """
         float3 to_eye = normalize(eye.xyz - v.at);
         float shine = pow(saturate(dot(n, normalize(to_light + to_eye))), 40) * 0.25;
         float3 c = v.color.rgb;
+        if (eye.w == 0) return float4(c, 1);    // on the screen
         if (v.color.a == 0) {       // the floor: a checkerboard with cells of 2 x 2
             float2 cell = floor(v.at.xz * 0.5);
             c *= frac((cell.x + cell.y) * 0.5) > 0.25 ? 1.0 : 0.82;
@@ -243,6 +247,9 @@ fn init(hwnd: HWND, w: i32, h: i32) {
 
 fn ready() -> bool { swap != null }
 
+// half the width of the screen, where half the height is 50
+fn glass_x() -> f32 { 50.0 * width as f32 / height as f32 }
+
 // how far the camera sees to each side, at the far end
 fn sees_x() -> f32 { 33.4 / COT_HALF_FOV * width as f32 / height as f32 }
 
@@ -277,8 +284,12 @@ fn begin() -> [Box] {
     (map.pData as *Box)[0..MAX_BOXES]
 }
 
-// Draws the first `count` boxes, and shows the frame.
-fn finish(count: i64, camera_x: f32, camera_z: f32, vsync: bool) {
+fn set_frame(f: Frame) {
+    context.lpVtbl.UpdateSubresource(context, frame_buffer as *ID3D11Resource, 0, null, &f, 0, 0);
+}
+
+// Draws the first `count` boxes, the last `on_glass` of them on the screen, and shows the frame.
+fn finish(count: i64, on_glass: i64, camera_x: f32, camera_z: f32, vsync: bool) {
     let c = context;
     c.lpVtbl.Unmap(c, box_buffer as *ID3D11Resource, 0);
 
@@ -290,9 +301,8 @@ fn finish(count: i64, camera_x: f32, camera_z: f32, vsync: bool) {
     c.lpVtbl.ClearDepthStencilView(c, depth, D3D11_CLEAR_DEPTH, 1.0, 0);
 
     let eye = vec3(camera_x, EYE_UP, camera_z - EYE_BACK);
-    let projection = perspective(width as f32 / height as f32, 1.0, 100.0);
-    let frame = Frame { view_proj: mul(look(eye), projection), eye: f32x4(eye.x, eye.y, eye.z, 1.0) };
-    c.lpVtbl.UpdateSubresource(c, frame_buffer as *ID3D11Resource, 0, null, &frame, 0, 0);
+    let aspect = width as f32 / height as f32;
+    set_frame(Frame { view_proj: mul(look(eye), perspective(aspect, 1.0, 100.0)), eye: f32x4(eye.x, eye.y, eye.z, 1.0) });
 
     let buffers = [cube_vertices, box_buffer];
     let strides = [size_of::<Vertex>() as u32, size_of::<Box>()];
@@ -305,6 +315,16 @@ fn finish(count: i64, camera_x: f32, camera_z: f32, vsync: bool) {
     c.lpVtbl.PSSetShader(c, pixel_shader, null, 0);
     c.lpVtbl.VSSetConstantBuffers(c, 0, 1, &frame_buffer);
     c.lpVtbl.PSSetConstantBuffers(c, 0, 1, &frame_buffer);
-    c.lpVtbl.DrawIndexedInstanced(c, INDICES, count as u32, 0, 0, 0);
+    let in_world = (count - on_glass) as u32;
+    c.lpVtbl.DrawIndexedInstanced(c, INDICES, in_world, 0, 0, 0);
+
+    // depths so small that the world, which begins at a distance of 1, is behind them
+    set_frame(Frame { view_proj: Mat4 { r: [
+        f32x4(0.02 / aspect, 0.0, 0.0, 0.0),
+        f32x4(0.0, 0.02, 0.0, 0.0),
+        f32x4(0.0, 0.0, 0.00001, 0.0),
+        f32x4(0.0, 0.0, 0.0001, 1.0),
+    ] }, eye: splat::<f32x4>(0.0) });
+    c.lpVtbl.DrawIndexedInstanced(c, INDICES, on_glass as u32, 0, 0, in_world);
     check(swap.lpVtbl.Present(swap, if vsync { 1 } else { 0 }, 0), 33);
 }

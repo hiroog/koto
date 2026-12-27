@@ -234,6 +234,7 @@ const VK_DOWN = 40;
 const VK_ESCAPE = 27;
 const VK_LEFT = 37;
 const VK_RIGHT = 39;
+const VK_SPACE = 32;
 const VK_UP = 38;
 const WM_DESTROY = 2;
 const WM_KEYDOWN = 0x100;

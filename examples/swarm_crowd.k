@@ -77,7 +77,7 @@ fn sort_by_cell(c: *Crowd) {
     for x in vectors(e.x, n), z in vectors(e.z, n), mut k in (cell.ptr as *i32x8)[0..(n + 7) / 8] {
         k = (z + to_grid) as i32x8 * splat::<i32x8>(GRID) + (x + to_grid) as i32x8;     // as in cell_of
     }
-    let mut alive = 0;
+    let mut alive = 0i64;
     for i in 0..n {
         if e.life[i] > 0.0 {
             first[cell[i]] += 1;
@@ -103,6 +103,8 @@ fn sort_by_cell(c: *Crowd) {
             to.life[k] = e.life[i];
         }
     }
+    // nobody after the last one, also not for those who read the last vector as a whole
+    for mut life in to.life[alive..alive + 8] { life = 0.0; }
     c.now = to;
     c.other = e;
     c.count = alive;
@@ -153,8 +155,8 @@ fn find_pushes(c: *Crowd, to_x: f32, to_z: f32) {
     }
 }
 
-// one step of time: everyone runs to (to_x, to_z)
-fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, dt: f32) {
+// one step of time: everyone runs to (to_x, to_z), but not closer to it than `keep_off`
+fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, keep_off: f32, dt: f32) {
     sort_by_cell(c);
     find_pushes(c, to_x, to_z);
     let e = c.now;
@@ -162,10 +164,12 @@ fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, dt: f32) {
     let d = splat::<f32x8>(dt);
     let blend = splat::<f32x8>(min(dt * 5.0, 1.0));     // how fast they turn
     let edge = splat::<f32x8>(HALF - ENEMY_RADIUS);
+    let to_x8 = splat::<f32x8>(to_x);
+    let to_z8 = splat::<f32x8>(to_z);
     for mut e_x in vectors(e.x, n), mut e_z in vectors(e.z, n), mut e_vx in vectors(e.vx, n), mut e_vz in vectors(e.vz, n),
         speed in vectors(e.speed, n), px in vectors(c.push_x, n), pz in vectors(c.push_z, n), stop in vectors(c.stop, n) {
-        let dx = splat::<f32x8>(to_x) - e_x;
-        let dz = splat::<f32x8>(to_z) - e_z;
+        let dx = to_x8 - e_x;
+        let dz = to_z8 - e_z;
         let near = 1.0 / sqrt(max(dx * dx + dz * dz, splat::<f32x8>(0.01)));
         // slower with others in front: if all went on running, those in the middle would be pressed together
         let free = max(stop * 4.0 + 1.0, splat::<f32x8>(0.0));
@@ -175,7 +179,78 @@ fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, dt: f32) {
         e_vx = vx;
         e_vz = vz;
         // each of two goes a part of the way that is missing between them; the rest comes with the next steps
-        e_x = max(min(e_x + vx * d + px * 0.25, edge), -edge);
-        e_z = max(min(e_z + vz * d + pz * 0.25, edge), -edge);
+        let x = e_x + vx * d + px * 0.25;
+        let z = e_z + vz * d + pz * 0.25;
+        let off_x = x - to_x8;
+        let off_z = z - to_z8;
+        let off = sqrt(max(off_x * off_x + off_z * off_z, splat::<f32x8>(0.0001)));
+        let out = max(splat::<f32x8>(keep_off) / off - 1.0, splat::<f32x8>(0.0));
+        e_x = max(min(x + off_x * out, edge), -edge);
+        e_z = max(min(z + off_z * out, edge), -edge);
     }
+}
+
+// ---------------------------------------------------------------- questions about the crowd
+// These are for after `move_crowd`. The cells are those from before the last move, which is much shorter than a cell.
+
+// a living enemy closer to (x, z) than `r`, which is at most 0.8
+fn find_enemy(c: *Crowd, x: f32, z: f32, r: f32) -> Option<i64> {
+    let e = c.now;
+    let cell = cell_of(x, z);
+    for row in [cell - GRID, cell, cell + GRID] {
+        let end = c.first[row + 2] as i64;
+        let mut k = c.first[row - 1] as i64;
+        while k < end {
+            let dx = load(e.x, k) - splat::<f32x8>(x);
+            let dz = load(e.z, k) - splat::<f32x8>(z);
+            // (it may be one after the end of the row, but it is one that is there)
+            if any((dx * dx + dz * dz < splat::<f32x8>(r * r)) & (load(e.life, k) > 0.0)) {
+                for i in k..k + 8 {
+                    let dx = e.x[i] - x;
+                    let dz = e.z[i] - z;
+                    if dx * dx + dz * dz < r * r && e.life[i] > 0.0 { return Some(i); }
+                }
+            }
+            k += 8;
+        }
+    }
+    None
+}
+
+// how many are closer to (x, z) than `r`, which is at most 1
+fn count_enemies(c: *Crowd, x: f32, z: f32, r: f32) -> i64 {
+    let e = c.now;
+    let cell = cell_of(x, z);
+    let mut n = 0;
+    for row in [cell - GRID, cell, cell + GRID] {
+        for i in c.first[row - 1] as i64..c.first[row + 2] as i64 {
+            let dx = e.x[i] - x;
+            let dz = e.z[i] - z;
+            if dx * dx + dz * dz < r * r && e.life[i] > 0.0 { n += 1; }
+        }
+    }
+    n
+}
+
+struct Place { x: f32, z: f32 }
+
+// where the enemy is that is closest to (x, z), of all those closer than `r`
+fn closest_enemy(c: *Crowd, x: f32, z: f32, r: f32) -> Option<Place> {
+    let mut best = splat::<f32x8>(r * r);           // of each of the 8 lanes
+    let mut best_x = splat::<f32x8>(0.0);
+    let mut best_z = best_x;
+    for e_x in vectors(c.now.x, c.count), e_z in vectors(c.now.z, c.count), life in vectors(c.now.life, c.count) {
+        let dx = e_x - splat::<f32x8>(x);
+        let dz = e_z - splat::<f32x8>(z);
+        let d2 = dx * dx + dz * dz;
+        let closer = (d2 < best) & (life > 0.0);
+        best = select(closer, d2, best);
+        best_x = select(closer, e_x, best_x);
+        best_z = select(closer, e_z, best_z);
+    }
+    let all: [f32x8; 3] = [best, best_x, best_z];
+    let lanes = (&all[0] as *f32)[0..24];
+    let mut found = 0;
+    for i in 1..8 { if lanes[i] < lanes[found] { found = i; } }
+    if lanes[found] < r * r { Some(Place { x: lanes[found + 8], z: lanes[found + 16] }) } else { None }
 }
