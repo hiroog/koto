@@ -11,6 +11,7 @@ target\release\koto.exe build examples\ffi.k -o ffi.exe --time  # Windows の ex
 target\release\koto.exe build examples\window.k --gui -o window.exe  # ウィンドウを開く GUI プログラム
 target\release\koto.exe build examples\scene.k --gui -o scene.exe   # 3D シーンのデモ
 target\release\koto.exe build examples\swarm.k --gui -o swarm.exe   # 数千体の敵から逃げるゲーム(v0.59)
+target\release\koto.exe examples\mame.k -- examples\mame\lists.mame   # koto で書いたスクリプト言語
 target\release\koto.exe bind examples\scene.k                 # C ヘッダーから、使う宣言を作る(v0.18)
 target\release\koto.exe examples\nbody.k --asm                 # 生成された機械語を見る
 .\bench\run.ps1                                                # Rust 比較、JIT 対 exe、ビルド時間
@@ -3111,6 +3112,66 @@ let flags = 0b1010_0000u8;                      // 16進と同じく、ビット
 | Rust 版で scene / swarm / particles_simd8 | 38.9 / 45.6 / 31.8 ms | 39.1 / 45.5 / 31.9 ms |
 | Rust 版で self/gen | 266.8 ms | 267.2 ms |
 | koto 版で count_names / self/gen | 36.0 / 260.2 ms | 36.1 / 262.4 ms |
+
+### 小さなスクリプト言語 `mame.k`
+`examples/mame.k` は、koto で書いたスクリプト言語 `mame`(豆)の処理系。swarm.k と違い、文字列、木、実行中に1つずつ生まれて消える値が中心になる。
+```
+koto examples\mame.k -- examples\mame\lists.mame       # スクリプトを動かす(後ろに引数を書ける。スクリプトの中では args())
+koto examples\mame.k                                   # 1行ずつ打ち込む。式なら値を表示する
+koto examples\mame.k -- --stats a.mame                 # 終わりに、GC の回数と時間を標準エラーに出す
+```
+```
+let words = {}
+for w in split(read_file("a.txt")) { words[w] = (words[w] || 0) + 1 }
+fn more_often(a, b) { return words[a] > words[b] }
+for w in sort(keys(words), more_often)[..10] { print(pad(w, 12), words[w]) }
+
+fn counter(step) { let n = 0; return fn() { n += step; return n } }     // 周りの変数を持ち続ける
+```
+- **値**: `nil`、`true` / `false`、数(f64 だけ)、文字列、リスト、辞書、関数。真でないのは `nil` と `false` だけ
+- **文**: `let`、代入と `+=` など、`if` / `else`、`while`、`for i in a..b`、`for x in s`、`for k, v in d`、`break`、`continue`、`return`、`fn`。`;` か行の終わりで終わる。`( )`、`[ ]`、辞書の `{ }` の中では改行に意味はない
+- **文字列**は変わらない。`len(s)` と `s[a..b]` はバイトで数え、`for c in s` と `chars(s)` は UTF-8 の1文字ずつ
+- **辞書**は入れた順を保つ。`d.name` は `d["name"]`。ないキーは `nil`
+- リストと辞書の `==` は、同じものかどうか。中身は比べない
+- 外側のブロックにない変数はグローバルで、後で書いた関数も呼べる。知らない名前は、動かす前にエラーになる
+- 誤りは `a.mame:3: division by 0` のように場所を言い、どの呼び出しから来たかを並べて止まる(終了コード 1)
+
+**仕組み**(2,569 行):
+
+| ファイル | すること |
+|---|---|
+| `mame_lexer.k`、`mame_parser.k`、`mame_ast.k` | 文字列 → 単語 → 木。変数がどこにあるか(スタック、セル、グローバル)も、読みながら決める |
+| `mame_compile.k`、`mame_code.k` | 木 → スタック式の機械の命令(1つ 8 バイト) |
+| `mame_vm.k` | 命令を動かす。1つの `loop` と `match`(機械語では、表を引く1回のジャンプ) |
+| `mame_value.k`、`mame_dict.k`、`mame_heap.k` | 値(16 バイトの列挙型)、ハッシュ表、メモリと GC |
+| `mame_builtin.k` | 組み込み関数 36 個 |
+| `mame_windows.k`、`mame_linux.k` | キーボードと標準エラー |
+
+- 中の関数が使う変数だけがセル(ヒープ)に入り、ほかはスタックに置く。だから、ループの1回ごとに別の変数になる
+- **GC** は、使っているものに印を付け、印のないものを返す(マーク・スイープ)。256 バイトまでは大きさごとのブロックに置き、ものは動かさない。前に集めた後の2倍(少なくとも 4 MB)になったら集める
+- **集めるのは、呼び出しか、ループの次の回に進む命令の所だけ**。そのとき使っている値は全部、機械のスタックから届く。だから koto で書いた関数は、持っている値をどこにも届け出なくてよい。例外は、スクリプトの関数を呼ぶ `sort` だけ
+
+**確かめたこと**(`tests/mame.rs`。Linux でも同じ):
+- `examples/mame/` の5本の出力、誤りの文 60 通り余り、対話の入力
+- `--stress` は、集められる所で毎回集め、返したものを上書きする。5本は、これを付けても、`--debug` で作っても同じ出力になる。印を付ける所を1つずつ抜いた8通りは、どれもこれで見つかった
+- 乱数で作ったプログラム 3000 本(数式、リスト、辞書、文字列、`sort`)の出力は、同じ操作を Python でしたものと同じ
+
+**速さ**(exe、Pコアに固定、7回の最良値。Python は 3.14.5):
+
+| プログラム | mame | Python | GC |
+|---|---|---|---|
+| `fib(32)` | 99 ms | 175 ms | 0回 |
+| 1000 万回のループ(`%`、`==`、足し算) | 230 ms | 342 ms | 0回 |
+| 100 万個の文字列を作り、5万個のキーで数える | 212 ms | 254 ms | 14 回、合計 8.4 ms(最長 0.6 ms) |
+| 深さ 15 の木を 20 回作って数える | 96 ms | 99 ms | 19 回、合計 13.8 ms(最長 0.9 ms) |
+
+**書いて分かった koto の不便**(言語は変えていない):
+- 関数を表に入れられない(関数ポインタになるのは `extern fn` だけ)。組み込み関数は、番号の列挙型と `match` で呼んだ
+- `sort` に渡す関数は、比べる2つしか受け取れない。機械を渡せず、`static mut` に置いた
+- 関数が返したポインタの先には、直接代入できない(`cell_at(p).value = v`)。一度 `let` で受ける。`Vec` の `pop` も同じ
+- `match` の腕に `for` を書くには `{ }` が要る
+
+**まだないもの**: 誤りを受け止める書き方、文字列の中に式を書くこと、ほかのファイルを読むこと。`s = s + "x"` は毎回写すので、長い文字列はリストに入れて `join` する。
 
 ## 構成
 `src/lexer.rs` → `src/parser.rs`(AST: `src/ast.rs`)→ `src/names.rs`(ファイルが2つ以上のとき、名前がどのファイルのものかを決める)→ `src/codegen.rs`(型検査と CLIF 生成を1パスで。全部の関数が済んでから、使われるものだけ機械語に)→ cranelift-jit
