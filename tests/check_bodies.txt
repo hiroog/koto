@@ -316,6 +316,17 @@ let v = splat::<i32x4>(1); let m = v < v; min(m, m);
 let v = splat::<i32x4>(1); abs(v < v);
 let v = splat::<i32x4>(1); print(v);
 let v = splat::<i32x4>(1); print("{}", v);
+let v = splat::<f32x8>(1.0); let x = 1.5f32; v * x; x - v; v < x; x >= v; v % x; v & x; x << v;
+let v = splat::<f32x8>(1.0); let x = 1.5f32; v + true; v == null; v * 1i64; v * 1.5f64; v * 2i32; (v < x) & x; (v < x) & true;
+let v = splat::<f32x8>(1.0); let x = 1.5f32; let y: f32x8 = x; let z: f32x8 = x * v + x * 2.0; let mut a = v; a += x; a = x; let mut b = x; b *= v;
+let v = splat::<f32x8>(1.0); let x = 1.5f32; min(v, x); min(x, v); max(max(x, 1.0), v); min(v, 1i32); min(1i64, v); max(x, v < x);
+let v = splat::<f32x8>(1.0); let x = 1.5f32; select(v < x, x, v); select(x < v, v, x * x); select(v < x, x, 1.0); select(v < x, 1i32, v); select(v < x, x, splat::<i32x8>(1));
+let v = splat::<f32x8>(1.0); let x = 1.5f32; v * if x > 1.0 { 1.0 } else { x }; let y: f32x8 = if x > 1.0 { 1.0 } else { x } * v; 1.0 / sqrt(x * v); sqrt(x * v) + abs(-x);
+let w = splat::<i32x4>(1); let i = 2i32; let n = 1i64; w + i; i - w; w << i; i >> w; w + n; w & i; w | n; w / i; w % i; w * 1.5; max(w, i); min(n, w);
+let v = splat::<f32x8>(1.0); let x = 1.5f32; let k = 2.0; v * k; let j = 0.5; max(j, v); let l = 3.0; v + l * 2.0; let y = [l, 2.0f64];
+let v = splat::<f32x8>(1.0); let x = 1.5f32; let k = 2; v * k; let mut j = 1.0; j += 1.5f64; v * j;
+let w = splat::<i32x4>(1); let i = 2i32; let n = 1i64; let mut k = 0; w + k; k += 1; let j = 5; select(w < j, j, w); let l = 7; w += l;
+fn mixed<T>(a: T, b: f32, c: T) -> T { let d = a * b; min(d, c) + b } fn main() { mixed(splat::<f32x8>(1.0), 2.0, splat(3.0)); mixed(1.0f32, 2.0, 3.0); mixed(1i32, 2.0, 3); }
 size_of(); size_of::<P>();
 size_of::<P>(1);
 let x: u8 = size_of::<P>(); size_of::<H>(); size_of::<Nothing>();

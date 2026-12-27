@@ -122,6 +122,8 @@ fn is_text_ptr(x: *Ty) -> bool { match x.kind { Kind::Ptr(e) => e.kind == Kind::
 
 // the type of one lane (masks read as i32), or null
 fn lane_ty(t: *Types, x: *Ty) -> *Ty { match x.kind { Kind::Vec(l, _) => if l == Lane::F32 { t.f32 } else { t.i32 }, _ => null } }
+// the same for a vector of numbers, not for a mask
+fn number_lane(t: *Types, x: *Ty) -> *Ty { match x.kind { Kind::Vec(l, _) => if l == Lane::Mask { null } else { lane_ty(t, x) }, _ => null } }
 
 fn of_ty(x: *Ty) -> Of { match x.kind { Kind::Struct(s) => s.of, Kind::Enum(e) => e.of, _ => Of { .. } } }
 

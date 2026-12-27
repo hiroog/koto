@@ -379,9 +379,12 @@ fn stmt(c: *Check, s: Stmt) -> Result<(), Fault> {
             if p.at == At::Gone { return fail(target.pos, "left side of assignment is not assignable"); }
             if c.term { return Ok(()); }
             assignable(c, p, target.pos, pos)?;
-            let mut v = expr_like(c, value, p.ty, target)?;
+            let mut v = expr_like(c, value, if op != None { lane_or(c, value, p.ty) } else { p.ty }, target)?;
             if c.term { return Ok(()); }
-            if let Some(x) = op { v = binop_values(c, x, read(c, p), v, pos)?; }
+            if let Some(x) = op {
+                v = in_all_lanes(c, value, v, p.ty);
+                v = binop_values(c, x, read(c, p), v, pos)?;
+            }
             expect_ty(c, value.pos, p.ty, v.ty, "assignment")?;
             write(c, p, v.vals);
         }
@@ -1127,6 +1130,36 @@ fn flexible(c: *Check, e: *Expr) -> bool { is_flexible(e, c, asked) }
 // The type for `e` when it is flexible and the operand `other`, which must have the same type, is not.
 fn type_from(c: *Check, e: *Expr, other: *Expr) -> *Ty { if flexible(c, e) && !flexible(c, other) { type_of(c, other) } else { null } }
 
+// A number and a vector whose lanes have its type can be the two sides of an operator, of `min` and `max`, and the two
+// values of `select`: the number is in all lanes then (`v - x`). See src/codegen.rs.
+//
+// `v` is the value of `e`, and `other` the type of the other side.
+fn in_all_lanes(c: *Check, e: *Expr, v: V, other: *Ty) -> V {
+    let lane = number_lane(c.t, other);
+    if lane == null || c.term { return v; }
+    let x = needed(c, e, v, lane);          // (`let k = 2.0; v * k`: `k` is an f32)
+    if x.ty == lane { splat(c, other, x.vals[0]) } else { x }
+}
+
+// What `e` is expected to be where `exp` is: the type of the lanes, if that is a vector and `e` such a number.
+fn lane_or(c: *Check, e: *Expr, exp: *Ty) -> *Ty {
+    if exp == null { return null; }
+    let lane = number_lane(c.t, exp);
+    if lane != null && !flexible(c, e) && type_of(c, e) == lane { lane } else { exp }
+}
+fn from_or_lane(c: *Check, e: *Expr, other: *Expr, exp: *Ty) -> *Ty {
+    let from = type_from(c, e, other);
+    if from != null { from } else { lane_or(c, e, exp) }
+}
+
+// the type of an operator where one side has the type `ty`, and `other` is the other side
+fn or_vector(c: *Check, ty: *Ty, other: *Expr) -> *Ty {
+    let t = c.t;
+    if ty != t.f32 && ty != t.i32 && ty != t.f64 && ty != t.i64 || flexible(c, other) { return ty; }
+    let x = type_of(c, other);
+    if x != null && number_lane(t, x) != null { x } else { ty }
+}
+
 // The type `e` will have when nothing is expected of it, or null if that is only known by checking it.
 fn type_of(c: *Check, e: *Expr) -> *Ty { let ty = type_if_any(c, e); if ty == c.t.never { null } else { ty } }
 fn type_of_some(c: *Check, e: Option<*Expr>) -> *Ty { match e { Some(x) => type_of(c, x), None => null } }
@@ -1191,7 +1224,9 @@ fn type_if_any(c: *Check, e: *Expr) -> *Ty {
         ExprKind::Unary(_, x) => type_of(c, x),
         ExprKind::Binary(op, l, r) => {
             if op == BinOp::And || op == BinOp::Or { return t.bool; }
-            let side = type_of(c, if flexible(c, l) { r } else { l });
+            let first = !flexible(c, l);
+            let mut side = type_of(c, if first { l } else { r });
+            if first && side != null { side = or_vector(c, side, r); }
             if side == null || !compares(op) { return side; }
             match side.kind { Kind::Vec(_, n) => vec_of(t, Lane::Mask, n), _ => t.bool }
         }
@@ -1277,8 +1312,12 @@ fn type_of_named(c: *Check, local: [u8], name: [u8], type_args: [*Type], args: [
         "any" | "all" => t.bool,
         "hsum" => { let ty = type_of_arg(c, args, 0); if ty != null { lane_ty(t, ty) } else { null } }
         "sqrt" | "abs" | "floor" | "shuffle" => type_of_arg(c, args, 0),
-        "min" | "max" => { let ty = type_of_arg(c, args, 0); if ty != null { ty } else { type_of_arg(c, args, 1) } }
-        "select" => { let ty = type_of_arg(c, args, 1); if ty != null { ty } else { type_of_arg(c, args, 2) } }
+        "min" | "max" | "select" => {
+            let first = if name == "select" { 1 } else { 0 };
+            let ty = type_of_arg(c, args, first);
+            if ty == null { return type_of_arg(c, args, first + 1); }
+            if args.len == first + 2 { or_vector(c, ty, args[first + 1]) } else { ty }
+        }
         _ => vector_named(c, name, pos),
     }
 }

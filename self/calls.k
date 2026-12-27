@@ -76,12 +76,13 @@ fn binary(c: *Check, op: BinOp, l: *Expr, r: *Expr, exp: *Ty, pos: Pos) -> Resul
         if c.term { return Ok(never(c)); }
         lv = expr(c, l, rv.ty)?;
     } else {
-        let from = type_from(c, l, r);
-        lv = expr(c, l, if from != null { from } else { outer })?;
+        lv = expr(c, l, from_or_lane(c, l, r, outer))?;
         if c.term { return Ok(never(c)); }
-        rv = expr_like(c, r, lv.ty, l)?;
+        rv = expr_like(c, r, lane_or(c, r, lv.ty), l)?;
     }
     if c.term { return Ok(never(c)); }
+    lv = in_all_lanes(c, l, lv, rv.ty);
+    rv = in_all_lanes(c, r, rv, lv.ty);
     if !arith && lv.ty == rv.ty && !is_null(l) && !is_null(r) { not_by_address(c, lv.ty, pos)?; }
     // comparing any pointer with a `*void` compares the addresses
     if !arith && let Kind::Ptr(_) = lv.ty.kind && rv.ty == ptr_to(t, t.void) { lv.ty = rv.ty; }
@@ -423,13 +424,17 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
     }
     let mut want: *Ty = null;
     if name != "print" && name != "free" {
-        if args.len > 1 { want = type_from(c, args[0], args[1]); }
-        if want == null { want = exp; }
+        want = if args.len > 1 { from_or_lane(c, args[0], args[1], exp) } else { exp };
     }
     let v = expr(c, args[0], want)?;
     if c.term { return Ok(never(c)); }
     let ty = v.ty;
-    if let Kind::Vec(l, _) = ty.kind { return vec_math(c, name, l, v, args[1..], pos); }
+    if let Kind::Vec(..) = ty.kind {
+        if args.len == 1 { return vec_math(c, name, v, v, pos, pos); }
+        let w = expr(c, args[1], lane_or(c, args[1], ty))?;
+        if c.term { return Ok(never(c)); }
+        return vec_math(c, name, v, in_all_lanes(c, args[1], w, ty), args[1].pos, pos);
+    }
     match name {
         "print" => {
             match ty.kind {
@@ -460,6 +465,8 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
             // min / max
             let w = expr_like(c, args[1], ty, args[0])?;
             if c.term { return Ok(never(c)); }
+            let all = in_all_lanes(c, args[0], v, w.ty);
+            if let Kind::Vec(..) = all.ty.kind { return vec_math(c, name, all, w, args[1].pos, pos); }
             expect_ty(c, args[1].pos, ty, w.ty, format(room, c.a, "second argument of `{}`", name))?;
             if !is_int(ty) && !is_float(ty) { return halt(c, pos, "`{}` is not defined for `{}`", name, show(c, ty)); }
             let op = if name == "min" { if is_float(ty) { Bin::Fmin } else if is_unsigned(ty) { Bin::Umin } else { Bin::Smin } } else { if is_float(ty) { Bin::Fmax } else if is_unsigned(ty) { Bin::Umax } else { Bin::Smax } };
@@ -623,18 +630,16 @@ fn printable(c: *Check, v: V, s: Spec, pos: Pos) -> Result<Shown, Fault> {
 // lane-wise `m ? a : b` on one 128-bit chunk
 fn select_chunk(c: *Check, l: Lane, m: u32, a: u32, b: u32) -> u32 { cl_select(c.b, if l == Lane::F32 { cl_convert(c.b, Conv::BitcastLittle, Mach::F32X4, m) } else { m }, a, b) }
 
-// sqrt / abs / floor / min / max
-fn vec_math(c: *Check, name: [u8], l: Lane, v: V, rest: [*Expr], pos: Pos) -> Result<V, Fault> {
+// sqrt / abs / floor / min / max; `w`, which is at `at`, is the second one of `min` and `max`
+fn vec_math(c: *Check, name: [u8], v: V, w: V, at: Pos, pos: Pos) -> Result<V, Fault> {
     let ty = v.ty;
+    let Kind::Vec(l, _) = ty.kind else { return Ok(v); };
     let mut ok = false;
-    let mut w = v;
     match name {
         "sqrt" | "floor" => ok = l == Lane::F32,
         "abs" => ok = l != Lane::Mask,
         "min" | "max" => {
-            w = expr(c, rest[0], ty)?;
-            if c.term { return Ok(never(c)); }
-            expect_ty(c, rest[0].pos, ty, w.ty, format(room, c.a, "second argument of `{}`", name))?;
+            expect_ty(c, at, ty, w.ty, format(room, c.a, "second argument of `{}`", name))?;
             ok = l != Lane::Mask;
         }
         _ => {}
@@ -674,11 +679,12 @@ fn vec_builtin(c: *Check, name: [u8], to: *Type, args: [*Expr], exp: *Ty, pos: P
             let mut n = 0u32;
             if let Kind::Vec(l, k) = m.ty.kind && l == Lane::Mask { n = k; }
             if n == 0 { return halt(c, args[0].pos, "select needs a mask (from a vector comparison), found `{}`", show(c, m.ty)); }
-            let from = type_from(c, args[1], args[2]);
-            let a = expr(c, args[1], if from != null { from } else { exp })?;
+            let mut a = expr(c, args[1], from_or_lane(c, args[1], args[2], exp))?;
             if c.term { return Ok(never(c)); }
-            let b = expr(c, args[2], a.ty)?;
+            let mut b = expr(c, args[2], lane_or(c, args[2], a.ty))?;
             if c.term { return Ok(never(c)); }
+            a = in_all_lanes(c, args[1], a, b.ty);
+            b = in_all_lanes(c, args[2], b, a.ty);
             expect_ty(c, args[2].pos, a.ty, b.ty, "select branches")?;
             let Kind::Vec(l, k) = a.ty.kind else { return fail(args[1].pos, "select works on vectors"); };
             if k != n { return fail(pos, "mask and values have different lane counts"); }

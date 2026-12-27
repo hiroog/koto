@@ -85,6 +85,58 @@ fn more_programs() {
         fn main() { let e = E::B(3); print(E::A == E::B(1)); print(E::B(3) == E::A); print(E::C(1, 2.0) == E::C(1, 2.0)); print(e == E::B(3)); print(E::A != e);
             let mut v = f32x4(1.0, 2.0, 3.0, 4.0) * 2.0; v = 1.5 + v; let w: i32x8 = 7; print(hsum(v) + 1.0); print(hsum(w << 1) - 2); print(any(v > 3.0));
             let act = other; print(act(5)); print(to(5)); let to = other; print(to(6)); }",
+        // numbers beside vectors
+        "const HALF: f32 = 0.5;
+        const N: i32 = 3;
+        const FREE = 4;
+        struct P { v: f32x8, k: f32 }
+        fn f(x: f32) -> f32 { x + 1.0 }
+        inline fn mul<T>(a: T, b: f32) -> T { a * b }
+        fn sum(v: f32x8) { print(hsum(v)); }
+        fn later(v: f32x8, w: i32x4) {
+            let k = 2.0;
+            let mut n = 0;
+            sum(v * k);
+            sum(k - v);
+            n += 1;
+            print(hsum(w + n));
+            let j = 0.25;
+            sum(max(v, j));
+            let t = v * (j * 2.0);
+            sum(t);
+            let mut o = v;
+            let q = 3.0;
+            o += q;
+            sum(o);
+        }
+        fn main() {
+            let v = f32x8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+            let w = i32x4(1, 2, 3, 4);
+            let x = 2.5f32;
+            let i = 2i32;
+            let xs = [1.0f32, 2.0];
+            sum(v + HALF); sum(HALF - v); sum(v - x); sum(x / v); sum(v * (x * x)); sum(v + x * 2.0); sum(v + 2.0 * x);
+            sum(x * 2.0 + v); sum(x * v * x); sum(v * xs[1]); sum(v * f(x)); sum(v * -x); sum(v / v.y);
+            sum(min(v, x)); sum(min(x, v)); sum(max(max(x, 1.0), v)); sum(max(v, HALF * 2.0));
+            sum(select(v < x, x, v)); sum(select(x < v, v, HALF)); sum(select(v >= HALF, 0.0, v));
+            print(any(v > x)); print(all(HALF < v)); print(any(v == x));
+            print(hsum(w << i)); print(hsum(i << w)); print(hsum(w * N + FREE)); print(hsum(w & i)); print(hsum(max(w, i)));
+            let mut a = v; a += x; a *= HALF; a -= x * x; a /= x; sum(a);
+            let mut m = w; m += i; m *= N; print(hsum(m));
+            let mut p = P { v: v, k: x }; p.v += p.k; p.v *= p.k * p.k; sum(p.v);
+            let c = x > 1.0;
+            sum(v * if c { 1.5 } else { x }); sum(v * if c { x } else { 1.5 });
+            let d: f32x8 = if c { 1.5 } else { x } * v; sum(d);
+            let e: f32x8 = x * v + min(1.0, x); sum(e);
+            let g: f32x8 = select(v < x, if c { 1.0 } else { x }, v); sum(g);
+            sum(match i { 2 => 1.0, _ => x } * v);
+            sum(sqrt(x * v)); sum(1.0 / sqrt(x * x + v * v)); sum((1.0 + 2.0) * (x * v)); sum(2.0 * (x - v));
+            sum(mul(v, x)); print(mul(x, 2.0));
+            sum((v * 2.0 - x) * (x - v) + x);
+            later(v, w);
+            print(hsum((w + i) as f32x4 * x));
+            let r = match i { 2 => x * v, _ => v }; sum(r);
+        }",
         // the same C function, declared with other types in the other file
         "use \"other.k\" as o;
         extern fn abs(x: i32) -> i32;

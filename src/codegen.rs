@@ -131,6 +131,11 @@ impl Ty {
             _ => None,
         }
     }
+
+    // the same for a vector of numbers, not for a mask
+    fn number_lane(&self) -> Option<Ty> {
+        self.lane_ty().filter(|_| !matches!(self, Ty::Vec(Lane::Mask, _)))
+    }
 }
 
 fn chunk_ir(l: Lane) -> ir::Type {
@@ -2630,13 +2635,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
                 self.assignable(&place, target.pos, *pos)?;
                 let pty = place.ty().clone();
-                let rhs = self.expr_like(value, &pty, target)?;
+                let lane = op.and_then(|_| self.lane_of(value, Some(&pty)));
+                let mut rhs = self.expr_like(value, lane.as_ref().unwrap_or(&pty), target)?;
                 if self.term {
                     return Ok(());
                 }
                 let newv = match op {
                     None => rhs,
                     Some(op) => {
+                        rhs = self.in_all_lanes(value, rhs, &pty);
                         let cur = self.read(&place);
                         self.binop_values(*op, cur, rhs, *pos)?
                     }
@@ -3831,6 +3838,33 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if self.flexible(e) && !self.flexible(other) { self.type_of(other) } else { None }
     }
 
+    // A number and a vector whose lanes have its type can be the two sides of an operator, of `min` and
+    // `max`, and the two values of `select`: the number is in all lanes then (`v - x`). It has its own
+    // type until there: `v + a * b` is `a * b` as numbers, and then one splat. Nowhere else: `let`, `=`,
+    // arguments and what a function gives take a vector only as it is.
+    //
+    // `v` is the value of `e`, and `other` the type of the other side.
+    fn in_all_lanes(&mut self, e: &Expr, v: V, other: &Ty) -> V {
+        let Some(lane) = other.number_lane().filter(|_| !self.term) else { return v };
+        let v = self.needed(e, v, &lane); // (`let k = 2.0; v * k`: `k` is an f32)
+        if v.ty == lane { self.splat(other.clone(), v.vals[0]) } else { v }
+    }
+
+    // The type of the lanes, if `exp` is a vector and `e` such a number: that is what its parts are
+    // expected to be, as in `v * if c { 1.0 } else { x }`.
+    fn lane_of(&self, e: &Expr, exp: Option<&Ty>) -> Option<Ty> {
+        let lane = exp?.number_lane()?;
+        (!self.flexible(e) && self.type_of(e)? == lane).then_some(lane)
+    }
+
+    // the type of an operator where one side has the type `ty`, and `other` is the other side
+    fn or_vector(&self, ty: Ty, other: &Expr) -> Option<Ty> {
+        if !matches!(ty, Ty::F32 | Ty::I32 | Ty::F64 | Ty::I64) || self.flexible(other) {
+            return Some(ty);
+        }
+        self.type_of(other).filter(|t| t.number_lane().is_some()).or(Some(ty))
+    }
+
     // The type `e` will have when nothing is expected of it, or None if that is only known
     // by compiling it (or it is an error, which is reported when `e` is compiled).
     fn type_of(&self, e: &Expr) -> Option<Ty> {
@@ -3883,7 +3917,13 @@ impl<'a, 'f> FnCx<'a, 'f> {
             },
             ExprKind::Unary(_, x) => self.type_of(x),
             ExprKind::Binary(op, l, r) => {
-                let side = || if self.flexible(l) { self.type_of(r) } else { self.type_of(l) };
+                let side = || {
+                    if self.flexible(l) {
+                        return self.type_of(r);
+                    }
+                    let ty = self.type_of(l)?;
+                    self.or_vector(ty, r)
+                };
                 match op {
                     BinOp::And | BinOp::Or => Some(Ty::Bool),
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => match side()? {
@@ -3968,8 +4008,14 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "any" | "all" => Some(Ty::Bool),
                     "hsum" => arg(0)?.lane_ty(),
                     "sqrt" | "abs" | "floor" | "shuffle" => arg(0),
-                    "min" | "max" => arg(0).or_else(|| arg(1)),
-                    "select" => arg(1).or_else(|| arg(2)),
+                    "min" | "max" | "select" => {
+                        let first = if name == "select" { 1 } else { 0 };
+                        match arg(first) {
+                            Some(t) if args.len() == first + 2 => self.or_vector(t, &args[first + 1]),
+                            Some(t) => Some(t),
+                            None => arg(first + 1),
+                        }
+                    }
                     _ => types.resolve(&TypeAst::Named(name.to_string(), e.pos)).ok().filter(|t| matches!(t, Ty::Vec(..))),
                 }
             }
@@ -4044,19 +4090,23 @@ impl<'a, 'f> FnCx<'a, 'f> {
         }
         let arith = !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         // literal typing: `x * 2.0` gives the literal x's type, whichever side it is on
-        let (mut lv, rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
+        let (mut lv, mut rv) = if Self::is_untyped_literal(l) && !Self::is_untyped_literal(r) {
             let rv = val!(self, r, if arith { exp } else { None });
             let lv = val!(self, l, Some(&rv.ty));
             (lv, rv)
         } else {
-            let lt = self.type_from(l, r);
-            let lv = val!(self, l, lt.as_ref().or(if arith { exp } else { None }));
-            let rv = self.expr_like(r, &lv.ty, l)?;
+            let exp = if arith { exp } else { None };
+            let lt = self.type_from(l, r).or_else(|| self.lane_of(l, exp));
+            let lv = val!(self, l, lt.as_ref().or(exp));
+            let rt = self.lane_of(r, Some(&lv.ty));
+            let rv = self.expr_like(r, rt.as_ref().unwrap_or(&lv.ty), l)?;
             if self.term {
                 return Ok(V::never());
             }
             (lv, rv)
         };
+        lv = self.in_all_lanes(l, lv, &rv.ty);
+        rv = self.in_all_lanes(r, rv, &lv.ty);
         if !arith && lv.ty == rv.ty && !matches!((&l.kind, &r.kind), (ExprKind::Null, _) | (_, ExprKind::Null)) {
             self.not_by_address(&lv.ty, pos)?;
         }
@@ -4643,12 +4693,18 @@ impl<'a, 'f> FnCx<'a, 'f> {
             let at = self.call_host(id, &[]).unwrap();
             return Ok(self.read(&Place::Mem { ty: Self::args_type(), addr: at, off: 0, ro: None }));
         }
-        let from_second = args.get(1).and_then(|b| self.type_from(&args[0], b));
+        let from_second = args.get(1).and_then(|b| self.type_from(&args[0], b).or_else(|| self.lane_of(&args[0], exp)));
         let a = val!(self, &args[0], if name == "print" || name == "free" { None } else { from_second.as_ref().or(exp) });
         let x = a.vals.first().copied();
         let ty = a.ty.clone();
         if let Ty::Vec(l, _) = ty {
-            return self.vec_math(name, l, a, &args[1..], pos);
+            let mut b = None;
+            if let Some(e) = args.get(1) {
+                let lane = self.lane_of(e, Some(&a.ty));
+                let v = val!(self, e, lane.as_ref().or(Some(&a.ty)));
+                b = Some((self.in_all_lanes(e, v, &a.ty), e.pos));
+            }
+            return self.vec_math(name, l, a, b, pos);
         }
         match name {
             "print" if matches!(ty, Ty::Ptr(_) | Ty::FnPtr(..) | Ty::Slice(_) | Ty::Enum(..)) => {
@@ -4699,6 +4755,10 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let bv = self.expr_like(&args[1], &ty, &args[0])?;
                 if self.term {
                     return Ok(V::never());
+                }
+                let a = self.in_all_lanes(&args[0], a, &bv.ty);
+                if let Ty::Vec(l, _) = a.ty {
+                    return self.vec_math(name, l, a, Some((bv, args[1].pos)), pos);
                 }
                 self.expect_ty(args[1].pos, &ty, &bv.ty, &format!("second argument of `{name}`"))?;
                 let (x, y) = match (x, bv.vals.first()) {
@@ -4967,7 +5027,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
     }
 
     // sqrt / abs / floor / min / max on vectors
-    fn vec_math(&mut self, name: &str, l: Lane, a: V, rest: &[Expr], pos: Pos) -> R<V> {
+    fn vec_math(&mut self, name: &str, l: Lane, a: V, second: Option<(V, Pos)>, pos: Pos) -> R<V> {
         let ty = a.ty.clone();
         let bad = |s: &Self| err(pos, format!("`{name}` is not defined for `{}`", s.show(&ty)));
         match name {
@@ -4985,8 +5045,8 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 }
             }
             "min" | "max" => {
-                let b = val!(self, &rest[0], Some(&ty));
-                self.expect_ty(rest[0].pos, &ty, &b.ty, &format!("second argument of `{name}`"))?;
+                let (b, at) = second.unwrap();
+                self.expect_ty(at, &ty, &b.ty, &format!("second argument of `{name}`"))?;
                 let mut vals = Vec::new();
                 for (&x, &y) in a.vals.iter().zip(&b.vals) {
                     let r = match l {
@@ -5039,9 +5099,12 @@ impl<'a, 'f> FnCx<'a, 'f> {
                 let Ty::Vec(Lane::Mask, n) = m.ty else {
                     return err(args[0].pos, format!("select needs a mask (from a vector comparison), found `{}`", self.show(&m.ty)));
                 };
-                let from_b = self.type_from(&args[1], &args[2]);
+                let from_b = self.type_from(&args[1], &args[2]).or_else(|| self.lane_of(&args[1], exp));
                 let a = val!(self, &args[1], from_b.as_ref().or(exp));
-                let b = val!(self, &args[2], Some(&a.ty));
+                let lane = self.lane_of(&args[2], Some(&a.ty));
+                let b = val!(self, &args[2], lane.as_ref().or(Some(&a.ty)));
+                let a = self.in_all_lanes(&args[1], a, &b.ty);
+                let b = self.in_all_lanes(&args[2], b, &a.ty);
                 self.expect_ty(args[2].pos, &a.ty, &b.ty, "select branches")?;
                 let Ty::Vec(l, na) = a.ty else {
                     return err(args[1].pos, "select works on vectors");

@@ -125,6 +125,89 @@ fn expected_output(name: &str, flags: &[&str]) {
     }
 }
 
+// a number beside a vector is in all lanes: a variable, an argument, a value that is calculated
+#[test]
+fn numbers_with_vectors() {
+    let d = dir("numbers_with_vectors");
+    let code = r##"
+const HALF: f32 = 0.5;
+const N: i32 = 3;
+const FREE = 4;
+struct P { v: f32x8, k: f32 }
+fn f(x: f32) -> f32 { x + 1.0 }
+inline fn mul<T>(a: T, b: f32) -> T { a * b }
+fn sum(v: f32x8) { print(hsum(v)); }
+fn later(v: f32x8, w: i32x4) {
+    let k = 2.0;
+    let mut n = 0;
+    sum(v * k);
+    sum(k - v);
+    n += 1;
+    print(hsum(w + n));
+    let j = 0.25;
+    sum(max(v, j));
+    let t = v * (j * 2.0);
+    sum(t);
+    let mut o = v;
+    let q = 3.0;
+    o += q;
+    sum(o);
+}
+fn main() {
+    let v = f32x8(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
+    let w = i32x4(1, 2, 3, 4);
+    let x = 2.5f32;
+    let i = 2i32;
+    let xs = [1.0f32, 2.0];
+    sum(v + HALF); sum(HALF - v); sum(v - x); sum(x / v); sum(v * (x * x)); sum(v + x * 2.0); sum(v + 2.0 * x);
+    sum(x * 2.0 + v); sum(x * v * x); sum(v * xs[1]); sum(v * f(x)); sum(v * -x); sum(v / v.y);
+    sum(min(v, x)); sum(min(x, v)); sum(max(max(x, 1.0), v)); sum(max(v, HALF * 2.0));
+    sum(select(v < x, x, v)); sum(select(x < v, v, HALF)); sum(select(v >= HALF, 0.0, v));
+    print(any(v > x)); print(all(HALF < v)); print(any(v == x));
+    print(hsum(w << i)); print(hsum(i << w)); print(hsum(w * N + FREE)); print(hsum(w & i)); print(hsum(max(w, i)));
+    let mut a = v; a += x; a *= HALF; a -= x * x; a /= x; sum(a);
+    let mut m = w; m += i; m *= N; print(hsum(m));
+    let mut p = P { v: v, k: x }; p.v += p.k; p.v *= p.k * p.k; sum(p.v);
+    let c = x > 1.0;
+    sum(v * if c { 1.5 } else { x }); sum(v * if c { x } else { 1.5 });
+    let d: f32x8 = if c { 1.5 } else { x } * v; sum(d);
+    let e: f32x8 = x * v + min(1.0, x); sum(e);
+    let g: f32x8 = select(v < x, if c { 1.0 } else { x }, v); sum(g);
+    sum(match i { 2 => 1.0, _ => x } * v);
+    sum(sqrt(x * v)); sum(1.0 / sqrt(x * x + v * v)); sum((1.0 + 2.0) * (x * v)); sum(2.0 * (x - v));
+    sum(mul(v, x)); print(mul(x, 2.0));
+    sum((v * 2.0 - x) * (x - v) + x);
+    later(v, w);
+    print(hsum((w + i) as f32x4 * x));
+    let r = match i { 2 => x * v, _ => v }; sum(r);
+}
+"##;
+    let want = "40 -32 16 6.794642925262451 225 76 76 76 225 72 126 -90 18 18 18 38 36 38 34 0 1 1 0 40 60 46 4 11 -8.800000190734863 54 350 54 90 54 98 35 36 25.78205108642578 1.7383877038955688 270 -32 90 5 -168 72 -20 14 36 18 60 45 90";
+    let src = source(&d, "t.k", code);
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stdout).split_whitespace().collect::<Vec<_>>().join(" "), want, "{flags:?} {}", text(&o.stderr));
+        }
+    }
+    // only the type of the lanes, and only beside a vector
+    for (line, want) in [
+        ("v * n;", "operands of Mul differ: `f32x8` vs `i64`"),
+        ("v * 1.5f64;", "operands of Mul differ: `f32x8` vs `f64`"),
+        ("w * x;", "operands of Mul differ: `i32x4` vs `f32`"),
+        ("(v < x) & (n as i32);", "operands of BitAnd differ: `m32x8` vs `i32`"),
+        ("g(x);", "argument of `g`: expected `f32x8`, found `f32`"),
+        ("let y: f32x8 = x;", "initializer of `y`: expected `f32x8`, found `f32`"),
+        ("let mut y = v; y = x;", "assignment: expected `f32x8`, found `f32`"),
+        ("let mut y = x; y += v;", "operands of Add differ: `f32` vs `f32x8`"),
+        ("select(v < x, x, 1.0);", "select works on vectors"),
+        ("let k = 1.5; let y = [k, 2.0f64]; v * k;", "expected `f32`, found `f64` (the number has the type `f32` because of its use on line 5)"),
+    ] {
+        let code = format!("fn g(v: f32x8) {{ }}\nfn main() {{\n    let v = splat::<f32x8>(1.0); let w = splat::<i32x4>(1);\n    let x = 1.5f32; let n = 1i64;\n    {line}\n}}\n");
+        let said = compile_error(&d, &code);
+        assert!(said.contains(want), "{line}: {said}");
+    }
+}
+
 // the crowd of the game in swarm.k: what the grid says is what loops over all enemies say
 #[test]
 fn swarm() {
