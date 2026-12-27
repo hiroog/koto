@@ -1,0 +1,37 @@
+// Strings. What follows `//=` on a line is the expected output.
+let s = "one\ttwo \"three\" \u{8C46}"
+print(s)                                //= one	two "three" 豆
+print([s])                              //= ["one\ttwo \"three\" 豆"]
+print("a" + "b" + str(1 + 1), "a" < "b", "b" <= "ab", "x" == "x" + "")      //= ab2 true false true
+print(len("豆"), len(chars("豆ab")), code("豆"), char(35910), char(65))     //= 3 3 35910 豆 A
+
+// places count bytes; -1 is the last one
+let t = "hello world"
+print(t[0], t[-1], t[0..5], t[6..], t[..-6], t[-5..-3], t[8..99], t[5..2] == "")     //= h d hello world hello wo rld true
+for c in "a豆b" { print(c) }
+//= a
+//= 豆
+//= b
+for i, c in "豆b" { print(i, c) }
+//= 0 豆
+//= 3 b
+
+print(find(t, "o"), find(t, "o", 5), find(t, "x"), has(t, "lo w"))          //= 4 7 nil true
+print(split("a,b,,c", ","), split("  two  words "), split("", ","))         //= ["a", "b", "", "c"] ["two", "words"] [""]
+print(join(["a", 1, nil], "-"), join([]) == "", join([1, 2]))               //= a-1-nil true 12
+print(replace("aaa", "a", "bb"), upper("abc豆"), lower("ABC"), "[" + trim(" x \n") + "]")  //= bbbbbb ABC豆 abc [x]
+print(num("12"), num(" -1.5e2 "), num("12a"), num(""), num(true), num("0x10"))      //= 12 -150 nil nil nil nil
+print(pad("ab", 4) + "|" + pad(7, -3) + "|" + pad("豆", 2) + "|" + pad("long", 2))   //= ab  |  7|豆 |long
+print(fixed(2 / 3, 2), fixed(2, 0), fixed(1.5, 3))                          //= 0.67 2 1.500
+print(type(1), type("a"), type(nil), type([]), type({}), type(print), type(1 < 2))  //= number string nil list dict function bool
+
+// how often each word occurs, and the ones that occur most often
+let text = "the cat and the dog and the bird"
+let words = {}
+for w in split(text) { words[w] = (words[w] || 0) + 1 }
+print(words)                            //= {"the": 3, "cat": 1, "and": 2, "dog": 1, "bird": 1}
+fn more_often(a, b) { return words[a] > words[b] || words[a] == words[b] && a < b }
+for w in sort(keys(words), more_often)[..3] { print(pad(w, 5), words[w]) }
+//= the   3
+//= and   2
+//= bird  1

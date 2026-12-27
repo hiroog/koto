@@ -4,6 +4,7 @@ use "mame_lexer.k";
 use "mame_ast.k";
 use "mame_value.k";
 use "mame_code.k";
+use "mame_heap.k";
 
 struct Maker {
     a: *Arena,
@@ -29,7 +30,8 @@ fn emit(m: *Maker, op: Op, n: i32, change: i32) {
 }
 
 fn constant(m: *Maker, v: Value) -> i32 {
-    for x in m.consts, i in 0i32.. { if x == v { return i; } }
+    // (not all of them, or a very long list of numbers would take very long)
+    for i in max(m.consts.len - 100, 0)..m.consts.len { if equal(m.consts[i], v) { return i as i32; } }
     m.consts.push(v);
     m.consts.len as i32 - 1
 }
@@ -53,6 +55,22 @@ fn make_expr(m: *Maker, e: *Expr) {
         ExprKind::Nil => emit(m, Op::Nil, 0, 1),
         ExprKind::Bool(b) => emit(m, if b { Op::True } else { Op::False }, 0, 1),
         ExprKind::Num(x) => emit(m, Op::Const, constant(m, Value::Num(x)), 1),
+        ExprKind::Str(s) => emit(m, Op::Const, constant(m, Value::Str(lasting_str(m.a, s))), 1),
+        ExprKind::List(all) => make_all(m, Op::List, all, e.pos),
+        ExprKind::Dict(all) => make_all(m, Op::Dict, all, e.pos),
+        ExprKind::Index(x, i) => {
+            make_expr(m, x);
+            make_expr(m, i);
+            m.line = e.pos.line;
+            emit(m, Op::Index, 0, -1);
+        }
+        ExprKind::Slice(x, from, to) => {
+            make_expr(m, x);
+            if from == null { emit(m, Op::Nil, 0, 1); } else { make_expr(m, from); }
+            if to == null { emit(m, Op::Nil, 0, 1); } else { make_expr(m, to); }
+            m.line = e.pos.line;
+            emit(m, Op::Slice, 0, -2);
+        }
         ExprKind::Global(n) => { m.line = e.pos.line; emit(m, Op::GetGlobal, n, 1); }
         ExprKind::Local(v) => emit(m, if v.captured { Op::GetCell } else { Op::GetLocal }, v.slot, 1),
         ExprKind::Up(n) => emit(m, Op::GetUp, n, 1),
@@ -77,6 +95,12 @@ fn make_expr(m: *Maker, e: *Expr) {
             emit(m, Op::Call, args.len as i32, -(args.len as i32));
         }
     }
+}
+
+fn make_all(m: *Maker, op: Op, all: [*Expr], pos: Pos) {
+    for x in all { make_expr(m, x); }
+    m.line = pos.line;
+    emit(m, op, all.len as i32, 1 - all.len as i32);
 }
 
 fn either(m: *Maker, op: Op, x: *Expr, y: *Expr) {
@@ -203,6 +227,18 @@ fn make_stmt(m: *Maker, s: Stmt) {
             make_loop(m, height, start, end, body);
             emit(m, Op::Pop, 2, -2);
         }
+        StmtKind::Each(k, v, x, body) => {
+            make_expr(m, x);
+            m.line = s.pos.line;
+            emit(m, Op::Const, constant(m, Value::Num(0.0)), 1);
+            let height = m.height;
+            let start = m.code.len;
+            let end = if k == null { jump(m, Op::EachNext, 1) } else { jump(m, Op::PairNext, 2) };
+            if k != null && k.captured { emit(m, Op::NewCell, k.slot, 0); }
+            if v.captured { emit(m, Op::NewCell, v.slot, 0); }
+            make_loop(m, height, start, end, body);
+            emit(m, Op::Pop, 2, -2);
+        }
         StmtKind::Break => {
             let l = &m.loops[m.loops.len - 1];
             drop_to(m, l.height);
@@ -217,13 +253,34 @@ fn make_stmt(m: *Maker, s: Stmt) {
             if x == null { emit(m, Op::Nil, 0, 1); } else { make_expr(m, x); }
             emit(m, Op::Return, 0, -1);
         }
-        StmtKind::Set(to, value) => { make_expr(m, value); m.line = to.pos.line; set(m, to); }
+        StmtKind::Set(to, value) => {
+            if let ExprKind::Index(x, i) = to.kind {
+                make_expr(m, x);
+                make_expr(m, i);
+                make_expr(m, value);
+                m.line = to.pos.line;
+                emit(m, Op::SetIndex, 0, -3);
+                return;
+            }
+            make_expr(m, value);
+            m.line = to.pos.line;
+            set(m, to);
+        }
         StmtKind::Change(to, op, value) => {
-            make_expr(m, to);
+            // (a and i of `a[i] += 1` are calculated once)
+            let mut element = false;
+            if let ExprKind::Index(x, i) = to.kind {
+                make_expr(m, x);
+                make_expr(m, i);
+                m.line = to.pos.line;
+                emit(m, Op::Copy2, 0, 2);
+                emit(m, Op::Index, 0, -1);
+                element = true;
+            } else { make_expr(m, to); }
             make_expr(m, value);
             m.line = to.pos.line;
             emit(m, op_of(op), 0, -1);
-            set(m, to);
+            if element { emit(m, Op::SetIndex, 0, -3); } else { set(m, to); }
         }
     }
 }

@@ -18,6 +18,12 @@ enum Op {
     Jump, JumpIfNot,            // go n further (or back); JumpIfNot takes a value
     RangeStart,                 // are these two numbers?
     RangeNext,                  // the next number and the end are on the stack: puts the number there, or goes n further
+    EachNext,                   // The same for a list, a string or a dict (its keys), and the place in it.
+    PairNext,                   // The same with two values: first the place in the list, or the key, and then what is there.
+    List, Dict,                 // n: so many values are taken for it
+    Index, SetIndex,            // a[i]; SetIndex takes a, i and the value
+    Slice,                      // a[i..k]
+    Copy2,                      // the two on the top once more
     Closure,                    // n: which of the `inner`
     Call,                       // n: so many arguments, which lie above the function
     Return,

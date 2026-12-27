@@ -5,7 +5,7 @@ enum Un { Neg, Not }
 enum Bin { Add, Sub, Mul, Div, Rem, Eq, Ne, Lt, Le, Gt, Ge }
 
 enum ExprKind {
-    Nil, Bool(bool), Num(f64),
+    Nil, Bool(bool), Num(f64), Str([u8]),
     Global(i32),                            // a name: where its value is
     Local(*Var),                            // one of this function
     Up(i32),                                // one of a function around this one: which of the `ups` of this function
@@ -14,6 +14,10 @@ enum ExprKind {
     And(*Expr, *Expr), Or(*Expr, *Expr),
     Call(*Expr, [*Expr]),
     Fn(*FnDef),
+    List([*Expr]),
+    Dict([*Expr]),                          // a key, its value, the next key, ..
+    Index(*Expr, *Expr),                    // a[i], and a.name, which is a["name"]
+    Slice(*Expr, *Expr, *Expr),             // a[i..k]; the last two can be null
 }
 // A variable in a function or in a block. captured: a function inside uses it, so it can live longer than the block.
 struct Var { name: [u8], slot: i32, captured: bool }
@@ -33,6 +37,7 @@ enum StmtKind {
     If(*Expr, *Stmt, *Stmt),                // the last one can be null
     While(*Expr, *Stmt),
     Range(*Var, *Expr, *Expr, *Stmt),       // for i in a..b { }
+    Each(*Var, *Var, *Expr, *Stmt),         // for k, x in a { }; the first one is null in for x in a { }
     Break, Continue,
     Return(*Expr),                          // or null
 }

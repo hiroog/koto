@@ -1,15 +1,17 @@
 // The machine that runs the code of mame, the script language of mame.k.
-use "arena.k";
 use "names.k" as names;
 use "mame_value.k";
 use "mame_code.k";
 use "mame_parser.k";
-use "mame_ast.k";
+use "mame_heap.k";
+use "mame_dict.k";
+use "mame_builtin.k";
 
 extern fn fmod(a: f64, b: f64) -> f64;
 
 const STACK = 1 << 18;              // so many values
 const FRAMES = 1 << 14;             // so many calls inside of each other
+const NESTED = 100;                 // so many calls of `run_fn` inside of each other: a built-in function calls one that calls ..
 
 // A call that waits for another one: what it runs, the next instruction, and where its first argument is
 struct Frame { f: *Closure, at: *Code, base: *Value }
@@ -21,13 +23,20 @@ struct Vm {
     why: Vec<u8>,                   // what went wrong, if anything did, and where
     frames: *Frame,
     depth: i64,                     // so many of them wait
-    objects: Arena,                 // what the values point to
+    nested: i64,
+    top: *Value,                    // while a built-in function runs: the first free place on the stack
+    told: bool,                     // `why` says already where it was
+    heap: Heap,
+    args: [[u8]],                   // for the script
+    typed: Vec<u8>,                 // what came from the keyboard; `used` bytes of it are done
+    used: i64,
 }
 
 fn release_vm(vm: *Vm) {
     free(vm.stack);
     free(vm.frames);
-    release(&vm.objects);
+    release_heap(&vm.heap);
+    free(vm.typed.ptr);
     free(vm.out.ptr);
     free(vm.why.ptr);
     names::release(&vm.globals.names);
@@ -78,72 +87,173 @@ fn operate(vm: *Vm, op: Op, a: Value, b: Value) -> Option<Value> {
             _ => Value::Bool(x >= y),
         });
     }
+    if let Value::Str(x) = a && let Value::Str(y) = b {
+        let s = text_of(x);
+        let t = text_of(y);
+        match op {
+            Op::Add => return Some(joined_str(&vm.heap, s, t)),
+            Op::Lt => return Some(Value::Bool(s < t)),
+            Op::Le => return Some(Value::Bool(s <= t)),
+            Op::Gt => return Some(Value::Bool(s > t)),
+            Op::Ge => return Some(Value::Bool(s >= t)),
+            _ => {}
+        }
+    }
+    if let Value::List(x) = a && let Value::List(y) = b && op == Op::Add {
+        let l = new_list(&vm.heap, x.items[..]);
+        l.items.append(y.items[..]);
+        return Some(Value::List(l));
+    }
     stop(vm, "`{}` does not work with a {} and a {}", name_of_op(op), kind_of(a), kind_of(b))
-}
-
-// ---- functions that are always there
-
-fn number_at(vm: *Vm, which: Builtin, args: [Value], i: i64) -> Option<f64> {
-    if let Value::Num(x) = args[i] { return Some(x); }
-    stop(vm, "`{}` needs a number, but got a {}", name_of(which), kind_of(args[i]))
-}
-
-fn count(vm: *Vm, which: Builtin, args: [Value], least: i64, most: i64) -> Option<()> {
-    if args.len >= least && args.len <= most { return Some(()); }
-    if least == most { return stop(vm, "`{}` takes {} arguments, but got {}", name_of(which), least, args.len); }
-    stop(vm, "`{}` takes {} to {} arguments, but got {}", name_of(which), least, most, args.len)
-}
-
-fn call_builtin(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
-    match which {
-        Builtin::Print => {
-            for x in args, i in 0.. {
-                if i > 0 { vm.out.push(' '); }
-                show(&vm.out, x);
-            }
-            vm.out.push('\n');
-            if vm.out.len >= 1 << 15 { flush(vm); }
-            return Some(Value::Nil);
-        }
-        Builtin::Clock => { count(vm, which, args, 0, 0)?; return Some(Value::Num(clock())); }
-        _ => {}
-    }
-    if which == Builtin::Min || which == Builtin::Max {
-        if args.len == 0 { return stop(vm, "`{}` needs at least one argument", name_of(which)); }
-        let mut best = number_at(vm, which, args, 0)?;
-        for i in 1..args.len {
-            let x = number_at(vm, which, args, i)?;
-            best = if which == Builtin::Min { min(best, x) } else { max(best, x) };
-        }
-        return Some(Value::Num(best));
-    }
-    count(vm, which, args, 1, 1)?;
-    let x = number_at(vm, which, args, 0)?;
-    Some(Value::Num(match which { Builtin::Abs => abs(x), Builtin::Floor => floor(x), _ => sqrt(x) }))
 }
 
 // ---- the machine
 
-fn new_cell(vm: *Vm, v: Value) -> Value { Value::Cell(keep_one(&vm.objects, Cell { value: v })) }
 inline fn cell_at(place: *Value) -> *Cell { match place[0] { Value::Cell(c) => c, _ => null } }
 
-fn new_closure(vm: *Vm, proto: *Proto, base: *Value, around: *Closure) -> *Closure {
-    let f = keep_one(&vm.objects, Closure { proto: proto, ups: room::<*Cell>(&vm.objects, proto.ups.len) });
+fn closure_here(vm: *Vm, proto: *Proto, base: *Value, around: *Closure) -> Value {
+    let f = new_closure(&vm.heap, proto);
     for mut to in f.ups, u in proto.ups { to = if u.local { cell_at(&base[u.n as i64]) } else { around.ups[u.n as i64] }; }
-    f
+    Value::Fn(f)
 }
+
+// ---- a[i] and what is like it
+
+// the place of an element; -1 is the last one
+fn place(vm: *Vm, what: [u8], i: Value, len: i64) -> Option<i64> {
+    let Value::Num(x) = i else { return stop(vm, "a place in a {} is a number, but this is a {}", what, kind_of(i)); };
+    let n = x as i64;
+    if n as f64 != x { return stop(vm, "a place in a {} is a whole number, but this is {}", what, x); }
+    let at = if n < 0 { n + len } else { n };
+    if at < 0 || at >= len { return stop(vm, "there is no place {} in a {} of length {}", n, what, len); }
+    Some(at)
+}
+
+fn get_index(vm: *Vm, x: Value, i: Value) -> Option<Value> {
+    match x {
+        Value::List(l) => Some(l.items[place(vm, "list", i, l.items.len)?]),
+        Value::Dict(d) => { let p = dict_get(d, i); Some(if p == null { Value::Nil } else { p.value }) }
+        Value::Str(s) => { let k = place(vm, "string", i, s.len)?; Some(new_str(&vm.heap, text_of(s)[k..k + 1])) }
+        _ => stop(vm, "a {} has nothing in it", kind_of(x)),
+    }
+}
+
+fn set_index(vm: *Vm, x: Value, i: Value, value: Value) -> Option<()> {
+    match x {
+        Value::List(l) => { let k = place(vm, "list", i, l.items.len)?; l.items[k] = value; Some(()) }
+        Value::Dict(d) => {
+            if !can_be_key(i) { return stop(vm, "a {} cannot be a key", kind_of(i)); }
+            dict_set(d, i, value);
+            Some(())
+        }
+        _ => stop(vm, "nothing can be put into a {}", kind_of(x)),
+    }
+}
+
+// One end of a slice. What is outside of the list is its end.
+fn cut(vm: *Vm, i: Value, len: i64, or: i64) -> Option<i64> {
+    let Value::Num(x) = i else { if i == Value::Nil { return Some(or); } return stop(vm, "`..` needs numbers, but got a {}", kind_of(i)); };
+    let n = floor(x) as i64;
+    Some(min(max(if n < 0 { n + len } else { n }, 0), len))
+}
+fn get_slice(vm: *Vm, x: Value, from: Value, to: Value) -> Option<Value> {
+    let len = match x { Value::List(l) => l.items.len, Value::Str(s) => s.len, _ => return stop(vm, "a {} has no parts", kind_of(x)) };
+    let a = cut(vm, from, len, 0)?;
+    let b = max(cut(vm, to, len, len)?, a);
+    match x {
+        Value::List(l) => Some(Value::List(new_list(&vm.heap, l.items[a..b]))),
+        Value::Str(s) => Some(new_str(&vm.heap, text_of(s)[a..b])),
+        _ => None,
+    }
+}
+
+fn dict_of(vm: *Vm, all: [Value]) -> Option<Value> {
+    let d = new_dict(&vm.heap);
+    let mut i = 0;
+    while i < all.len {
+        if !can_be_key(all[i]) { return stop(vm, "a {} cannot be a key", kind_of(all[i])); }
+        dict_set(d, all[i], all[i + 1]);
+        i += 2;
+    }
+    Some(Value::Dict(d))
+}
+
+// The next round of `for`: the place in x[1] goes on, and key and value are put into to[0] and to[1].
+fn next_of(vm: *Vm, x: *Value, to: *Value) -> Option<bool> {
+    let Value::Num(place) = x[1] else { return Some(false); };
+    let mut at = place as i64;
+    match x[0] {
+        Value::List(l) => {
+            if at >= l.items.len { return Some(false); }
+            to[0] = x[1];
+            to[1] = l.items[at];
+            at += 1;
+        }
+        Value::Dict(d) => {
+            while at < d.all.len && d.all[at].key == Value::Unset { at += 1; }
+            if at >= d.all.len { return Some(false); }
+            to[0] = d.all[at].key;
+            to[1] = d.all[at].value;
+            at += 1;
+        }
+        Value::Str(s) => {
+            if at >= s.len { return Some(false); }
+            let n = char_len(text_of(s)[at..]);
+            to[0] = x[1];
+            to[1] = new_str(&vm.heap, text_of(s)[at..at + n]);
+            at += n;
+        }
+        _ => return stop(vm, "`for` cannot go over a {}", kind_of(x[0])),
+    }
+    x[1] = Value::Num(at as f64);
+    Some(true)
+}
+
+// ---- the machine
 
 // Runs a program. None: it stopped, and `why` says why.
 fn run(vm: *Vm, program: *Proto) -> Option<Value> {
-    if vm.stack == null { vm.stack = alloc::<Value>(STACK); vm.frames = alloc::<Frame>(FRAMES); }
+    if vm.stack == null { vm.stack = alloc::<Value>(STACK); vm.frames = alloc::<Frame>(FRAMES + 1); }
     vm.depth = 0;
+    vm.nested = 0;
+    vm.told = false;
+    let f = new_closure(&vm.heap, program);
+    vm.stack[0] = Value::Fn(f);
+    run_fn(vm, f, &vm.stack[1])
+}
+
+// Calls a value, for a built-in function. The arguments are copied to the stack.
+fn call_value(vm: *Vm, f: Value, args: [Value]) -> Option<Value> {
+    let place = vm.top;
+    place[0] = f;
+    for x in args, i in 1.. { place[i] = x; }
+    let above = &place[1];
+    match f {
+        Value::Fn(g) => {
+            if vm.nested == NESTED { return stop(vm, "too many calls inside of each other"); }
+            if !can_call(vm, g, args.len, above) { return None; }
+            // (the caller of the built-in function has put its frame there)
+            vm.depth += 1;
+            vm.nested += 1;
+            let v = run_fn(vm, g, above)?;
+            vm.depth -= 1;
+            vm.nested -= 1;
+            vm.top = place;
+            Some(v)
+        }
+        _ => stop(vm, "a {} cannot be called here", kind_of(f)),
+    }
+}
+
+// Runs a function whose arguments are on the stack, until it returns.
+fn run_fn(vm: *Vm, first: *Closure, args: *Value) -> Option<Value> {
+    let bottom = vm.depth;
     // All of these are of the function that runs now.
-    let mut f = new_closure(vm, program, null, null);
+    let mut f = first;
     let mut at = f.proto.code.ptr;                      // the next instruction
-    let mut base = &vm.stack[1];                        // its first argument; the function itself lies below it
+    let mut base = args;                                // its first argument; the function itself lies below it
     let mut consts = f.proto.consts.ptr;
-    let mut top = base;                                 // the first free place
-    base[-1] = Value::Fn(f);
+    let mut top = &base[f.proto.params as i64];         // the first free place
     loop {
         let c = at[0];
         let n = c.n as i64;
@@ -169,7 +279,7 @@ fn run(vm: *Vm, program: *Proto) -> Option<Value> {
                 no_value(vm, c.n);
             }
             Op::LetGlobal => { top = &top[-1]; vm.globals.values.ptr[n] = top[0]; continue; }
-            Op::NewCell => { base[n] = new_cell(vm, base[n]); continue; }
+            Op::NewCell => { base[n] = new_cell(&vm.heap, base[n]); continue; }
             Op::GetCell => { top[0] = cell_at(&base[n]).value; top = &top[1]; continue; }
             Op::SetCell => { top = &top[-1]; let to = cell_at(&base[n]); to.value = top[0]; continue; }
             Op::GetUp => { top[0] = f.ups[n].value; top = &top[1]; continue; }
@@ -198,8 +308,8 @@ fn run(vm: *Vm, program: *Proto) -> Option<Value> {
                 top = &top[-1];
                 if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
             }
-            Op::Eq => { top = &top[-1]; top[-1] = Value::Bool(top[-1] == top[0]); continue; }
-            Op::Ne => { top = &top[-1]; top[-1] = Value::Bool(top[-1] != top[0]); continue; }
+            Op::Eq => { top = &top[-1]; top[-1] = Value::Bool(equal(top[-1], top[0])); continue; }
+            Op::Ne => { top = &top[-1]; top[-1] = Value::Bool(!equal(top[-1], top[0])); continue; }
             Op::Neg => {
                 if let Value::Num(x) = top[-1] { top[-1] = Value::Num(-x); continue; }
                 stop::<()>(vm, "`-` does not work with a {}", kind_of(top[-1]));
@@ -221,7 +331,27 @@ fn run(vm: *Vm, program: *Proto) -> Option<Value> {
                 } else { at = &at[n]; }
                 continue;
             }
-            Op::Closure => { top[0] = Value::Fn(new_closure(vm, f.proto.inner[n], base, f)); top = &top[1]; continue; }
+            Op::EachNext => {
+                match next_of(vm, &top[-2], top) {
+                    Some(true) => { if let Value::Dict(_) = top[-2] {} else { top[0] = top[1]; } top = &top[1]; continue; }
+                    Some(false) => { at = &at[n]; continue; }
+                    None => {}
+                }
+            }
+            Op::PairNext => {
+                match next_of(vm, &top[-2], top) {
+                    Some(true) => { top = &top[2]; continue; }
+                    Some(false) => { at = &at[n]; continue; }
+                    None => {}
+                }
+            }
+            Op::List => { top = &top[-n]; top[0] = Value::List(new_list(&vm.heap, top[0..n])); top = &top[1]; continue; }
+            Op::Dict => { top = &top[-n]; if let Some(v) = dict_of(vm, top[0..n]) { top[0] = v; top = &top[1]; continue; } }
+            Op::Index => { top = &top[-1]; if let Some(v) = get_index(vm, top[-1], top[0]) { top[-1] = v; continue; } }
+            Op::SetIndex => { top = &top[-3]; if set_index(vm, top[0], top[1], top[2]) != None { continue; } }
+            Op::Slice => { top = &top[-2]; if let Some(v) = get_slice(vm, top[-1], top[0], top[1]) { top[-1] = v; continue; } }
+            Op::Copy2 => { top[0] = top[-2]; top[1] = top[-1]; top = &top[2]; continue; }
+            Op::Closure => { top[0] = closure_here(vm, f.proto.inner[n], base, f); top = &top[1]; continue; }
             Op::Call => {
                 let args = &top[-n];
                 match args[-1] {
@@ -236,13 +366,18 @@ fn run(vm: *Vm, program: *Proto) -> Option<Value> {
                             continue;
                         }
                     }
-                    Value::Builtin(b) => if let Some(v) = call_builtin(vm, b, args[0..n]) { args[-1] = v; top = args; continue; },
+                    Value::Builtin(b) => {
+                        // (for a function that it calls)
+                        vm.frames[vm.depth] = Frame { f: f, at: at, base: base };
+                        vm.top = top;
+                        if let Some(v) = call_builtin(vm, b, args[0..n]) { args[-1] = v; top = args; continue; }
+                    }
                     _ => { stop::<()>(vm, "a {} cannot be called", kind_of(args[-1])); }
                 }
             }
             Op::Return => {
                 let v = top[-1];
-                if vm.depth == 0 { return Some(v); }
+                if vm.depth == bottom { return Some(v); }
                 vm.depth -= 1;
                 base[-1] = v;
                 top = base;
@@ -271,6 +406,8 @@ fn why_not_called(vm: *Vm, p: *Proto, n: i64) -> bool {
 
 // Puts the place before the reason, and the calls that led there after it.
 fn tell_where(vm: *Vm, now: Frame) {
+    if vm.told { return; }
+    vm.told = true;
     let why = vm.why;                               // (this one goes on in `vm`)
     vm.why = Vec<u8>::new();
     let deepest = vm.depth;

@@ -1,8 +1,8 @@
-// mame ("bean"), a small script language: numbers, variables and functions.
+// mame ("bean"), a small script language: numbers, strings, lists, dicts, and functions that keep the variables around them.
 //   koto examples\mame.k -- examples\mame\numbers.mame     runs a script
 //   koto examples\mame.k                                   reads lines from the keyboard, and shows what each gives
 // The way of a program: text -> tokens (mame_lexer.k) -> tree (mame_parser.k, mame_ast.k) -> code (mame_code.k, mame_compile.k) ->
-// mame_vm.k, which runs it. mame_value.k has the values.
+// mame_vm.k, which runs it. mame_value.k, mame_heap.k and mame_dict.k have the values, and mame_builtin.k the functions that are always there.
 use "arena.k";
 use "file.k";
 use "mame_lexer.k";
@@ -10,6 +10,7 @@ use "mame_parser.k";
 use "mame_compile.k";
 use "mame_value.k";
 use "mame_vm.k";
+use "mame_builtin.k";
 use "mame_windows.k" for windows;
 use "mame_linux.k" for linux;
 
@@ -45,20 +46,11 @@ fn run_file(a: *Arena, vm: *Vm, path: [u8]) -> i64 {
 
 // one line after the other, until there is no more
 fn talk(a: *Arena, vm: *Vm) {
-    let mut typed = Vec<u8>::new();
-    defer free(typed.ptr);
-    let mut used = 0;
     loop {
         write_text("> ", false);
-        let mut end = used;
-        loop {
-            while end < typed.len && typed[end] != '\n' { end += 1; }
-            if end < typed.len || !read_more(&typed) { break; }
-        }
-        if end == typed.len && end == used { write_text("\n", false); return; }
-        let line = keep(a, typed[used..end]);       // (the names in it stay)
-        used = min(end + 1, typed.len);
-        if let Some(v) = run_text(a, vm, "line", line) && v != Value::Nil {
+        let Some(line) = next_line(vm) else { write_text("\n", false); return; };
+        // (the names in it stay)
+        if let Some(v) = run_text(a, vm, "line", keep(a, line)) && v != Value::Nil {
             show(&vm.out, v);
             vm.out.push('\n');
             flush(vm);
@@ -73,7 +65,7 @@ fn main() -> i64 {
     defer release_vm(&vm);
     declare_builtins(&vm.globals, &a);
     let args = args();
-    if args.len > 0 { return run_file(&a, &vm, args[0]); }
+    if args.len > 0 { vm.args = args[1..]; return run_file(&a, &vm, args[0]); }
     talk(&a, &vm);
     0
 }

@@ -1,5 +1,5 @@
 // The parser of mame, the script language of mame.k: tokens -> tree. It also finds out which variable each name means.
-//   A statement ends at a `;`, or at the end of the line. Inside of ( ) a line end means nothing.
+//   A statement ends at a `;`, or at the end of the line. Inside of ( ), [ ] and the { } of a dict a line end means nothing.
 use "arena.k";
 use "names.k" as names;
 use "mame_lexer.k";
@@ -45,7 +45,7 @@ struct Parser {
     tokens: [Token],
     at: i64,
     globals: *Globals,
-    open: i32,                  // so many ( are open
+    open: i32,                  // so many of the brackets are open in which a line end means nothing
     nested: i32,                // so many things are inside of each other
     later: Vec<Use>,            // names that are not declared yet: a function may use what comes after it
 }
@@ -82,6 +82,13 @@ fn node(p: *Parser, pos: Pos, kind: ExprKind) -> Result<*Expr, Fault> {
         ExprKind::Unary(_, x) => depth = x.depth,
         ExprKind::Binary(_, x, y) | ExprKind::And(x, y) | ExprKind::Or(x, y) => depth = max(x.depth, y.depth),
         ExprKind::Call(f, args) => { depth = f.depth; for x in args { depth = max(depth, x[0].depth); } }
+        ExprKind::List(all) | ExprKind::Dict(all) => { for x in all { depth = max(depth, x[0].depth); } }
+        ExprKind::Index(x, y) => depth = max(x.depth, y.depth),
+        ExprKind::Slice(x, from, to) => {
+            depth = x.depth;
+            if from != null { depth = max(depth, from.depth); }
+            if to != null { depth = max(depth, to.depth); }
+        }
         _ => {}
     }
     if depth >= 2 * DEEPEST { return fail(p.a, pos, "this expression is too long: give a name to a part of it"); }
@@ -155,9 +162,47 @@ fn postfix(p: *Parser) -> Result<*Expr, Fault> {
         let at = pos(p);
         match tok(p) {
             Tok::LParen => { let args = list(p, Tok::RParen, "`)`")?; x = node(p, at, ExprKind::Call(x, args))?; }
+            Tok::LBracket => x = index(p, x, at)?,
+            Tok::Dot => {
+                next(p);
+                let name = node(p, pos(p), ExprKind::Str(name_of_var(p)?))?;
+                x = node(p, at, ExprKind::Index(x, name))?;
+            }
             _ => return Ok(x),
         }
     }
+}
+
+// a[i], a[i..k], a[i..], a[..k], a[..]
+fn index(p: *Parser, x: *Expr, at: Pos) -> Result<*Expr, Fault> {
+    next(p);
+    p.open += 1;
+    let mut from: *Expr = null;
+    let mut to: *Expr = null;
+    if tok(p) != Tok::DotDot { from = expr(p)?; }
+    let slice = accept(p, Tok::DotDot);
+    if slice && tok(p) != Tok::RBracket { to = expr(p)?; }
+    p.open -= 1;
+    expect(p, Tok::RBracket, "`]`")?;
+    node(p, at, if slice { ExprKind::Slice(x, from, to) } else { ExprKind::Index(x, from) })
+}
+
+// {name: 1, "any text": 2, 3: 4, (a + b): 5}
+fn dict(p: *Parser) -> Result<[*Expr], Fault> {
+    let mut all = Vec<*Expr>::new();
+    defer free(all.ptr);
+    next(p);
+    p.open += 1;
+    while tok(p) != Tok::RBrace {
+        let at = pos(p);
+        if let Tok::Name(s) = tok(p) { next(p); all.push(node(p, at, ExprKind::Str(s))?); } else { all.push(primary(p)?); }
+        expect(p, Tok::Colon, "`:`")?;
+        all.push(expr(p)?);
+        if !accept(p, Tok::Comma) { break; }
+    }
+    p.open -= 1;
+    expect(p, Tok::RBrace, "`}`")?;
+    Ok(keep(p.a, all[..]))
 }
 
 // from the opening bracket to the closing one
@@ -179,6 +224,9 @@ fn primary(p: *Parser) -> Result<*Expr, Fault> {
     let at = pos(p);
     let kind = match tok(p) {
         Tok::Num(x) => ExprKind::Num(x),
+        Tok::Str(s) => ExprKind::Str(s),
+        Tok::LBracket => { let all = list(p, Tok::RBracket, "`]`")?; return node(p, at, ExprKind::List(all)); }
+        Tok::LBrace => { let all = dict(p)?; return node(p, at, ExprKind::Dict(all)); }
         Tok::True => ExprKind::Bool(true),
         Tok::False => ExprKind::Bool(false),
         Tok::Nil => ExprKind::Nil,
@@ -354,17 +402,28 @@ fn if_statement(p: *Parser) -> Result<Stmt, Fault> {
     Ok(Stmt { kind: StmtKind::If(condition, then, other), pos: at })
 }
 
-// While it runs, the stack has the next number, the end, and (above them) the variable, which is a new one each time.
+// While it runs, the stack has the next number and the end, or a list (or the like) and the place in it; and above them the
+// variables, which are new ones each time.
 fn for_statement(p: *Parser) -> Result<Stmt, Fault> {
     let at = pos(p);
     next(p);
     let name = name_of_var(p)?;
+    let second: [u8] = if accept(p, Tok::Comma) { name_of_var(p)? } else { "" };
     expect(p, Tok::In, "`in`")?;
     let from = expr(p)?;
-    expect(p, Tok::DotDot, "`..`")?;
-    let to = expr(p)?;
     let s = p.scope;
     let vars = s.vars.len;
+    if second.len > 0 || tok(p) != Tok::DotDot {
+        new_var(p, "");
+        new_var(p, "");
+        let k = if second.len > 0 { new_var(p, name) } else { null };
+        let v = new_var(p, if second.len > 0 { second } else { name });
+        let body = loop_body(p)?;
+        s.vars.len = vars;
+        return Ok(Stmt { kind: StmtKind::Each(k, v, from, body), pos: at });
+    }
+    next(p);
+    let to = expr(p)?;
     new_var(p, "");
     new_var(p, "");
     let v = new_var(p, name);
@@ -394,7 +453,7 @@ fn simple_statement(p: *Parser) -> Result<StmtKind, Fault> {
         Tok::SlashEq => Some(Bin::Div),
         _ => return Ok(StmtKind::Expr(x)),
     };
-    match x.kind { ExprKind::Global(_) | ExprKind::Local(_) | ExprKind::Up(_) => {} _ => return fail(p.a, at, "only a variable can get a value") }
+    match x.kind { ExprKind::Global(_) | ExprKind::Local(_) | ExprKind::Up(_) | ExprKind::Index(..) => {} _ => return fail(p.a, at, "only a variable or a[..] can get a value") }
     next(p);
     let value = expr(p)?;
     Ok(match op { None => StmtKind::Set(x, value), Some(op) => StmtKind::Change(x, op, value) })

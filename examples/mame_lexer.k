@@ -4,9 +4,9 @@ use "arena.k";
 extern fn strtod(s: *u8, end: *void) -> f64;
 
 enum Tok {
-    Num(f64), Name([u8]),
+    Num(f64), Str([u8]), Name([u8]),       // the text of a string is without its quotes, and with what its escapes mean
     Let, Fn, If, Else, While, For, In, Break, Continue, Return, True, False, Nil,
-    LParen, RParen, LBrace, RBrace, Comma, Semi, DotDot,
+    LParen, RParen, LBrace, RBrace, LBracket, RBracket, Comma, Semi, Colon, Dot, DotDot,
     Plus, Minus, Star, Slash, Percent,
     Eq, PlusEq, MinusEq, StarEq, SlashEq,
     EqEq, Ne, Lt, Le, Gt, Ge, AndAnd, OrOr, Bang,
@@ -67,6 +67,61 @@ fn number(l: *Lexer) -> f64 {
     strtod(s.ptr, null)
 }
 
+fn hex_digit(c: u8) -> i64 {
+    match c { '0'..='9' => (c - '0') as i64, 'a'..='f' => (c - 'a') as i64 + 10, 'A'..='F' => (c - 'A') as i64 + 10, _ => -1 }
+}
+
+// a character by its number, in UTF-8
+fn push_char(out: *Vec<u8>, n: i64) {
+    if n < 0x80 { out.push(n as u8); return; }
+    if n < 0x800 { out.push((0xC0 | n >> 6) as u8); } else {
+        if n < 0x10000 { out.push((0xE0 | n >> 12) as u8); } else {
+            out.push((0xF0 | n >> 18) as u8);
+            out.push((0x80 | n >> 12 & 63) as u8);
+        }
+        out.push((0x80 | n >> 6 & 63) as u8);
+    }
+    out.push((0x80 | n & 63) as u8);
+}
+fn is_char(n: i64) -> bool { n >= 0 && n < 0xD800 || n >= 0xE000 && n < 0x110000 }
+
+// "..", on one line: \n \t \r \0 \" \\ and \u{3042}
+fn string(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
+    let t = l.text;
+    let mut out = Vec<u8>::new();
+    defer free(out.ptr);
+    l.at += 1;
+    loop {
+        if l.at >= t.len || t[l.at] == '\n' { return fail(l.a, pos, "this string has no end on its line"); }
+        let c = t[l.at];
+        l.at += 1;
+        if c == '"' { return Ok(Tok::Str(keep(l.a, out[..]))); }
+        if c != '\\' { out.push(c); continue; }
+        let at = Pos { line: pos.line, col: (l.at - l.start) as i32 };
+        let e = byte(t, l.at);
+        l.at += 1;
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            '0' => out.push(0),
+            '"' | '\\' => out.push(e),
+            'u' => {
+                let mut n = -1;
+                if byte(t, l.at) == '{' {
+                    l.at += 1;
+                    while hex_digit(byte(t, l.at)) >= 0 && n < 0x110000 { n = max(n, 0) * 16 + hex_digit(byte(t, l.at)); l.at += 1; }
+                    if byte(t, l.at) != '}' { n = -1; }
+                    l.at += 1;
+                }
+                if !is_char(n) { return fail(l.a, at, "a character by its number is written as \\u{{3042}}"); }
+                push_char(&out, n);
+            }
+            _ => return fail(l.a, at, "this escape means nothing: there are \\n \\t \\r \\0 \\\" \\\\ \\u{{3042}}"),
+        }
+    }
+}
+
 fn skip_blank(l: *Lexer) {
     let t = l.text;
     loop {
@@ -97,11 +152,15 @@ fn token(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
         while starts_name(byte(t, l.at)) || is_digit(byte(t, l.at)) { l.at += 1; }
         return Ok(keyword_or_name(t[start..l.at]));
     }
+    if c == '"' { return string(l, pos); }
     let tok = match c {
         '(' => Tok::LParen,
         ')' => Tok::RParen,
         '{' => Tok::LBrace,
         '}' => Tok::RBrace,
+        '[' => Tok::LBracket,
+        ']' => Tok::RBracket,
+        ':' => Tok::Colon,
         ',' => Tok::Comma,
         ';' => Tok::Semi,
         '+' => with_eq(l, Tok::PlusEq, Tok::Plus),
@@ -113,11 +172,7 @@ fn token(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
         '!' => with_eq(l, Tok::Ne, Tok::Bang),
         '<' => with_eq(l, Tok::Le, Tok::Lt),
         '>' => with_eq(l, Tok::Ge, Tok::Gt),
-        '.' => {
-            if byte(t, l.at + 1) != '.' { return fail(l.a, pos, "`.` means nothing here"); }
-            l.at += 1;
-            Tok::DotDot
-        }
+        '.' => if byte(t, l.at + 1) == '.' { l.at += 1; Tok::DotDot } else { Tok::Dot },
         '&' | '|' => {
             if byte(t, l.at + 1) != c { return fail(l.a, pos, "`{:c}` is written twice: `{:c}{:c}`", c, c, c); }
             l.at += 1;
