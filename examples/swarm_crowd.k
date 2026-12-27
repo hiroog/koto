@@ -157,6 +157,9 @@ fn find_pushes(c: *Crowd, to_x: f32, to_z: f32) {
 
 // one step of time: everyone runs to (to_x, to_z), but not closer to it than `keep_off`
 fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, keep_off: f32, dt: f32) {
+    // The speed of those that stand is halved again and again. Below 1e-38 the CPU would need many times as long for it.
+    let old = flush_denormals(true);
+    defer flush_denormals(old);
     sort_by_cell(c);
     find_pushes(c, to_x, to_z);
     let e = c.now;
@@ -173,11 +176,8 @@ fn move_crowd(c: *Crowd, to_x: f32, to_z: f32, keep_off: f32, dt: f32) {
         let s = speed * near * free;
         let vx = e_vx + (dx * s - e_vx) * blend;
         let vz = e_vz + (dz * s - e_vz) * blend;
-        // Exactly 0 for those that stand: halved again and again, a number gets so small (below 1e-38) that the CPU needs many
-        // times as long for it.
-        let moves = vx * vx + vz * vz > 0.000001;
-        e_vx = select(moves, vx, 0.0);
-        e_vz = select(moves, vz, 0.0);
+        e_vx = vx;
+        e_vz = vz;
         // each of two goes a part of the way that is missing between them; the rest comes with the next steps
         let x = e_x + vx * dt + px * 0.25;
         let z = e_z + vz * dt + pz * 0.25;

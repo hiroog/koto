@@ -400,7 +400,7 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
     if name == "format" && to == null { return call_format(c, args, pos); }
 
     let count = match name {
-        "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" => 1,
+        "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" | "flush_denormals" => 1,
         "min" | "max" => 2,
         "clock" | "args" => 0,
         _ => return halt(c, pos, "unknown function `{}`", name),
@@ -417,6 +417,14 @@ fn call_builtin(c: *Check, name: [u8], type_args: [*Type], args: [*Expr], exp: *
     }
     if to != null { return halt(c, pos, "`{}` takes no type argument", name); }
     if name == "clock" { return Ok(one(c, t.f64, call_host(c, c.host.clock, none()))); }
+    if name == "flush_denormals" {
+        // the setting of the CPU, for this thread; gives what it was
+        let on = expr(c, args[0], t.bool)?;
+        if c.term { return Ok(never(c)); }
+        expect_ty(c, args[0].pos, t.bool, on.ty, "argument of `flush_denormals`")?;
+        let was = call_runtime(c, "koto_flush_denormals", [cl_convert(c.b, Conv::Uextend, Mach::I64, on.vals[0])][..], true);
+        return Ok(truth(c, cl_convert(c.b, Conv::Ireduce, Mach::I8, was)));
+    }
     if name == "args" {
         // only a program that calls it gets the import
         let at = call_runtime(c, "koto_args", none(), true);

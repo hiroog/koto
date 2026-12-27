@@ -330,6 +330,8 @@ let v = splat::<f32x8>(1.0); first(v < 2.0); bits(v < 2.0); first(v); bits(true)
 let v = splat::<f32x4>(1.0); let k: i64 = bits(v < 2.0); let k: i64 = first(v < 2.0); let k: Option<i32> = first(v < 2.0); let mut b = bits(v < 2.0); b = 1i64;
 let v = splat::<f32x4>(1.0); if let Some(k) = first(v < 2.0) && k > 1 { print(k); } let mut n = 0; n += first(v < 2.0)?; let first = 5; first(v < 2.0); let x = [bits(v < 2.0), 1, 2i64];
 enum Option { A } fn main() { let v = splat::<f32x4>(1.0); let x = first(v < 2.0); v.pop(); }
+flush_denormals(); flush_denormals(1); flush_denormals(true, false); flush_denormals::<f32>(true); let old: i64 = flush_denormals(true);
+let old = flush_denormals(true); defer flush_denormals(old); let mut n = flush_denormals(old && 1 < 2); n = 5; flush_denormals(return);
 fn mixed<T>(a: T, b: f32, c: T) -> T { let d = a * b; min(d, c) + b } fn main() { mixed(splat::<f32x8>(1.0), 2.0, splat(3.0)); mixed(1.0f32, 2.0, 3.0); mixed(1i32, 2.0, 3); }
 size_of(); size_of::<P>();
 size_of::<P>(1);

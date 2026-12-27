@@ -1309,7 +1309,7 @@ fn type_of_named(c: *Check, local: [u8], name: [u8], type_args: [*Type], args: [
         "clock" => t.f64,
         "args" => slice_of_ty(t, slice_of_ty(t, t.u8)),
         "format" => if gives_room(c, args) { slice_of_ty(t, t.u8) } else { t.i64 },
-        "any" | "all" => t.bool,
+        "any" | "all" | "flush_denormals" => t.bool,
         "first" => match option_of(t, t.i64, name, pos) { Ok(x) => x, Err(_) => null },
         "bits" => t.u32,
         "hsum" => { let ty = type_of_arg(c, args, 0); if ty != null { lane_ty(t, ty) } else { null } }

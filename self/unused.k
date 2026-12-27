@@ -20,7 +20,7 @@ struct Names {
 fn is_built_in(n: [u8]) -> bool {
     match n {
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "bool" | "void" | "Option" | "Result" | "Format" | "f32x4" | "f32x8" | "i32x4" | "i32x8" | "m32x4" | "m32x8" => true,
-        "print" | "format" | "sqrt" | "abs" | "floor" | "min" | "max" | "clock" | "args" | "alloc" | "free" | "size_of" | "splat" | "select" | "any" | "all" | "first" | "bits" | "hsum" | "shuffle" => true,
+        "print" | "format" | "sqrt" | "abs" | "floor" | "min" | "max" | "clock" | "flush_denormals" | "args" | "alloc" | "free" | "size_of" | "splat" | "select" | "any" | "all" | "first" | "bits" | "hsum" | "shuffle" => true,
         _ => false,
     }
 }

@@ -1419,6 +1419,7 @@ pub fn compile_jit(prog: &Program, opts: &Options) -> R<Compiled> {
     jb.symbol("koto_order", crate::rt::koto_order as *const u8);
     jb.symbol("koto_variant_name", crate::rt::koto_variant_name as *const u8);
     jb.symbol("koto_clock", crate::rt::koto_clock as *const u8);
+    jb.symbol("koto_flush_denormals", crate::rt::koto_flush_denormals as *const u8);
     jb.symbol("koto_args", crate::rt::koto_args as *const u8);
     if opts.debug {
         jb.symbol("koto_debug_alloc", crate::rt::koto_debug_alloc as *const u8);
@@ -4005,7 +4006,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
                     "clock" => Some(Ty::F64),
                     "args" => Some(Self::args_type()),
                     "format" => Some(if self.gives_room(args) { Ty::Slice(Box::new(Ty::U8)) } else { Ty::I64 }),
-                    "any" | "all" => Some(Ty::Bool),
+                    "any" | "all" | "flush_denormals" => Some(Ty::Bool),
                     "first" => types.option_of(Ty::I64, name, e.pos).ok(),
                     "bits" => Some(Ty::U32),
                     "hsum" => arg(0)?.lane_ty(),
@@ -4656,7 +4657,7 @@ impl<'a, 'f> FnCx<'a, 'f> {
 
         // builtins
         let nargs = match name {
-            "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" => 1,
+            "print" | "sqrt" | "abs" | "floor" | "alloc" | "free" | "flush_denormals" => 1,
             "min" | "max" => 2,
             "clock" | "args" => 0,
             _ => return err(pos, format!("unknown function `{name}`")),
@@ -4686,6 +4687,15 @@ impl<'a, 'f> FnCx<'a, 'f> {
         if name == "clock" {
             let t = self.call_host(self.host.clock, &[]).unwrap();
             return Ok(V::one(Ty::F64, t));
+        }
+        if name == "flush_denormals" {
+            // the setting of the CPU, for this thread; gives what it was
+            let on = val!(self, &args[0], Some(&Ty::Bool));
+            self.expect_ty(args[0].pos, &Ty::Bool, &on.ty, "argument of `flush_denormals`")?;
+            let on = self.b.ins().uextend(types::I64, on.vals[0]);
+            let was = self.call_runtime("koto_flush_denormals", &[on], &[types::I64]).unwrap();
+            let was = self.b.ins().ireduce(types::I8, was);
+            return Ok(V::one(Ty::Bool, was));
         }
         if name == "args" {
             // only a program that calls it gets the import

@@ -454,4 +454,17 @@ pub extern "C" fn koto_clock() -> f64 {
     (now - start) as f64 / freq as f64
 }
 
+// Whether this thread takes numbers that are smaller than the smallest normal one (1.2e-38 as an f32) for 0: results (FTZ, bit
+// 15 of MXCSR) and operands (DAZ, bit 6). Gives what it was before.
+#[unsafe(no_mangle)]
+pub extern "C" fn koto_flush_denormals(on: i64) -> i64 {
+    const BOTH: u32 = 1 << 15 | 1 << 6;
+    let mut state = 0u32;
+    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut state, options(nostack, preserves_flags)) };
+    let was = state & BOTH == BOTH;
+    let new = if on != 0 { state | BOTH } else { state & !BOTH };
+    unsafe { core::arch::asm!("ldmxcsr [{}]", in(reg) &new, options(nostack, preserves_flags)) };
+    was as i64
+}
+
 include!("nested.rs");

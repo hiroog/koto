@@ -255,6 +255,43 @@ fn main() {
     assert!(said.contains("`first` gives the `Option<T>` that every program has"), "{said}");
 }
 
+// the CPU takes numbers below the smallest normal one for 0, where the program says so
+#[test]
+fn numbers_near_zero() {
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        expected_output("denormals.k", flags);
+    }
+    let d = dir("numbers_near_zero");
+    // operands as well as results; f64; and other settings of the CPU stay (1/3 is rounded as before)
+    let code = r#"
+fn half(x: *f32) { x[0] = x[0] * 0.5; }
+fn twice(x: *f64) { x[0] = x[0] * 2.0; }
+fn main() {
+    let old = flush_denormals(1 < 2);
+    let mut a = 2e-38f32; half(&a); print(a == 0.0);
+    let mut b = 1e-310; twice(&b); print(b == 0.0);
+    let mut c = 1.0f32; half(&c); print(c / 3.0);
+    if flush_denormals(old) { print("was on"); }
+    let mut a = 2e-38f32; half(&a); print(a == 0.0);
+    let mut b = 1e-310; twice(&b); print(b == 0.0);
+}
+"#;
+    let src = source(&d, "t.k", code);
+    for flags in [&["--verify"][..], &["--debug"], &["--opt=none"]] {
+        for o in both_with(&src, &d, flags) {
+            assert_eq!(text(&o.stdout), "1\n1\n0.1666666716337204\nwas on\n0\n0\n", "{flags:?} {}", text(&o.stderr));
+        }
+    }
+    for (line, want) in [
+        ("flush_denormals();", "`flush_denormals` takes 1 argument(s), 0 given"),
+        ("flush_denormals(1);", "argument of `flush_denormals`: expected `bool`, found `i64`"),
+        ("flush_denormals::<f32>(true);", "`flush_denormals` takes no type argument"),
+    ] {
+        let said = compile_error(&d, &format!("fn main() {{ {line} }}"));
+        assert!(said.contains(want), "{line}: {said}");
+    }
+}
+
 // the crowd of the game in swarm.k: what the grid says is what loops over all enemies say
 #[test]
 fn swarm() {
