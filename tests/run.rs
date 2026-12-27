@@ -292,6 +292,26 @@ fn main() {
     }
 }
 
+// a number with a point or an exponent is never an integer
+#[test]
+fn float_literals_with_an_integer_type() {
+    let d = dir("float_literals_with_an_integer_type");
+    for (line, at, num, ty) in [
+        ("let x = 9.0i32;", "2:13", "9.0", "i32"),
+        ("let x: f32 = 1.5u8;", "2:18", "1.5", "u8"),
+        ("let x: i64 = 1_0.0_i64;", "2:18", "10.0", "i64"),
+        ("print(1e5u64);", "2:11", "1e5", "u64"),
+        ("let x = [0; 2.0i32];", "2:17", "2.0", "i32"),
+    ] {
+        let said = compile_error(&d, &format!("fn main() {{\n    {line}\n}}\n"));
+        assert!(said.contains(&format!(":{at}: ")) && said.contains(&format!("`{num}` is a float literal, which cannot have the type `{ty}`")), "{line}: {said}");
+    }
+    let src = source(&d, "t.k", "fn main() { let n = 9i32; for i in 0..2i32 { print(\"{} {} {} {}\", 9.5f32, 9f64, 1e2f32, n + i); } }");
+    for o in both_with(&src, &d, &["--verify"]) {
+        assert_eq!(text(&o.stdout), "9.5 9 100 9\n9.5 9 100 10\n", "{}", text(&o.stderr));
+    }
+}
+
 // from the last one to the first, and binary literals
 #[test]
 fn loops_from_the_end() {

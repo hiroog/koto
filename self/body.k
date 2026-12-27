@@ -887,9 +887,8 @@ fn expr_as_written(c: *Check, e: *Expr, exp: *Ty) -> Result<V, Fault> {
         ExprKind::Int(v, suffix, digits) => int_lit(c, v, suffix, digits, exp, e.pos),
         ExprKind::Float(x, suffix) => {
             let mut ty = t.f64;
-            // (the type of an integer after it, as in `9.0i32`, is not looked at)
-            if let Some(Num::F32 | Num::F64) = suffix { ty = if suffix == Some(Num::F32) { t.f32 } else { t.f64 }; } else if exp != null {
-                if let Kind::Vec(l, _) = exp.kind && l == Lane::F32 && suffix == None { return Ok(splat(c, exp, cl_f32(c.b, x as f32))); }
+            if let Some(s) = suffix { ty = num_ty(t, s); } else if exp != null {
+                if let Kind::Vec(l, _) = exp.kind && l == Lane::F32 { return Ok(splat(c, exp, cl_f32(c.b, x as f32))); }
                 if is_float(exp) { ty = exp; }
             }
             Ok(one(c, ty, if ty == t.f32 { cl_f32(c.b, x as f32) } else { cl_f64(c.b, x) }))

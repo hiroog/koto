@@ -192,6 +192,9 @@ pub fn lex(src: &str, file: u32) -> Result<Vec<(Tok, Pos)>, CompileError> {
             }
             col += (i - start) as u32;
             let float_suffix = matches!(suffix.as_deref(), Some("f32" | "f64"));
+            if let (true, false, Some(s)) = (is_float, float_suffix, &suffix) {
+                return err(pos, format!("`{num}` is a float literal, which cannot have the type `{s}`"));
+            }
             if is_float || float_suffix {
                 match num.parse::<f64>() {
                     Ok(v) => out.push((Tok::Float(v, suffix), pos)),

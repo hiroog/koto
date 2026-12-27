@@ -214,7 +214,13 @@ fn number(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
     }
     let digits = t[start..l.at];
     let num = suffix(l);
-    if let Some(Num::F32 | Num::F64) = num { float = true; }
+    match num {
+        Some(Num::F32 | Num::F64) => float = true,
+        Some(_) => if float {
+            return fail(pos, format(room, l.a, "`{}` is a float literal, which cannot have the type `{}`", plain(l.a, digits), t[start + digits.len..l.at]));
+        },
+        None => {}
+    }
     if float {
         let text = format(room, l.a, "{}\0", plain(l.a, digits));      // C wants a 0 after it
         return Ok(Tok::Float(strtod(text.ptr, null), num));
