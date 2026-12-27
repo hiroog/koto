@@ -1,8 +1,8 @@
-// mame ("bean"), a small script language: numbers, variables and calls of built-in functions.
+// mame ("bean"), a small script language: numbers, variables and functions.
 //   koto examples\mame.k -- examples\mame\numbers.mame     runs a script
 //   koto examples\mame.k                                   reads lines from the keyboard, and shows what each gives
-// The way of a program: text -> tokens (mame_lexer.k) -> tree (mame_parser.k, mame_ast.k) -> code (mame_compile.k) -> mame_vm.k,
-// which runs it. mame_value.k has the values.
+// The way of a program: text -> tokens (mame_lexer.k) -> tree (mame_parser.k, mame_ast.k) -> code (mame_code.k, mame_compile.k) ->
+// mame_vm.k, which runs it. mame_value.k has the values.
 use "arena.k";
 use "file.k";
 use "mame_lexer.k";
@@ -29,7 +29,7 @@ fn run_text(a: *Arena, vm: *Vm, name: [u8], text: [u8]) -> Option<Value> {
         Err(e) => { complain(vm, "{}:{}:{}: {}", name, e.pos.line, e.pos.col, e.why); return None; }
     };
     let result = run(vm, compile(a, name, program));
-    if result == None { complain(vm, "{}:{}: {}", name, vm.line, vm.why[..]); }
+    if result == None { complain(vm, "{}", vm.why[..]); }
     flush(vm);
     result
 }

@@ -5,8 +5,8 @@ extern fn strtod(s: *u8, end: *void) -> f64;
 
 enum Tok {
     Num(f64), Name([u8]),
-    Let, True, False, Nil,
-    LParen, RParen, Comma, Semi,
+    Let, Fn, If, Else, While, For, In, Break, Continue, Return, True, False, Nil,
+    LParen, RParen, LBrace, RBrace, Comma, Semi, DotDot,
     Plus, Minus, Star, Slash, Percent,
     Eq, PlusEq, MinusEq, StarEq, SlashEq,
     EqEq, Ne, Lt, Le, Gt, Ge, AndAnd, OrOr, Bang,
@@ -27,6 +27,15 @@ inline fn byte(s: [u8], i: i64) -> u8 { if i < s.len { s[i] } else { 0 } }
 fn keyword_or_name(s: [u8]) -> Tok {
     match s {
         "let" => Tok::Let,
+        "fn" => Tok::Fn,
+        "if" => Tok::If,
+        "else" => Tok::Else,
+        "while" => Tok::While,
+        "for" => Tok::For,
+        "in" => Tok::In,
+        "break" => Tok::Break,
+        "continue" => Tok::Continue,
+        "return" => Tok::Return,
         "true" => Tok::True,
         "false" => Tok::False,
         "nil" => Tok::Nil,
@@ -91,6 +100,8 @@ fn token(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
     let tok = match c {
         '(' => Tok::LParen,
         ')' => Tok::RParen,
+        '{' => Tok::LBrace,
+        '}' => Tok::RBrace,
         ',' => Tok::Comma,
         ';' => Tok::Semi,
         '+' => with_eq(l, Tok::PlusEq, Tok::Plus),
@@ -102,6 +113,11 @@ fn token(l: *Lexer, pos: Pos) -> Result<Tok, Fault> {
         '!' => with_eq(l, Tok::Ne, Tok::Bang),
         '<' => with_eq(l, Tok::Le, Tok::Lt),
         '>' => with_eq(l, Tok::Ge, Tok::Gt),
+        '.' => {
+            if byte(t, l.at + 1) != '.' { return fail(l.a, pos, "`.` means nothing here"); }
+            l.at += 1;
+            Tok::DotDot
+        }
         '&' | '|' => {
             if byte(t, l.at + 1) != c { return fail(l.a, pos, "`{:c}` is written twice: `{:c}{:c}`", c, c, c); }
             l.at += 1;

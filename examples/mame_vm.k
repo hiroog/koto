@@ -1,24 +1,33 @@
 // The machine that runs the code of mame, the script language of mame.k.
+use "arena.k";
 use "names.k" as names;
 use "mame_value.k";
-use "mame_compile.k";
+use "mame_code.k";
 use "mame_parser.k";
 use "mame_ast.k";
 
 extern fn fmod(a: f64, b: f64) -> f64;
 
 const STACK = 1 << 18;              // so many values
+const FRAMES = 1 << 14;             // so many calls inside of each other
+
+// A call that waits for another one: what it runs, the next instruction, and where its first argument is
+struct Frame { f: *Closure, at: *Code, base: *Value }
 
 struct Vm {
     globals: Globals,
     stack: *Value,
     out: Vec<u8>,                   // what is printed; `flush` writes it
-    why: Vec<u8>,                   // what went wrong, if anything did
-    line: i32,                      // and where
+    why: Vec<u8>,                   // what went wrong, if anything did, and where
+    frames: *Frame,
+    depth: i64,                     // so many of them wait
+    objects: Arena,                 // what the values point to
 }
 
 fn release_vm(vm: *Vm) {
     free(vm.stack);
+    free(vm.frames);
+    release(&vm.objects);
     free(vm.out.ptr);
     free(vm.why.ptr);
     names::release(&vm.globals.names);
@@ -115,71 +124,175 @@ fn call_builtin(vm: *Vm, which: Builtin, args: [Value]) -> Option<Value> {
 
 // ---- the machine
 
-// Runs a program. None: it stopped, see `why` and `line`.
+fn new_cell(vm: *Vm, v: Value) -> Value { Value::Cell(keep_one(&vm.objects, Cell { value: v })) }
+inline fn cell_at(place: *Value) -> *Cell { match place[0] { Value::Cell(c) => c, _ => null } }
+
+fn new_closure(vm: *Vm, proto: *Proto, base: *Value, around: *Closure) -> *Closure {
+    let f = keep_one(&vm.objects, Closure { proto: proto, ups: room::<*Cell>(&vm.objects, proto.ups.len) });
+    for mut to in f.ups, u in proto.ups { to = if u.local { cell_at(&base[u.n as i64]) } else { around.ups[u.n as i64] }; }
+    f
+}
+
+// Runs a program. None: it stopped, and `why` says why.
 fn run(vm: *Vm, program: *Proto) -> Option<Value> {
-    if vm.stack == null { vm.stack = alloc::<Value>(STACK); }
-    let mut top = vm.stack;                             // the first free place
-    let mut at = program.code.ptr;                      // the next instruction
-    let consts = program.consts.ptr;
+    if vm.stack == null { vm.stack = alloc::<Value>(STACK); vm.frames = alloc::<Frame>(FRAMES); }
+    vm.depth = 0;
+    // All of these are of the function that runs now.
+    let mut f = new_closure(vm, program, null, null);
+    let mut at = f.proto.code.ptr;                      // the next instruction
+    let mut base = &vm.stack[1];                        // its first argument; the function itself lies below it
+    let mut consts = f.proto.consts.ptr;
+    let mut top = base;                                 // the first free place
+    base[-1] = Value::Fn(f);
     loop {
         let c = at[0];
+        let n = c.n as i64;
         at = &at[1];
-        // what is `None` after this has stopped the program
-        let good = match c.op {
-            Op::Const => { top[0] = consts[c.n as i64]; top = &top[1]; true }
-            Op::Nil => { top[0] = Value::Nil; top = &top[1]; true }
-            Op::True => { top[0] = Value::Bool(true); top = &top[1]; true }
-            Op::False => { top[0] = Value::Bool(false); top = &top[1]; true }
-            Op::Pop => { top = &top[-(c.n as i64)]; true }
+        // What works goes on with `continue`. What comes out below has stopped the program.
+        match c.op {
+            Op::Const => { top[0] = consts[n]; top = &top[1]; continue; }
+            Op::Nil => { top[0] = Value::Nil; top = &top[1]; continue; }
+            Op::True => { top[0] = Value::Bool(true); top = &top[1]; continue; }
+            Op::False => { top[0] = Value::Bool(false); top = &top[1]; continue; }
+            Op::Pop => { top = &top[-n]; continue; }
+            Op::GetLocal => { top[0] = base[n]; top = &top[1]; continue; }
+            Op::SetLocal => { top = &top[-1]; base[n] = top[0]; continue; }
             Op::GetGlobal => {
-                let v = vm.globals.values[c.n as i64];
-                top[0] = v;
-                top = &top[1];
-                v != Value::Unset || no_value(vm, c.n)
+                let v = vm.globals.values.ptr[n];
+                if v != Value::Unset { top[0] = v; top = &top[1]; continue; }
+                no_value(vm, c.n);
             }
-            Op::SetGlobal | Op::LetGlobal => {
+            Op::SetGlobal => {
                 top = &top[-1];
-                let to = &vm.globals.values[c.n as i64];
-                let good = c.op == Op::LetGlobal || to[0] != Value::Unset || no_value(vm, c.n);
-                to[0] = top[0];
-                good
+                let to = &vm.globals.values.ptr[n];
+                if to[0] != Value::Unset { to[0] = top[0]; continue; }
+                no_value(vm, c.n);
             }
-            Op::Eq => { top = &top[-1]; top[-1] = Value::Bool(top[-1] == top[0]); true }
-            Op::Ne => { top = &top[-1]; top[-1] = Value::Bool(top[-1] != top[0]); true }
-            Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
+            Op::LetGlobal => { top = &top[-1]; vm.globals.values.ptr[n] = top[0]; continue; }
+            Op::NewCell => { base[n] = new_cell(vm, base[n]); continue; }
+            Op::GetCell => { top[0] = cell_at(&base[n]).value; top = &top[1]; continue; }
+            Op::SetCell => { top = &top[-1]; let to = cell_at(&base[n]); to.value = top[0]; continue; }
+            Op::GetUp => { top[0] = f.ups[n].value; top = &top[1]; continue; }
+            Op::SetUp => { top = &top[-1]; f.ups[n].value = top[0]; continue; }
+            Op::Add => {
                 top = &top[-1];
-                match operate(vm, c.op, top[-1], top[0]) { Some(v) => { top[-1] = v; true } None => false }
+                if let Value::Num(x) = top[-1] && let Value::Num(y) = top[0] { top[-1] = Value::Num(x + y); continue; }
+                if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
             }
+            Op::Sub => {
+                top = &top[-1];
+                if let Value::Num(x) = top[-1] && let Value::Num(y) = top[0] { top[-1] = Value::Num(x - y); continue; }
+                if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
+            }
+            Op::Mul => {
+                top = &top[-1];
+                if let Value::Num(x) = top[-1] && let Value::Num(y) = top[0] { top[-1] = Value::Num(x * y); continue; }
+                if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
+            }
+            Op::Lt => {
+                top = &top[-1];
+                if let Value::Num(x) = top[-1] && let Value::Num(y) = top[0] { top[-1] = Value::Bool(x < y); continue; }
+                if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
+            }
+            Op::Div | Op::Rem | Op::Le | Op::Gt | Op::Ge => {
+                top = &top[-1];
+                if let Some(v) = operate(vm, c.op, top[-1], top[0]) { top[-1] = v; continue; }
+            }
+            Op::Eq => { top = &top[-1]; top[-1] = Value::Bool(top[-1] == top[0]); continue; }
+            Op::Ne => { top = &top[-1]; top[-1] = Value::Bool(top[-1] != top[0]); continue; }
             Op::Neg => {
-                if let Value::Num(x) = top[-1] { top[-1] = Value::Num(-x); true }
-                else { stop::<()>(vm, "`-` does not work with a {}", kind_of(top[-1])) != None }
+                if let Value::Num(x) = top[-1] { top[-1] = Value::Num(-x); continue; }
+                stop::<()>(vm, "`-` does not work with a {}", kind_of(top[-1]));
             }
-            Op::Not => { top[-1] = Value::Bool(!is_true(top[-1])); true }
-            Op::AndJump => { if is_true(top[-1]) { top = &top[-1]; } else { at = &at[c.n as i64]; } true }
-            Op::OrJump => { if is_true(top[-1]) { at = &at[c.n as i64]; } else { top = &top[-1]; } true }
+            Op::Not => { top[-1] = Value::Bool(!is_true(top[-1])); continue; }
+            Op::AndJump => { if is_true(top[-1]) { top = &top[-1]; } else { at = &at[n]; } continue; }
+            Op::OrJump => { if is_true(top[-1]) { at = &at[n]; } else { top = &top[-1]; } continue; }
+            Op::Jump => { at = &at[n]; continue; }
+            Op::JumpIfNot => { top = &top[-1]; if !is_true(top[0]) { at = &at[n]; } continue; }
+            Op::RangeStart => {
+                if let Value::Num(_) = top[-2] && let Value::Num(_) = top[-1] { continue; }
+                stop::<()>(vm, "`..` needs two numbers, but got a {} and a {}", kind_of(top[-2]), kind_of(top[-1]));
+            }
+            Op::RangeNext => {
+                if let Value::Num(x) = top[-2] && let Value::Num(end) = top[-1] && x < end {
+                    top[-2] = Value::Num(x + 1.0);
+                    top[0] = Value::Num(x);
+                    top = &top[1];
+                } else { at = &at[n]; }
+                continue;
+            }
+            Op::Closure => { top[0] = Value::Fn(new_closure(vm, f.proto.inner[n], base, f)); top = &top[1]; continue; }
             Op::Call => {
-                let n = c.n as i64;
-                top = &top[-n];
-                match call(vm, top[-1], top[0..n]) { Some(v) => { top[-1] = v; true } None => false }
+                let args = &top[-n];
+                match args[-1] {
+                    Value::Fn(g) => {
+                        if can_call(vm, g, n, args) {
+                            vm.frames[vm.depth] = Frame { f: f, at: at, base: base };
+                            vm.depth += 1;
+                            f = g;
+                            at = g.proto.code.ptr;
+                            consts = g.proto.consts.ptr;
+                            base = args;
+                            continue;
+                        }
+                    }
+                    Value::Builtin(b) => if let Some(v) = call_builtin(vm, b, args[0..n]) { args[-1] = v; top = args; continue; },
+                    _ => { stop::<()>(vm, "a {} cannot be called", kind_of(args[-1])); }
+                }
             }
-            Op::Return => return Some(top[-1]),
-        };
-        if !good {
-            vm.line = program.lines[(at as i64 - program.code.ptr as i64) / size_of::<Code>() - 1];
-            return None;
+            Op::Return => {
+                let v = top[-1];
+                if vm.depth == 0 { return Some(v); }
+                vm.depth -= 1;
+                base[-1] = v;
+                top = base;
+                let back = &vm.frames[vm.depth];
+                f = back.f;
+                at = back.at;
+                base = back.base;
+                consts = f.proto.consts.ptr;
+                continue;
+            }
         }
+        tell_where(vm, Frame { f: f, at: at, base: base });
+        return None;
     }
 }
 
-fn call(vm: *Vm, f: Value, args: [Value]) -> Option<Value> {
-    match f {
-        Value::Builtin(b) => call_builtin(vm, b, args),
-        _ => stop(vm, "a {} cannot be called", kind_of(f)),
-    }
+inline fn can_call(vm: *Vm, f: *Closure, n: i64, args: *Value) -> bool {
+    let p = f.proto;
+    if n == p.params as i64 && vm.depth < FRAMES && &args[p.room as i64] as i64 <= &vm.stack[STACK] as i64 { true } else { why_not_called(vm, p, n) }
+}
+fn why_not_called(vm: *Vm, p: *Proto, n: i64) -> bool {
+    if n == p.params as i64 { return stop::<()>(vm, "too many calls inside of each other") != None; }
+    if p.name.len == 0 { return stop::<()>(vm, "a function without a name takes {} arguments, but got {}", p.params, n) != None; }
+    stop::<()>(vm, "`{}` takes {} arguments, but got {}", p.name, p.params, n) != None
 }
 
-fn no_value(vm: *Vm, n: i32) -> bool {
+// Puts the place before the reason, and the calls that led there after it.
+fn tell_where(vm: *Vm, now: Frame) {
+    let why = vm.why;                               // (this one goes on in `vm`)
+    vm.why = Vec<u8>::new();
+    let deepest = vm.depth;
+    for rev i in 0..deepest + 1 {
+        let x = if i == deepest { now } else { vm.frames[i] };
+        let p = x.f.proto;
+        let line = p.lines[(x.at as i64 - p.code.ptr as i64) / size_of::<Code>() - 1];
+        if i == deepest { vm.why.format("{}:{}: {}", p.file, line, why[..]); }
+        if deepest == 0 { break; }
+        if deepest > 12 && i > 2 && i < deepest - 8 {
+            if i == 3 { vm.why.format("\n  .. {} more", deepest - 11); }
+            continue;
+        }
+        if i == 0 { vm.why.format("\n  at {}:{}", p.file, line); }
+        else if p.name.len == 0 { vm.why.format("\n  in a function at {}:{}", p.file, line); }
+        else { vm.why.format("\n  in {} at {}:{}", p.name, p.file, line); }
+    }
+    free(why.ptr);
+}
+
+fn no_value(vm: *Vm, n: i32) {
     let mut name: [u8] = "?";
     for e in vm.globals.names.all { if e.value.at == n { name = e.key; } }
-    stop::<()>(vm, "`{}` has no value yet", name) != None
+    stop::<()>(vm, "`{}` has no value yet", name);
 }

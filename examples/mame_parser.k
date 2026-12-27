@@ -30,13 +30,23 @@ fn declare_builtins(g: *Globals, texts: *Arena) {
 
 struct Use { name: [u8], pos: Pos }
 
+// A function that is being read, or the program itself (`outer` is null)
+struct Scope {
+    outer: *Scope,
+    vars: Vec<*Var>,            // those that can be seen here; a later one hides one with the same name
+    ups: Vec<Up>,
+    blocks: i32,                // so many are open: in the program, a variable outside of all of them is a global one
+    loops: i32,
+}
+
 struct Parser {
+    scope: *Scope,
     a: *Arena,
     tokens: [Token],
     at: i64,
     globals: *Globals,
     open: i32,                  // so many ( are open
-    nested: i32,                // so many calls of the parser are inside of each other
+    nested: i32,                // so many things are inside of each other
     later: Vec<Use>,            // names that are not declared yet: a function may use what comes after it
 }
 
@@ -58,7 +68,7 @@ fn expect(p: *Parser, t: Tok, text: [u8]) -> Result<(), Fault> {
     if accept(p, t) { return Ok(()); }
     fail(p.a, pos(p), "expected {}, found {}", text, found(p))
 }
-fn name(p: *Parser) -> Result<[u8], Fault> {
+fn name_of_var(p: *Parser) -> Result<[u8], Fault> {
     let Tok::Name(s) = tok(p) else { return fail(p.a, pos(p), "expected a name, found {}", found(p)); };
     next(p);
     Ok(s)
@@ -173,6 +183,7 @@ fn primary(p: *Parser) -> Result<*Expr, Fault> {
         Tok::False => ExprKind::Bool(false),
         Tok::Nil => ExprKind::Nil,
         Tok::Name(s) => variable(p, s, at),
+        Tok::Fn => { next(p); let f = function(p, "", at)?; return node(p, at, ExprKind::Fn(f)); }
         Tok::LParen => {
             next(p);
             p.open += 1;
@@ -187,36 +198,189 @@ fn primary(p: *Parser) -> Result<*Expr, Fault> {
     node(p, at, kind)
 }
 
+// ---- names
+
+fn var_named(s: *Scope, name: [u8]) -> *Var {
+    for rev v in s.vars { if v.name == name { return v; } }
+    null
+}
+
+// which of the `ups` of a function a name is, or -1
+fn up_named(s: *Scope, name: [u8]) -> i32 {
+    if s.outer == null { return -1; }
+    let mut new = Up { local: var_named(s.outer, name), up: -1 };
+    if new.local != null { new.local.captured = true; } else {
+        new.up = up_named(s.outer, name);
+        if new.up < 0 { return -1; }
+    }
+    for u in s.ups, i in 0i32.. { if u.local == new.local && u.up == new.up { return i; } }
+    s.ups.push(new);
+    s.ups.len as i32 - 1
+}
+
 fn variable(p: *Parser, name: [u8], at: Pos) -> ExprKind {
+    let v = var_named(p.scope, name);
+    if v != null { return ExprKind::Local(v); }
+    let up = up_named(p.scope, name);
+    if up >= 0 { return ExprKind::Up(up); }
     let g = global_named(p.globals, p.a, name);
     if !g.declared { p.later.push(Use { name: name, pos: at }); }
     ExprKind::Global(g.at)
 }
 
-// ---- statements
+// a place on the stack for a new variable of this function: above those that can be seen
+fn new_var(p: *Parser, name: [u8]) -> *Var {
+    let s = p.scope;
+    let v = keep_one(p.a, Var { name: name, slot: s.vars.len as i32, captured: false });
+    s.vars.push(v);
+    v
+}
+
+fn declare(p: *Parser, name: [u8], at: Pos) -> Result<*Expr, Fault> {
+    if p.scope.outer != null || p.scope.blocks > 0 { return node(p, at, ExprKind::Local(new_var(p, name))); }
+    let g = global_named(p.globals, p.a, name);
+    g.declared = true;
+    node(p, at, ExprKind::Global(g.at))
+}
+
+// ---- functions and statements
+
+// from the ( on; the name is only for messages
+fn function(p: *Parser, name: [u8], at: Pos) -> Result<*FnDef, Fault> {
+    let mut s = Scope { outer: p.scope, .. };
+    defer { free(s.vars.ptr); free(s.ups.ptr); }
+    let old = p.scope;
+    let open = p.open;
+    p.scope = &s;
+    defer { p.scope = old; p.open = open; }
+    if tok(p) != Tok::LParen { return fail(p.a, pos(p), "expected `(`, found {}", found(p)); }
+    next(p);
+    p.open = 1;
+    while tok(p) != Tok::RParen {
+        new_var(p, name_of_var(p)?);
+        if !accept(p, Tok::Comma) { break; }
+    }
+    p.open = 0;
+    expect(p, Tok::RParen, "`)`")?;
+    let params = keep(p.a, s.vars[..]);
+    let body = block(p)?;
+    Ok(keep_one(p.a, FnDef { name: name, params: params, ups: keep(p.a, s.ups[..]), body: body, pos: at }))
+}
+
+// { .. }: what is declared in it is gone after it
+fn block(p: *Parser) -> Result<[Stmt], Fault> {
+    let mut all = Vec<Stmt>::new();
+    defer free(all.ptr);
+    expect(p, Tok::LBrace, "`{`")?;
+    go_in(p)?;
+    let s = p.scope;
+    let vars = s.vars.len;
+    s.blocks += 1;
+    while tok(p) != Tok::RBrace {
+        if tok(p) == Tok::Eof { return fail(p.a, pos(p), "expected `}}`, found the end"); }
+        all.push(statement(p)?);
+    }
+    next(p);
+    s.blocks -= 1;
+    s.vars.len = vars;
+    p.nested -= 1;
+    Ok(keep(p.a, all[..]))
+}
+fn block_statement(p: *Parser) -> Result<*Stmt, Fault> {
+    let at = pos(p);
+    Ok(keep_one(p.a, Stmt { kind: StmtKind::Block(block(p)?), pos: at }))
+}
+fn loop_body(p: *Parser) -> Result<*Stmt, Fault> {
+    p.scope.loops += 1;
+    let body = block_statement(p)?;
+    p.scope.loops -= 1;
+    Ok(body)
+}
 
 fn statement(p: *Parser) -> Result<Stmt, Fault> {
     let at = pos(p);
     let kind = match tok(p) {
+        // these end with a `}`, and need nothing after it
+        Tok::LBrace => return Ok(Stmt { kind: StmtKind::Block(block(p)?), pos: at }),
+        Tok::If => return if_statement(p),
+        Tok::While => {
+            next(p);
+            let condition = expr(p)?;
+            return Ok(Stmt { kind: StmtKind::While(condition, loop_body(p)?), pos: at });
+        }
+        Tok::For => return for_statement(p),
+        Tok::Fn => {
+            if let Tok::Name(name) = p.tokens[p.at + 1].tok {
+                next(p);
+                let to = declare(p, name, pos(p))?;         // (it can call itself)
+                next(p);
+                return Ok(Stmt { kind: StmtKind::Fn(to, function(p, name, at)?), pos: at });
+            }
+            simple_statement(p)?
+        }
         Tok::Let => let_statement(p)?,
+        Tok::Break | Tok::Continue => {
+            if p.scope.loops == 0 { return fail(p.a, at, "there is no loop around this"); }
+            let leave = tok(p) == Tok::Break;
+            next(p);
+            if leave { StmtKind::Break } else { StmtKind::Continue }
+        }
+        Tok::Return => {
+            if p.scope.outer == null { return fail(p.a, at, "there is no function around this"); }
+            next(p);
+            StmtKind::Return(if ends(p) { null } else { expr(p)? })
+        }
         _ => simple_statement(p)?,
     };
-    if !accept(p, Tok::Semi) && !p.tokens[p.at].first && tok(p) != Tok::Eof {
-        return fail(p.a, pos(p), "expected `;` or the end of the line, found {}", found(p));
-    }
+    if !ends(p) { return fail(p.a, pos(p), "expected `;` or the end of the line, found {}", found(p)); }
+    accept(p, Tok::Semi);
     Ok(Stmt { kind: kind, pos: at })
+}
+fn ends(p: *Parser) -> bool { p.tokens[p.at].first || match tok(p) { Tok::Semi | Tok::RBrace | Tok::Eof => true, _ => false } }
+
+fn if_statement(p: *Parser) -> Result<Stmt, Fault> {
+    let at = pos(p);
+    next(p);
+    let condition = expr(p)?;
+    let then = block_statement(p)?;
+    let mut other: *Stmt = null;
+    if accept(p, Tok::Else) {
+        if tok(p) == Tok::If {
+            go_in(p)?;
+            other = keep_one(p.a, if_statement(p)?);
+            p.nested -= 1;
+        } else { other = block_statement(p)?; }
+    }
+    Ok(Stmt { kind: StmtKind::If(condition, then, other), pos: at })
+}
+
+// While it runs, the stack has the next number, the end, and (above them) the variable, which is a new one each time.
+fn for_statement(p: *Parser) -> Result<Stmt, Fault> {
+    let at = pos(p);
+    next(p);
+    let name = name_of_var(p)?;
+    expect(p, Tok::In, "`in`")?;
+    let from = expr(p)?;
+    expect(p, Tok::DotDot, "`..`")?;
+    let to = expr(p)?;
+    let s = p.scope;
+    let vars = s.vars.len;
+    new_var(p, "");
+    new_var(p, "");
+    let v = new_var(p, name);
+    let body = loop_body(p)?;
+    s.vars.len = vars;
+    Ok(Stmt { kind: StmtKind::Range(v, from, to, body), pos: at })
 }
 
 fn let_statement(p: *Parser) -> Result<StmtKind, Fault> {
     next(p);
     let at = pos(p);
-    let s = name(p)?;
+    let s = name_of_var(p)?;
     expect(p, Tok::Eq, "`=`")?;
     let value = expr(p)?;
     // (only now: in `let x = x + 1;` the second x is the one from before)
-    let g = global_named(p.globals, p.a, s);
-    g.declared = true;
-    Ok(StmtKind::Let(node(p, at, ExprKind::Global(g.at))?, value))
+    Ok(StmtKind::Let(declare(p, s, at)?, value))
 }
 
 fn simple_statement(p: *Parser) -> Result<StmtKind, Fault> {
@@ -230,7 +394,7 @@ fn simple_statement(p: *Parser) -> Result<StmtKind, Fault> {
         Tok::SlashEq => Some(Bin::Div),
         _ => return Ok(StmtKind::Expr(x)),
     };
-    match x.kind { ExprKind::Global(_) => {} _ => return fail(p.a, at, "only a variable can get a value") }
+    match x.kind { ExprKind::Global(_) | ExprKind::Local(_) | ExprKind::Up(_) => {} _ => return fail(p.a, at, "only a variable can get a value") }
     next(p);
     let value = expr(p)?;
     Ok(match op { None => StmtKind::Set(x, value), Some(op) => StmtKind::Change(x, op, value) })
@@ -238,7 +402,9 @@ fn simple_statement(p: *Parser) -> Result<StmtKind, Fault> {
 
 // A whole program. What it declares stays in `globals`.
 fn parse(a: *Arena, globals: *Globals, text: [u8]) -> Result<[Stmt], Fault> {
-    let mut p = Parser { a: a, tokens: tokens_of(a, text)?, globals: globals, .. };
+    let mut s = Scope { .. };
+    defer free(s.vars.ptr);
+    let mut p = Parser { scope: &s, a: a, tokens: tokens_of(a, text)?, globals: globals, .. };
     defer free(p.later.ptr);
     let mut all = Vec<Stmt>::new();
     defer free(all.ptr);

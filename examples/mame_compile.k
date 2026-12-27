@@ -3,33 +3,13 @@ use "arena.k";
 use "mame_lexer.k";
 use "mame_ast.k";
 use "mame_value.k";
-
-// What the machine can do. It has a stack: operators take their values from the top of it, and put the result there.
-enum Op {
-    Const,                      // n: which one
-    Nil, True, False,
-    Pop,                        // n: so many
-    GetGlobal, SetGlobal,       // n: which one; setting takes the value
-    LetGlobal,                  // the same, for one that may have no value yet
-    Add, Sub, Mul, Div, Rem,
-    Eq, Ne, Lt, Le, Gt, Ge,
-    Neg, Not,
-    AndJump, OrJump,            // if the top decides the result, go n further and leave it there; or else take it
-    Call,                       // n: so many arguments, which lie above the function
-    Return,
-}
-struct Code { op: Op, n: i32 }
-
-struct Proto {
-    name: [u8],
-    code: [Code],
-    lines: [i32],               // where each of them comes from
-    consts: [Value],
-    room: i32,                  // so many places on the stack
-}
+use "mame_code.k";
 
 struct Maker {
     a: *Arena,
+    file: [u8],
+    inner: Vec<*Proto>,
+    loops: Vec<Loop>,
     code: Vec<Code>,
     lines: Vec<i32>,
     consts: Vec<Value>,
@@ -37,6 +17,8 @@ struct Maker {
     height: i32,                // so many values are on the stack now
     most: i32,
 }
+// a loop around what is made now: how high the stack is there, where the next round starts, and the first of its jumps out
+struct Loop { height: i32, start: i64, outs: Vec<i64> }
 
 // `change`: how much higher the stack is after it
 fn emit(m: *Maker, op: Op, n: i32, change: i32) {
@@ -56,6 +38,8 @@ fn constant(m: *Maker, v: Value) -> i32 {
 fn jump(m: *Maker, op: Op, change: i32) -> i64 { emit(m, op, 0, change); m.code.len - 1 }
 fn land(m: *Maker, from: i64) { m.code[from].n = (m.code.len - from - 1) as i32; }
 
+fn jump_back(m: *Maker, to: i64) { emit(m, Op::Jump, (to - m.code.len - 1) as i32, 0); }
+
 fn op_of(b: Bin) -> Op {
     match b {
         Bin::Add => Op::Add, Bin::Sub => Op::Sub, Bin::Mul => Op::Mul, Bin::Div => Op::Div, Bin::Rem => Op::Rem,
@@ -70,6 +54,9 @@ fn make_expr(m: *Maker, e: *Expr) {
         ExprKind::Bool(b) => emit(m, if b { Op::True } else { Op::False }, 0, 1),
         ExprKind::Num(x) => emit(m, Op::Const, constant(m, Value::Num(x)), 1),
         ExprKind::Global(n) => { m.line = e.pos.line; emit(m, Op::GetGlobal, n, 1); }
+        ExprKind::Local(v) => emit(m, if v.captured { Op::GetCell } else { Op::GetLocal }, v.slot, 1),
+        ExprKind::Up(n) => emit(m, Op::GetUp, n, 1),
+        ExprKind::Fn(f) => make_fn(m, f),
         ExprKind::Unary(op, x) => {
             make_expr(m, x);
             m.line = e.pos.line;
@@ -102,17 +89,133 @@ fn either(m: *Maker, op: Op, x: *Expr, y: *Expr) {
 fn set(m: *Maker, to: *Expr) {
     match to.kind {
         ExprKind::Global(n) => emit(m, Op::SetGlobal, n, -1),
+        ExprKind::Local(v) => emit(m, if v.captured { Op::SetCell } else { Op::SetLocal }, v.slot, -1),
+        ExprKind::Up(n) => emit(m, Op::SetUp, n, -1),
         _ => {}                             // (the parser lets nothing else through)
     }
+}
+
+// a new variable: its value is on the top of the stack, which is its place if it is no global one
+fn make_var(m: *Maker, to: *Expr) {
+    match to.kind {
+        ExprKind::Global(n) => emit(m, Op::LetGlobal, n, -1),
+        ExprKind::Local(v) => if v.captured { emit(m, Op::NewCell, v.slot, 0); },
+        _ => {}
+    }
+}
+
+fn make_fn(m: *Maker, f: *FnDef) {
+    let mut inner = Maker { a: m.a, file: m.file, line: f.pos.line, height: f.params.len as i32, .. };
+    defer release_maker(&inner);
+    for v in f.params { if v.captured { emit(&inner, Op::NewCell, v.slot, 0); } }
+    for s in f.body { make_stmt(&inner, s); }
+    emit(&inner, Op::Nil, 0, 1);
+    emit(&inner, Op::Return, 0, -1);
+    let ups = room::<Taken>(m.a, f.ups.len);
+    for mut to in ups, u in f.ups { to = if u.local != null { Taken { local: true, n: u.local.slot } } else { Taken { local: false, n: u.up } }; }
+    m.inner.push(finish(&inner, f.name, f.params.len as i32, ups));
+    m.line = f.pos.line;
+    emit(m, Op::Closure, m.inner.len as i32 - 1, 1);
+}
+
+fn finish(m: *Maker, name: [u8], params: i32, ups: [Taken]) -> *Proto {
+    keep_one(m.a, Proto {
+        name: name, file: m.file, params: params, ups: ups, inner: keep(m.a, m.inner[..]),
+        code: keep(m.a, m.code[..]), lines: keep(m.a, m.lines[..]), consts: keep(m.a, m.consts[..]), room: m.most,
+    })
+}
+fn release_maker(m: *Maker) {
+    free(m.code.ptr);
+    free(m.lines.ptr);
+    free(m.consts.ptr);
+    free(m.inner.ptr);
+    free(m.loops.ptr);
+}
+
+fn make_block(m: *Maker, all: [Stmt]) {
+    let height = m.height;
+    for s in all { make_stmt(m, s); }
+    drop_to(m, height);
+    m.height = height;
+}
+// takes what is above `height`, for what follows; the code that comes after a jump may still have it
+fn drop_to(m: *Maker, height: i32) {
+    let now = m.height;
+    if now > height { emit(m, Op::Pop, now - height, 0); }
+}
+
+// The body of a loop that starts at `start`; `end` is the jump out of it. Then the stack is as high as `height`.
+fn make_loop(m: *Maker, height: i32, start: i64, end: i64, body: *Stmt) {
+    m.loops.push(Loop { height: height, start: start, outs: Vec<i64>::new() });
+    make_stmt(m, body[0]);
+    drop_to(m, height);
+    m.height = height;
+    jump_back(m, start);
+    land(m, end);
+    let Some(l) = m.loops.pop() else { return; };
+    for x in l.outs { land(m, x); }
+    free(l.outs.ptr);
 }
 
 fn make_stmt(m: *Maker, s: Stmt) {
     m.line = s.pos.line;
     match s.kind {
         StmtKind::Expr(x) => { make_expr(m, x); emit(m, Op::Pop, 1, -1); }
-        StmtKind::Let(name, value) => {
-            make_expr(m, value);
-            if let ExprKind::Global(n) = name.kind { emit(m, Op::LetGlobal, n, -1); }
+        StmtKind::Let(to, value) => { make_expr(m, value); make_var(m, to); }
+        StmtKind::Fn(to, f) => {
+            // one that uses itself needs its cell before it is there
+            if let ExprKind::Local(v) = to.kind && v.captured {
+                emit(m, Op::Nil, 0, 1);
+                emit(m, Op::NewCell, v.slot, 0);
+                make_fn(m, f);
+                emit(m, Op::SetCell, v.slot, -1);
+            } else {
+                make_fn(m, f);
+                make_var(m, to);
+            }
+        }
+        StmtKind::Block(all) => make_block(m, all),
+        StmtKind::If(condition, then, other) => {
+            make_expr(m, condition);
+            let no = jump(m, Op::JumpIfNot, -1);
+            make_stmt(m, then[0]);
+            if other == null { land(m, no); return; }
+            let end = jump(m, Op::Jump, 0);
+            land(m, no);
+            make_stmt(m, other[0]);
+            land(m, end);
+        }
+        StmtKind::While(condition, body) => {
+            let start = m.code.len;
+            make_expr(m, condition);
+            let end = jump(m, Op::JumpIfNot, -1);
+            make_loop(m, m.height, start, end, body);
+        }
+        StmtKind::Range(v, from, to, body) => {
+            make_expr(m, from);
+            make_expr(m, to);
+            m.line = s.pos.line;
+            emit(m, Op::RangeStart, 0, 0);
+            let height = m.height;
+            let start = m.code.len;
+            let end = jump(m, Op::RangeNext, 1);
+            if v.captured { emit(m, Op::NewCell, v.slot, 0); }
+            make_loop(m, height, start, end, body);
+            emit(m, Op::Pop, 2, -2);
+        }
+        StmtKind::Break => {
+            let l = &m.loops[m.loops.len - 1];
+            drop_to(m, l.height);
+            l.outs.push(jump(m, Op::Jump, 0));
+        }
+        StmtKind::Continue => {
+            let l = m.loops[m.loops.len - 1];
+            drop_to(m, l.height);
+            jump_back(m, l.start);
+        }
+        StmtKind::Return(x) => {
+            if x == null { emit(m, Op::Nil, 0, 1); } else { make_expr(m, x); }
+            emit(m, Op::Return, 0, -1);
         }
         StmtKind::Set(to, value) => { make_expr(m, value); m.line = to.pos.line; set(m, to); }
         StmtKind::Change(to, op, value) => {
@@ -127,13 +230,13 @@ fn make_stmt(m: *Maker, s: Stmt) {
 
 // The code of a whole program. Its result is the value of the last statement, if that is an expression.
 fn compile(a: *Arena, name: [u8], program: [Stmt]) -> *Proto {
-    let mut m = Maker { a: a, line: 1, .. };
-    defer { free(m.code.ptr); free(m.lines.ptr); free(m.consts.ptr); }
+    let mut m = Maker { a: a, file: name, line: 1, .. };
+    defer release_maker(&m);
     let mut result = false;
     for s in program, i in 1.. {
         if i == program.len && let StmtKind::Expr(x) = s.kind { make_expr(&m, x); result = true; } else { make_stmt(&m, s); }
     }
     if !result { emit(&m, Op::Nil, 0, 1); }
     emit(&m, Op::Return, 0, -1);
-    keep_one(a, Proto { name: name, code: keep(a, m.code[..]), lines: keep(a, m.lines[..]), consts: keep(a, m.consts[..]), room: m.most })
+    finish(&m, "", 0, (null as *Taken)[0..0])
 }

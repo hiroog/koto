@@ -63,7 +63,7 @@ fn stops(name: &str, code: &str, want: &str) {
     std::fs::write(folder().join(&file), code).unwrap();
     for exe in programs() {
         let o = run(exe, &[&file], "");
-        assert_eq!((text(&o.stderr), o.status.code()), (format!("{file}:{want}\n"), Some(1)), "{code}\nwith {exe:?}");
+        assert_eq!((text(&o.stderr), o.status.code()), (format!("{file}:{want}\n"), Some(1)), "{:.200}\nwith {exe:?}", code);
     }
 }
 
@@ -79,11 +79,25 @@ fn errors_in_the_text() {
         ("let = 2", "1:5: expected a name, found `=`"),
         ("1 & 2", "1:3: `&` is written twice: `&&`"),
         ("1 # 2", "1:3: `#` means nothing here"),
+        ("1 . 2", "1:3: `.` means nothing here"),
+        ("fn f() { return g() }", "1:17: there is no `g`"),
+        ("{ let a = 1 }\nprint(a)", "2:7: there is no `a`"),
+        ("{ let a = a }", "1:11: there is no `a`"),
+        ("while true { fn f() { break } }", "1:23: there is no loop around this"),
+        ("return 1", "1:1: there is no function around this"),
+        ("fn f(a b) { }", "1:8: expected `)`, found `b`"),
+        ("fn f() {\n  1", "2:4: expected `}`, found the end"),
+        ("if true print(1)", "1:9: expected `{`, found `print`"),
+        ("for i in 5 { }", "1:12: expected `..`, found `{`"),
+        ("let a = 1\na + 1 = 2", "2:7: only a variable can get a value"),
     ].iter().enumerate() {
         stops(&format!("text{i}"), code, want);
     }
     stops("deep", &"(".repeat(5000), "1:201: too many things inside of each other");
     stops("minus", &"-".repeat(5000), "1:201: too many things inside of each other");
+    stops("blocks", &"{".repeat(5000), "1:202: too many things inside of each other");
+    stops("functions", &"fn() {".repeat(5000), "1:601: too many things inside of each other");
+    stops("else", &"if 1 { } else ".repeat(5000), "1:2804: too many things inside of each other");
     stops("long", &["1"; 5000].join("+"), "1:800: this expression is too long: give a name to a part of it");
 }
 
@@ -99,6 +113,13 @@ fn errors_while_running() {
         ("sqrt(1, 2)", "1: `sqrt` takes 1 arguments, but got 2"),
         ("sqrt(nil)", "1: `sqrt` needs a number, but got a nil"),
         ("let x = x", "1: `x` has no value yet"),
+        ("fn f() { return a }\nf()\nlet a = 1", "1: `a` has no value yet\n  in f at run9.mame:1\n  at run9.mame:2"),
+        ("a = 1\nlet a = 2", "1: `a` has no value yet"),
+        ("for i in 0..nil { }", "1: `..` needs two numbers, but got a number and a nil"),
+        ("fn f(a) { }\nf()", "2: `f` takes 1 arguments, but got 0"),
+        ("(fn() { })(1)", "1: a function without a name takes 0 arguments, but got 1"),
+        ("fn f(x) {\n  let g = fn() { return -x }\n  return g()\n}\nprint(\n  f(nil))", "2: `-` does not work with a nil\n  in a function at run14.mame:2\n  in f at run14.mame:3\n  at run14.mame:6"),
+        ("fn f(n) { return 1 + f(n + 1) }\nf(0)", &format!("1: too many calls inside of each other{}\n  .. 16373 more{}\n  at run15.mame:2", "\n  in f at run15.mame:1".repeat(9), "\n  in f at run15.mame:1".repeat(2))),
         ("max()", "1: `max` needs at least one argument"),
     ].iter().enumerate() {
         stops(&format!("run{i}"), code, want);
