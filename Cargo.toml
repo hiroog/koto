@@ -2,6 +2,7 @@
 name = "koto"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 # Cranelift for self/, the compiler written in koto: koto_clif.dll (clif/lib.rs)
 [lib]
